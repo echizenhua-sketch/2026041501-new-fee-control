@@ -1,0 +1,13 @@
+# Keep Oracle and release scripts stable across Windows checkouts.
+*.sql text eol=lf
+*.pck text eol=lf
+*.pks text eol=lf
+*.pkb text eol=lf
+*.pls text eol=lf
+*.pl  text eol=lf
+*.cfg text eol=lf
+*.md  text eol=lf
+
+# Office documents are binary.
+*.docx binary
+*.xlsx binary

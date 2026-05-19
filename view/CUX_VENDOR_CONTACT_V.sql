@@ -1,0 +1,116 @@
+-- =============================================================================
+-- Program Name : CUX_VENDOR_CONTACT_V.sql
+-- Author       : echizen_hua
+-- Date         : 2026-04-30
+-- Description  : 供应商联系人视图，来源于数据库当前 APPS.CUX_VENDOR_CONTACT_V 定义。
+-- =============================================================================
+
+CREATE OR REPLACE FORCE EDITIONABLE VIEW "APPS"."CUX_VENDOR_CONTACT_V"
+("PARTY_ID",
+ "PERSON_FIRST_NAME",
+ "PERSON_LAST_NAME",
+ "PARTY_NAME",
+ "EMAIL_ADDRESS",
+ "IS_USER",
+ "USER_ID",
+ "IS_EDITABLE",
+ "IS_REMOVABLE",
+ "STATUS",
+ "TABLE_NAME",
+ "CONTACT_REQUEST_ID",
+ "STATUS_DISPLAY",
+ "RAW_PHONE_NUMBER",
+ "OBJECT_ID",
+ "LAST_UPDATE_DATE",
+ "FAX_NUMBER") AS
+SELECT HP.PARTY_ID,
+       HP.PERSON_FIRST_NAME,
+       HP.PERSON_LAST_NAME,
+       HP.PARTY_NAME,
+       --hcpe.email_address,
+       --HCPP.PHONE_NUMBER PRIMARY_PHONE_NUMBER,
+       HCPE.EMAIL_ADDRESS,
+       --LTRIM(RTRIM(HCPP.PHONE_AREA_CODE || ' ' || HCPP.PHONE_NUMBER || ' ' || HCPP.PHONE_EXTENSION)) AS PRIMARY_PHONE_NUMBER,
+       NVL2(FU.USER_NAME, 'UserAcct', 'N') AS IS_USER,
+       FU.USER_ID AS USER_ID,
+       'EditEnabled' AS IS_EDITABLE,
+       'RemoveEnabled' AS IS_REMOVABLE,
+       'CURRENT' AS STATUS,
+       'HZ_PARTIES' AS TABLE_NAME,
+       NULL AS CONTACT_REQUEST_ID,
+       -- Bug 6076854
+       FND_MESSAGE.GET_STRING('POS',
+                              DECODE(SIGN(TRUNC(NVL(HZR.END_DATE, SYSDATE + 1)) - TRUNC(SYSDATE)),
+                                     1,
+                                     'POS_SP_STATUS_CURRENT',
+                                     'POS_SP_STATUS_INACTIVE')) AS STATUS_DISPLAY,
+       HCPP.RAW_PHONE_NUMBER,
+       HZR.OBJECT_ID,
+       CASE
+          WHEN HCPP.LAST_UPDATE_DATE > HCPE.LAST_UPDATE_DATE THEN
+           HCPP.LAST_UPDATE_DATE
+          WHEN HCPP.LAST_UPDATE_DATE < HCPE.LAST_UPDATE_DATE THEN
+           HCPE.LAST_UPDATE_DATE
+          ELSE
+           SYSDATE
+       END LAST_UPDATE_DATE,
+       HCPF.PHONE_NUMBER FAX_NUMBER
+  FROM HZ_PARTIES              HP,
+       FND_USER                FU,
+       HZ_RELATIONSHIPS        HZR,
+       --hz_parties hzr_hp,
+       HZ_PARTY_USG_ASSIGNMENTS HPUA,
+       HZ_CONTACT_POINTS       HCPP,
+       HZ_CONTACT_POINTS       HCPE,
+       HZ_CONTACT_POINTS       HCPF
+ WHERE HP.PARTY_ID = HZR.SUBJECT_ID
+
+     --AND HZR.OBJECT_ID = 5114
+      --  and hp.party_id = 5114
+      -- party of supplier
+   AND HZR.RELATIONSHIP_TYPE = 'CONTACT'
+   AND HZR.RELATIONSHIP_CODE = 'CONTACT_OF'
+   AND HZR.SUBJECT_TYPE = 'PERSON'
+   AND HZR.OBJECT_TYPE = 'ORGANIZATION'
+      -- commenting for Bug 6076854
+      -- and (hzr.end_date is null or hzr.end_date > sysdate)
+   AND HZR.STATUS IN ('A', 'I')
+      --and hzr_hp.party_id = hzr.party_id
+   AND FU.PERSON_PARTY_ID(+) = HP.PARTY_ID
+      /*AND HP.PARTY_ID NOT IN (SELECT CONTACT_PARTY_ID
+       FROM POS_CONTACT_REQUESTS  PCR,
+            POS_SUPPLIER_MAPPINGS PSM
+      WHERE PCR.REQUEST_STATUS = 'PENDING'
+        AND PSM.MAPPING_ID = PCR.MAPPING_ID
+        AND PSM.PARTY_ID = :2
+        AND CONTACT_PARTY_ID IS NOT NULL)*/
+   AND HPUA.PARTY_ID = HP.PARTY_ID
+   AND HPUA.STATUS_FLAG IN ('A', 'I')
+   AND HPUA.PARTY_USAGE_CODE = 'SUPPLIER_CONTACT'
+   AND HCPP.OWNER_TABLE_NAME(+) = 'HZ_PARTIES'
+   AND HCPP.OWNER_TABLE_ID(+) = HZR.PARTY_ID
+   AND HCPP.PHONE_LINE_TYPE(+) = 'GEN'
+   AND HCPP.CONTACT_POINT_TYPE(+) = 'PHONE'
+
+   AND HCPF.OWNER_TABLE_NAME(+) = 'HZ_PARTIES'
+   AND HCPF.OWNER_TABLE_ID(+) = HZR.PARTY_ID
+   AND HCPF.PHONE_LINE_TYPE(+) = 'FAX'
+   AND HCPF.CONTACT_POINT_TYPE(+) = 'PHONE'
+   AND HCPF.STATUS(+) = 'A'
+
+      -- BUG 8275853,8517744
+   AND HCPP.PRIMARY_FLAG(+) = 'Y'
+      -- BUG 8275853,8517744
+   AND HCPE.OWNER_TABLE_NAME(+) = 'HZ_PARTIES'
+   AND HCPE.OWNER_TABLE_ID(+) = HZR.PARTY_ID
+   AND HCPE.CONTACT_POINT_TYPE(+) = 'EMAIL'
+      -- BUG 8275853,8517744
+   AND HCPE.PRIMARY_FLAG(+) = 'Y' -- BUG 8275853,8517744
+   AND (HCPE.STATUS IS NULL OR HCPE.STATUS IN ('A', 'I'))
+   AND (HCPP.STATUS IS NULL OR HCPP.STATUS IN ('A', 'I'))
+      -- commenting for Bug 6076854 --
+   AND (HPUA.EFFECTIVE_END_DATE IS NULL OR HPUA.EFFECTIVE_END_DATE > SYSDATE)
+-- and HCPE.EMAIL_ADDRESS='stpengwei@yahoo.com.cn'
+-- and HP.PERSON_FIRST_NAME = '彭伟'
+;
+/

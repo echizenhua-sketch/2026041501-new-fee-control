@@ -1,0 +1,7 @@
+# Local compile/download/install runtime artifacts.
+*.log
+*_spoolfile.txt
+*_sqltempfile.sql
+download_xdf.log
+install_xdf.log
+L*.log

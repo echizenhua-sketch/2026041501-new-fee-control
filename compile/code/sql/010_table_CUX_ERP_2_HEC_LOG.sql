@@ -1,0 +1,77 @@
+Create Table CUX.CUX_ERP_2_HEC_LOG
+(
+ LOG_ID Number Not Null,
+ PACKAGE_NAME Varchar2(250),
+ PROCEDURE_NAME Varchar2(250),
+ FUNCTION_NAME Varchar2(250),
+ REQ_MSG CLOB,
+ RET_MSG CLOB,
+ STATUS Varchar2(250),
+ ERR_MSG Varchar2(4000),
+ ORGANIZATION_ID Number,
+ DESCRIPTION Varchar2(4000),
+ SOURCE_CODE Varchar2(30),
+ SOURCE_LINE_ID Number,
+ SOURCE_REFERENCE Varchar2(100),
+ PROCESS_GROUP_ID Number,
+ PROCESS_STATUS Varchar2(10) Default 'PENDING',
+ PROCESS_DATE Date,
+ PROCESS_MESSAGE Varchar2(4000),
+ OBJECT_VERSION_NUMBER Number Default 1,
+ CREATION_DATE DATE default sysdate not null,
+ CREATED_BY NUMBER default -1 not null,
+ LAST_UPDATED_BY NUMBER default -1 not null,
+ LAST_UPDATE_DATE DATE default sysdate not null,
+ LAST_UPDATE_LOGIN NUMBER,
+ PROGRAM_APPLICATION_ID NUMBER,
+ PROGRAM_ID NUMBER,
+ PROGRAM_UPDATE_DATE DATE,
+ REQUEST_ID NUMBER,
+ ATTRIBUTE_CATEGORY VARCHAR2(30),
+ ATTRIBUTE1 VARCHAR2(240),
+ ATTRIBUTE2 VARCHAR2(240),
+ ATTRIBUTE3 VARCHAR2(240),
+ ATTRIBUTE4 VARCHAR2(240),
+ ATTRIBUTE5 VARCHAR2(240),
+ ATTRIBUTE6 VARCHAR2(240),
+ ATTRIBUTE7 VARCHAR2(240),
+ ATTRIBUTE8 VARCHAR2(240),
+ ATTRIBUTE9 VARCHAR2(240),
+ ATTRIBUTE10 VARCHAR2(240),
+ ATTRIBUTE11 VARCHAR2(240),
+ ATTRIBUTE12 VARCHAR2(240),
+ ATTRIBUTE13 VARCHAR2(240),
+ ATTRIBUTE14 VARCHAR2(240),
+ ATTRIBUTE15 VARCHAR2(240)
+);
+comment on table CUX.CUX_ERP_2_HEC_LOG is 'CUX_ERP对接HEC日志表';
+comment on column CUX.CUX_ERP_2_HEC_LOG.LOG_ID is '表ID，主键，供其他表做外键';
+comment on column CUX.CUX_ERP_2_HEC_LOG.PACKAGE_NAME is '包名';
+comment on column CUX.CUX_ERP_2_HEC_LOG.PROCEDURE_NAME is '存储过程名';
+comment on column CUX.CUX_ERP_2_HEC_LOG.FUNCTION_NAME is '函数名';
+comment on column CUX.CUX_ERP_2_HEC_LOG.REQ_MSG is '请求报文';
+comment on column CUX.CUX_ERP_2_HEC_LOG.RET_MSG is '返回报文';
+comment on column CUX.CUX_ERP_2_HEC_LOG.STATUS is '状态';
+comment on column CUX.CUX_ERP_2_HEC_LOG.ERR_MSG is '处理信息';
+comment on column CUX.CUX_ERP_2_HEC_LOG.ORGANIZATION_ID is '组织ID';
+comment on column CUX.CUX_ERP_2_HEC_LOG.DESCRIPTION is '备注，有条件的话做成多行文本';
+comment on column CUX.CUX_ERP_2_HEC_LOG.SOURCE_CODE is '源系统代码，追溯字段，默认=当前Node';
+comment on column CUX.CUX_ERP_2_HEC_LOG.SOURCE_LINE_ID is '源系统行ID，追溯字段，默认=本表ID';
+comment on column CUX.CUX_ERP_2_HEC_LOG.SOURCE_REFERENCE is '源系统参考，显示在界面供用户看';
+comment on column CUX.CUX_ERP_2_HEC_LOG.PROCESS_GROUP_ID is '后台处理组ID，供分批、并发控制用';
+comment on column CUX.CUX_ERP_2_HEC_LOG.PROCESS_STATUS is '后台处理状态，约定：
+ENTER/数据正在录入，用户可以修改
+PENDING/用户已确认，数据可以导入
+SKIP/不需要做接口处理
+ERROR/出错，数据验证不通过
+COMPLETE/数据已经进入接口，用户不可以修改';
+comment on column CUX.CUX_ERP_2_HEC_LOG.PROCESS_DATE is '后台处理日期';
+comment on column CUX.CUX_ERP_2_HEC_LOG.PROCESS_MESSAGE is '后台处理信息';
+comment on column CUX.CUX_ERP_2_HEC_LOG.OBJECT_VERSION_NUMBER is '行版本号，用来处理锁';
+
+alter table CUX.CUX_ERP_2_HEC_LOG add constraint CUX_ERP_2_HEC_LOG_PK primary key (LOG_ID);
+Create Index CUX.CUX_ERP_2_HEC_LOG_N1 On CUX.CUX_ERP_2_HEC_LOG(SOURCE_REFERENCE) tablespace APPS_TS_TX_DATA;
+
+Create Sequence CUX.CUX_ERP_2_HEC_LOG_S Start With 10001;
+Create Synonym APPS.CUX_ERP_2_HEC_LOG_S For CUX.CUX_ERP_2_HEC_LOG_S;
+Create Synonym APPS.CUX_ERP_2_HEC_LOG For CUX.CUX_ERP_2_HEC_LOG;

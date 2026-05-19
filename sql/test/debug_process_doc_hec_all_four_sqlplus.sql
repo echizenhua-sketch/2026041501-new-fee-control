@@ -1,0 +1,1084 @@
+SET SERVEROUTPUT ON SIZE 1000000;
+SET TIMING ON;
+SET LINESIZE 240;
+SET PAGESIZE 1000;
+SET VERIFY OFF;
+WHENEVER OSERROR EXIT FAILURE;
+WHENEVER SQLERROR EXIT FAILURE ROLLBACK;
+
+PROMPT ============================================================
+PROMPT 一键调试 APPS.CUX_PROCESS_DOC_HEC_PCK 四个主入口
+PROMPT 用途:
+PROMPT 1. 自动复制/生成四类测试中间表数据
+PROMPT 2. 初始状态直接置为 ERROR/FAILED，验证无需手工改回 NEW/UNPROCESS 即可重跑
+PROMPT 3. 一次性调用 PROCESS_PREPAY_INVOICE / PROCESS_REIMB_INVOICE /
+PROMPT    PROCESS_PREPAY_APPLY / PROCESS_PAYMENT_SCHEDULE
+PROMPT 注意:
+PROMPT - 本脚本会真实写入 EMSTOERP 中间表并调用 AP 标准接口
+PROMPT - 包过程内部会 COMMIT
+PROMPT - 业务日期固定为 2025-10-30，避免当前日期 AP 会计期关闭导致误判
+PROMPT ============================================================
+
+COLUMN RUN_TAG NEW_VALUE RUN_TAG
+SELECT TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS') RUN_TAG
+  FROM DUAL;
+
+COLUMN P_PREPAY_NO NEW_VALUE P_PREPAY_NO
+COLUMN P_REIMB_NO NEW_VALUE P_REIMB_NO
+SELECT 'J' || SUBSTR('&RUN_TAG', 3) AS P_PREPAY_NO,
+       'B' || SUBSTR('&RUN_TAG', 3) AS P_REIMB_NO
+  FROM DUAL;
+
+DEFINE P_PREPAY_TEMPLATE_ID = 77848
+DEFINE P_REIMB_TEMPLATE_ID = 269314
+DEFINE P_APPLY_TEMPLATE_SOURCE_ID = CODEX_P0_APPLY_20260507_01
+DEFINE P_OPEN_GL_DATE = 2025-10-30
+DEFINE P_PREPAY_COMPANY_CODE = 102
+DEFINE P_REIMB_COMPANY_CODE = 100
+DEFINE P_APPLY_COMPANY_CODE = 102
+DEFINE P_PAY_COMPANY_CODE = 100
+DEFINE P_PREPAY_EMS_NAME = 10006328
+DEFINE P_APPLY_NUM = B260507P0A01
+DEFINE P_APPLY_AMOUNT = 1
+DEFINE P_PREPAY_SOURCE_ID = CODEX_ALL_PREPAY_&RUN_TAG
+DEFINE P_PREPAY_SOURCE_LINE_PREFIX = CODEX_ALL_PREPAY_L_&RUN_TAG
+DEFINE P_REIMB_SOURCE_ID = CODEX_ALL_REIMB_&RUN_TAG
+DEFINE P_REIMB_SOURCE_LINE_PREFIX = CODEX_ALL_REIMB_L_&RUN_TAG
+DEFINE P_APPLY_SOURCE_ID = CODEX_ALL_APPLY_&RUN_TAG
+DEFINE P_PAY_SOURCE_ID = CODEX_ALL_PAY_&RUN_TAG
+
+COLUMN METHOD FORMAT A30
+COLUMN DOC_NUM FORMAT A40
+COLUMN SOURCE_ID FORMAT A40
+COLUMN STATUS_CODE FORMAT A20
+COLUMN RETURN_CODE FORMAT A30
+COLUMN RETURN_MSG FORMAT A120
+COLUMN INT_STATUS FORMAT A20
+COLUMN INT_CODE FORMAT A30
+COLUMN INT_MES FORMAT A120
+COLUMN OBJECT_VERSION_NUMBER FORMAT 999999
+COLUMN REQUEST_ID FORMAT 999999999999
+
+PROMPT
+PROMPT 0. 本次运行参数
+SELECT '&RUN_TAG' AS RUN_TAG,
+       '&P_PREPAY_NO' AS PREPAY_DOC_NUM,
+       '&P_REIMB_NO' AS REIMB_DOC_NUM,
+       '&P_APPLY_NUM' AS APPLY_DOC_NUM,
+       '&P_OPEN_GL_DATE' AS OPEN_GL_DATE
+  FROM DUAL;
+
+PROMPT
+PROMPT 1. 生成预付款发票、报销发票、预付款核销三类 ERROR 测试中间表数据
+DECLARE
+   L_NEW_CHECK_REQUEST_ID     NUMBER;
+   L_NEXT_CHECK_LINE_IFACE_ID NUMBER;
+   L_NEW_REIMB_INTERFACE_ID   NUMBER;
+   L_APPLY_INTERFACE_ID       NUMBER;
+BEGIN
+   -- 1.1 预付款发票：复制已验证样本，初始状态置为 ERROR，用于验证 PROCESS_PREPAY_INVOICE 可直接重跑错误数据。
+   SELECT EMSTOERP.CUX_CHECKS_REQUEST_H_S.NEXTVAL
+     INTO L_NEW_CHECK_REQUEST_ID
+     FROM DUAL;
+
+   SELECT NVL(MAX(L.INTERFACE_ID), 0) + 1
+     INTO L_NEXT_CHECK_LINE_IFACE_ID
+     FROM EMSTOERP.CUX_CHECKS_REQUEST_L L;
+
+   INSERT INTO EMSTOERP.CUX_CHECKS_REQUEST_H
+      (CHECK_REQUEST_ID,
+       CHECK_REQUEST_NUMBER,
+       PAYMENT_TYPE,
+       PAYMENT_TYPE_DESC,
+       CHECK_ID,
+       CHECK_NUMBER,
+       EXPORT_FLAG,
+       MODULE_FLAG,
+       VENDOR_ID,
+       VENDOR_CODE,
+       VENDOR_NAME,
+       VENDOR_SITE_ID,
+       VENDOR_ADDRESS,
+       AMOUNT,
+       CURRENCY_CODE,
+       CHECK_DATE,
+       GL_DATE,
+       INVOICE_NUM,
+       STATUS,
+       REMARK,
+       ORG_ID,
+       CREATED_BY,
+       CREATION_DATE,
+       LAST_UPDATED_BY,
+       LAST_UPDATE_DATE,
+       ATTRIBUTE_CATEGORY,
+       ATTRIBUTE1,
+       ATTRIBUTE2,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       ATTRIBUTE5,
+       ATTRIBUTE6,
+       ATTRIBUTE7,
+       ATTRIBUTE8,
+       ATTRIBUTE9,
+       ATTRIBUTE10,
+       ATTRIBUTE11,
+       ATTRIBUTE12,
+       ATTRIBUTE13,
+       ATTRIBUTE14,
+       ATTRIBUTE15,
+       OPP_NAME,
+       OPP_ACCOUNT_CODE,
+       ERP_BANK_PARTY_ID,
+       ERP_BRANCH_PARTY_ID,
+       ERP_USER_ID,
+       OPP_ACCOUNT_NAME,
+       OPP_ACCOUNT_BANK,
+       OPP_PROVINCE,
+       OPP_CITY,
+       ACCOUNT_FLAG,
+       INTERFACE_ID,
+       PROXY_USER,
+       EMS_CHECK_ID,
+       EMS_CHECK_NUM,
+       INT_STATUS,
+       INT_MES,
+       INT_CODE,
+       ATTRIBUTE17,
+       ATTRIBUTE18,
+       ATTRIBUTE16,
+       SOURCE,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   SELECT L_NEW_CHECK_REQUEST_ID,
+          '&P_PREPAY_NO',
+          H.PAYMENT_TYPE,
+          H.PAYMENT_TYPE_DESC,
+          H.CHECK_ID,
+          H.CHECK_NUMBER,
+          H.EXPORT_FLAG,
+          H.MODULE_FLAG,
+          H.VENDOR_ID,
+          H.VENDOR_CODE,
+          H.VENDOR_NAME,
+          H.VENDOR_SITE_ID,
+          H.VENDOR_ADDRESS,
+          H.AMOUNT,
+          H.CURRENCY_CODE,
+          DATE '&P_OPEN_GL_DATE',
+          DATE '&P_OPEN_GL_DATE',
+          '&P_PREPAY_NO',
+          H.STATUS,
+          H.REMARK,
+          H.ORG_ID,
+          H.CREATED_BY,
+          SYSDATE,
+          H.LAST_UPDATED_BY,
+          SYSDATE,
+          H.ATTRIBUTE_CATEGORY,
+          H.ATTRIBUTE1,
+          H.ATTRIBUTE2,
+          H.ATTRIBUTE3,
+          H.ATTRIBUTE4,
+          H.ATTRIBUTE5,
+          H.ATTRIBUTE6,
+          H.ATTRIBUTE7,
+          H.ATTRIBUTE8,
+          H.ATTRIBUTE9,
+          H.ATTRIBUTE10,
+          H.ATTRIBUTE11,
+          H.ATTRIBUTE12,
+          H.ATTRIBUTE13,
+          H.ATTRIBUTE14,
+          H.ATTRIBUTE15,
+          H.OPP_NAME,
+          H.OPP_ACCOUNT_CODE,
+          H.ERP_BANK_PARTY_ID,
+          H.ERP_BRANCH_PARTY_ID,
+          H.ERP_USER_ID,
+          H.OPP_ACCOUNT_NAME,
+          H.OPP_ACCOUNT_BANK,
+          H.OPP_PROVINCE,
+          H.OPP_CITY,
+          H.ACCOUNT_FLAG,
+          H.INTERFACE_ID,
+          H.PROXY_USER,
+          TO_NUMBER(SUBSTR('&RUN_TAG', 3)),
+          '&P_PREPAY_NO',
+          'ERROR',
+          'CODEX自动重跑验证：初始ERROR状态',
+          'CODEX_ERR',
+          H.ATTRIBUTE17,
+          H.ATTRIBUTE18,
+          H.ATTRIBUTE16,
+          H.SOURCE,
+          '&P_PREPAY_SOURCE_ID',
+          1,
+          NULL
+     FROM EMSTOERP.CUX_CHECKS_REQUEST_H H
+    WHERE H.CHECK_REQUEST_ID = TO_NUMBER('&P_PREPAY_TEMPLATE_ID');
+
+   INSERT INTO EMSTOERP.CUX_CHECKS_REQUEST_L
+      (CHECK_REQUEST_ID,
+       INVOICE_ID,
+       INVOICE_NUM,
+       PAYMENT_NUM,
+       AMOUNT,
+       PAYMENT_AMOUNT,
+       VENDOR_ID,
+       REMARK,
+       ORG_ID,
+       CREATED_BY,
+       CREATION_DATE,
+       LAST_UPDATED_BY,
+       LAST_UPDATE_DATE,
+       ATTRIBUTE_CATEGORY,
+       ATTRIBUTE1,
+       ATTRIBUTE2,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       ATTRIBUTE5,
+       ATTRIBUTE6,
+       ATTRIBUTE7,
+       ATTRIBUTE8,
+       ATTRIBUTE9,
+       ATTRIBUTE10,
+       ATTRIBUTE11,
+       ATTRIBUTE12,
+       ATTRIBUTE13,
+       ATTRIBUTE14,
+       ATTRIBUTE15,
+       VENDOR_SITE_ID,
+       ERP_BATCH_NAME,
+       DETAIL_BUDGET_ITEM,
+       PROCESS_STATUS,
+       INTERFACE_ID,
+       SOURCE_LINE_ID)
+   SELECT L_NEW_CHECK_REQUEST_ID,
+          L.INVOICE_ID,
+          '&P_PREPAY_NO',
+          L.PAYMENT_NUM,
+          L.AMOUNT,
+          L.PAYMENT_AMOUNT,
+          L.VENDOR_ID,
+          L.REMARK,
+          L.ORG_ID,
+          L.CREATED_BY,
+          SYSDATE,
+          L.LAST_UPDATED_BY,
+          SYSDATE,
+          L.ATTRIBUTE_CATEGORY,
+          L.ATTRIBUTE1,
+          L.ATTRIBUTE2,
+          L.ATTRIBUTE3,
+          L.ATTRIBUTE4,
+          L.ATTRIBUTE5,
+          L.ATTRIBUTE6,
+          L.ATTRIBUTE7,
+          L.ATTRIBUTE8,
+          L.ATTRIBUTE9,
+          L.ATTRIBUTE10,
+          L.ATTRIBUTE11,
+          L.ATTRIBUTE12,
+          L.ATTRIBUTE13,
+          L.ATTRIBUTE14,
+          L.ATTRIBUTE15,
+          L.VENDOR_SITE_ID,
+          L.ERP_BATCH_NAME,
+          L.DETAIL_BUDGET_ITEM,
+          L.PROCESS_STATUS,
+          L_NEXT_CHECK_LINE_IFACE_ID + L.RN - 1,
+          '&P_PREPAY_SOURCE_LINE_PREFIX' || '_' || L.RN
+     FROM (SELECT L.*,
+                  ROW_NUMBER() OVER(ORDER BY L.PAYMENT_NUM, L.INTERFACE_ID) RN
+             FROM EMSTOERP.CUX_CHECKS_REQUEST_L L
+            WHERE L.CHECK_REQUEST_ID = TO_NUMBER('&P_PREPAY_TEMPLATE_ID')) L;
+
+   IF SQL%ROWCOUNT = 0 THEN
+      RAISE_APPLICATION_ERROR(-20001, '未复制到预付款发票行样本');
+   END IF;
+
+   -- 1.2 报销发票：复制已验证样本，初始状态置为 ERROR，用于验证 PROCESS_REIMB_INVOICE 可直接重跑错误数据。
+   SELECT EMSTOERP.CUX_REIMB_INVOICE_H_S.NEXTVAL
+     INTO L_NEW_REIMB_INTERFACE_ID
+     FROM DUAL;
+
+   INSERT INTO EMSTOERP.CUX_REIMB_INVOICE_H
+      (INVOICE_INTERFACE_ID,
+       INVOICE_NUM,
+       INVOICE_TYPE_LOOKUP_CODE,
+       BATCH_NAME,
+       ORG_ID,
+       INVOICE_DATE,
+       GL_DATE,
+       RECEIVE_START_DATE,
+       RECEIVE_END_DATE,
+       VENDOR_ID,
+       VENDOR_NUM,
+       VENDOR_NAME,
+       VENDOR_SITE_ID,
+       VENDOR_SITE_CODE,
+       ENTERED_AMOUNT,
+       ENTERED_CURRENCY_CODE,
+       DESCRIPTION,
+       EXCHANGE_RATE,
+       EXCHANGE_RATE_TYPE,
+       EXCHANGE_DATE,
+       TERMS_ID,
+       PAYMENT_METHOD_CODE,
+       CHARGE_FLAG,
+       LOAD_BATCH,
+       LAST_UPDATE_DATE,
+       LAST_UPDATED_BY,
+       LAST_UPDATE_LOGIN,
+       CREATION_DATE,
+       CREATED_BY,
+       ATTRIBUTE1,
+       ATTRIBUTE2,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       ATTRIBUTE5,
+       ATTRIBUTE6,
+       ATTRIBUTE7,
+       ATTRIBUTE8,
+       ATTRIBUTE9,
+       ATTRIBUTE10,
+       ATTRIBUTE11,
+       ATTRIBUTE12,
+       ATTRIBUTE13,
+       ATTRIBUTE14,
+       ATTRIBUTE15,
+       PROXY_USER,
+       INTERFACE_ID,
+       GROUP_ID,
+       EMS_INVOICE_ID,
+       EMS_INVOICE_NUM,
+       INT_STATUS,
+       INT_MES,
+       INT_CODE,
+       SOURCE,
+       OPP_NAME,
+       OPP_ACCOUNT_CODE,
+       ERP_BANK_PARTY_ID,
+       ERP_BRANCH_PARTY_ID,
+       ERP_USER_ID,
+       OPP_ACCOUNT_NAME,
+       OPP_ACCOUNT_BANK,
+       OPP_PROVINCE,
+       OPP_CITY,
+       CAPITAL_MODEL,
+       ATTRIBUTE_CATEGORY,
+       ATTRIBUTE18,
+       ATTRIBUTE19,
+       ATTRIBUTE16,
+       ATTRIBUTE17,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   SELECT L_NEW_REIMB_INTERFACE_ID,
+          '&P_REIMB_NO',
+          H.INVOICE_TYPE_LOOKUP_CODE,
+          H.BATCH_NAME,
+          H.ORG_ID,
+          DATE '&P_OPEN_GL_DATE',
+          DATE '&P_OPEN_GL_DATE',
+          H.RECEIVE_START_DATE,
+          H.RECEIVE_END_DATE,
+          H.VENDOR_ID,
+          H.VENDOR_NUM,
+          H.VENDOR_NAME,
+          H.VENDOR_SITE_ID,
+          H.VENDOR_SITE_CODE,
+          H.ENTERED_AMOUNT,
+          H.ENTERED_CURRENCY_CODE,
+          H.DESCRIPTION,
+          H.EXCHANGE_RATE,
+          H.EXCHANGE_RATE_TYPE,
+          H.EXCHANGE_DATE,
+          H.TERMS_ID,
+          H.PAYMENT_METHOD_CODE,
+          H.CHARGE_FLAG,
+          H.LOAD_BATCH,
+          SYSDATE,
+          H.LAST_UPDATED_BY,
+          H.LAST_UPDATE_LOGIN,
+          SYSDATE,
+          H.CREATED_BY,
+          H.ATTRIBUTE1,
+          H.ATTRIBUTE2,
+          H.ATTRIBUTE3,
+          H.ATTRIBUTE4,
+          H.ATTRIBUTE5,
+          H.ATTRIBUTE6,
+          H.ATTRIBUTE7,
+          H.ATTRIBUTE8,
+          H.ATTRIBUTE9,
+          H.ATTRIBUTE10,
+          H.ATTRIBUTE11,
+          H.ATTRIBUTE12,
+          H.ATTRIBUTE13,
+          H.ATTRIBUTE14,
+          H.ATTRIBUTE15,
+          H.PROXY_USER,
+          H.INTERFACE_ID,
+          H.GROUP_ID,
+          TO_NUMBER(SUBSTR('&RUN_TAG', 3)),
+          '&P_REIMB_NO',
+          'ERROR',
+          'CODEX自动重跑验证：初始ERROR状态',
+          'CODEX_ERR',
+          H.SOURCE,
+          H.OPP_NAME,
+          H.OPP_ACCOUNT_CODE,
+          H.ERP_BANK_PARTY_ID,
+          H.ERP_BRANCH_PARTY_ID,
+          H.ERP_USER_ID,
+          H.OPP_ACCOUNT_NAME,
+          H.OPP_ACCOUNT_BANK,
+          H.OPP_PROVINCE,
+          H.OPP_CITY,
+          H.CAPITAL_MODEL,
+          H.ATTRIBUTE_CATEGORY,
+          H.ATTRIBUTE18,
+          H.ATTRIBUTE19,
+          H.ATTRIBUTE16,
+          H.ATTRIBUTE17,
+          '&P_REIMB_SOURCE_ID',
+          1,
+          NULL
+     FROM EMSTOERP.CUX_REIMB_INVOICE_H H
+    WHERE H.INVOICE_INTERFACE_ID = TO_NUMBER('&P_REIMB_TEMPLATE_ID');
+
+   INSERT INTO EMSTOERP.CUX_REIMB_INVOICE_L
+      (INVOICE_INTERFACE_ID,
+       INVOICE_LINE_ID,
+       LINE_NUMBER,
+       DESCRIPTION,
+       ENTERED_AMOUNT,
+       LAST_UPDATE_DATE,
+       LAST_UPDATED_BY,
+       LAST_UPDATE_LOGIN,
+       CREATION_DATE,
+       CREATED_BY,
+       ATTRIBUTE1,
+       ATTRIBUTE2,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       ATTRIBUTE5,
+       ATTRIBUTE6,
+       ATTRIBUTE7,
+       ATTRIBUTE8,
+       ATTRIBUTE9,
+       ATTRIBUTE10,
+       ATTRIBUTE11,
+       ATTRIBUTE12,
+       ATTRIBUTE13,
+       ATTRIBUTE14,
+       ATTRIBUTE15,
+       CODE_COMBINATION_ID,
+       SEGMENT1,
+       SEGMENT2,
+       SEGMENT3,
+       SEGMENT4,
+       SEGMENT5,
+       SEGMENT6,
+       SEGMENT7,
+       SEGMENT8,
+       SEGMENT9,
+       SEGMENT10,
+       SEGMENT11,
+       SEGMENT12,
+       SEGMENT13,
+       SEGMENT14,
+       SEGMENT15,
+       PO_NUMBER,
+       ITEM_CODE,
+       SOURCE_LINE_ID)
+   SELECT L_NEW_REIMB_INTERFACE_ID,
+          EMSTOERP.CUX_REIMB_INVOICE_L_S.NEXTVAL,
+          L.LINE_NUMBER,
+          L.DESCRIPTION,
+          L.ENTERED_AMOUNT,
+          SYSDATE,
+          L.LAST_UPDATED_BY,
+          L.LAST_UPDATE_LOGIN,
+          SYSDATE,
+          L.CREATED_BY,
+          L.ATTRIBUTE1,
+          L.ATTRIBUTE2,
+          L.ATTRIBUTE3,
+          L.ATTRIBUTE4,
+          L.ATTRIBUTE5,
+          L.ATTRIBUTE6,
+          L.ATTRIBUTE7,
+          L.ATTRIBUTE8,
+          L.ATTRIBUTE9,
+          L.ATTRIBUTE10,
+          L.ATTRIBUTE11,
+          L.ATTRIBUTE12,
+          L.ATTRIBUTE13,
+          L.ATTRIBUTE14,
+          L.ATTRIBUTE15,
+          L.CODE_COMBINATION_ID,
+          L.SEGMENT1,
+          L.SEGMENT2,
+          L.SEGMENT3,
+          L.SEGMENT4,
+          L.SEGMENT5,
+          L.SEGMENT6,
+          L.SEGMENT7,
+          L.SEGMENT8,
+          L.SEGMENT9,
+          L.SEGMENT10,
+          L.SEGMENT11,
+          L.SEGMENT12,
+          L.SEGMENT13,
+          L.SEGMENT14,
+          L.SEGMENT15,
+          L.PO_NUMBER,
+          L.ITEM_CODE,
+          '&P_REIMB_SOURCE_LINE_PREFIX' || '_' || L.RN
+     FROM (SELECT L.*,
+                  ROW_NUMBER() OVER(ORDER BY L.LINE_NUMBER, L.INVOICE_LINE_ID) RN
+             FROM EMSTOERP.CUX_REIMB_INVOICE_L L
+            WHERE L.INVOICE_INTERFACE_ID = TO_NUMBER('&P_REIMB_TEMPLATE_ID')) L;
+
+   IF SQL%ROWCOUNT = 0 THEN
+      RAISE_APPLICATION_ERROR(-20002, '未复制到报销发票行样本');
+   END IF;
+
+   -- 1.3 预付款核销：复制已验证样本，初始状态置为 ERROR，用于验证 PROCESS_PREPAY_APPLY 可直接重跑错误数据。
+   SELECT EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY_S.NEXTVAL
+     INTO L_APPLY_INTERFACE_ID
+     FROM DUAL;
+
+   INSERT INTO EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY
+      (INTERFACE_ID,
+       PROXY_USER,
+       ORG_ID,
+       APPLY_DATE,
+       VENDOR_ID,
+       PREPAY_NUM,
+       AMOUNT,
+       CURRENCY_CODE,
+       APPLY_NUM,
+       INT_STATUS,
+       INT_MES,
+       INT_CODE,
+       EMS_CHECK_ID,
+       EMS_CHECK_NUM,
+       EMS_INVOICE_ID,
+       EMS_INVOICE_NUM,
+       LAST_UPDATE_DATE,
+       LAST_UPDATED_BY,
+       LAST_UPDATE_LOGIN,
+       CREATION_DATE,
+       CREATED_BY,
+       ATTRIBUTE1,
+       ATTRIBUTE2,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       ATTRIBUTE5,
+       ATTRIBUTE6,
+       ATTRIBUTE7,
+       ATTRIBUTE8,
+       ATTRIBUTE9,
+       ATTRIBUTE10,
+       ATTRIBUTE11,
+       ATTRIBUTE12,
+       ATTRIBUTE13,
+       ATTRIBUTE14,
+       ATTRIBUTE15,
+       ATTRIBUTE_CATEGORY,
+       VENDOR_SITE_ID,
+       CHECK_REQUEST_ID,
+       CHECK_REQUEST_NUMBER,
+       FEE_LOAN_ID,
+       REPAY_INFO_L_ID,
+       BILL_TYPE,
+       MES_INTERFACE_ID,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   SELECT L_APPLY_INTERFACE_ID,
+          A.PROXY_USER,
+          A.ORG_ID,
+          DATE '&P_OPEN_GL_DATE',
+          A.VENDOR_ID,
+          A.PREPAY_NUM,
+          TO_NUMBER('&P_APPLY_AMOUNT'),
+          A.CURRENCY_CODE,
+          A.APPLY_NUM,
+          'ERROR',
+          'CODEX自动重跑验证：初始ERROR状态',
+          'CODEX_ERR',
+          A.EMS_CHECK_ID,
+          A.EMS_CHECK_NUM,
+          A.EMS_INVOICE_ID,
+          A.EMS_INVOICE_NUM,
+          SYSDATE,
+          A.LAST_UPDATED_BY,
+          A.LAST_UPDATE_LOGIN,
+          SYSDATE,
+          A.CREATED_BY,
+          A.ATTRIBUTE1,
+          A.ATTRIBUTE2,
+          A.ATTRIBUTE3,
+          A.ATTRIBUTE4,
+          A.ATTRIBUTE5,
+          A.ATTRIBUTE6,
+          A.ATTRIBUTE7,
+          A.ATTRIBUTE8,
+          A.ATTRIBUTE9,
+          A.ATTRIBUTE10,
+          A.ATTRIBUTE11,
+          A.ATTRIBUTE12,
+          A.ATTRIBUTE13,
+          A.ATTRIBUTE14,
+          A.ATTRIBUTE15,
+          A.ATTRIBUTE_CATEGORY,
+          A.VENDOR_SITE_ID,
+          A.CHECK_REQUEST_ID,
+          A.CHECK_REQUEST_NUMBER,
+          A.FEE_LOAN_ID,
+          A.REPAY_INFO_L_ID,
+          A.BILL_TYPE,
+          A.MES_INTERFACE_ID,
+          '&P_APPLY_SOURCE_ID',
+          1,
+          NULL
+     FROM EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY A
+    WHERE A.SOURCE_ID = '&P_APPLY_TEMPLATE_SOURCE_ID';
+
+   IF SQL%ROWCOUNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20003,
+                              '未能基于模板生成核销测试数据，TEMPLATE_SOURCE_ID=&P_APPLY_TEMPLATE_SOURCE_ID');
+   END IF;
+
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('生成 ERROR 测试数据完成：PREPAY_SOURCE=&P_PREPAY_SOURCE_ID, REIMB_SOURCE=&P_REIMB_SOURCE_ID, APPLY_SOURCE=&P_APPLY_SOURCE_ID');
+EXCEPTION
+   WHEN OTHERS THEN
+      ROLLBACK;
+      DBMS_OUTPUT.PUT_LINE('生成 ERROR 测试数据失败: ' || SQLCODE || '-' || SQLERRM);
+      DBMS_OUTPUT.PUT_LINE(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+      RAISE;
+END;
+/
+
+PROMPT
+PROMPT 2. 调用前检查: 三类 ERROR 候选记录
+SELECT METHOD,
+       DOC_NUM,
+       SOURCE_ID,
+       STATUS_CODE,
+       RETURN_CODE,
+       RETURN_MSG
+  FROM (SELECT 'PROCESS_PREPAY_INVOICE' METHOD,
+               H.CHECK_REQUEST_NUMBER DOC_NUM,
+               H.SOURCE_ID,
+               H.INT_STATUS STATUS_CODE,
+               H.INT_CODE RETURN_CODE,
+               SUBSTR(H.INT_MES, 1, 120) RETURN_MSG
+          FROM EMSTOERP.CUX_CHECKS_REQUEST_H H
+         WHERE H.SOURCE_ID = '&P_PREPAY_SOURCE_ID'
+        UNION ALL
+        SELECT 'PROCESS_REIMB_INVOICE' METHOD,
+               H.INVOICE_NUM DOC_NUM,
+               H.SOURCE_ID,
+               H.INT_STATUS STATUS_CODE,
+               H.INT_CODE RETURN_CODE,
+               SUBSTR(H.INT_MES, 1, 120) RETURN_MSG
+          FROM EMSTOERP.CUX_REIMB_INVOICE_H H
+         WHERE H.SOURCE_ID = '&P_REIMB_SOURCE_ID'
+        UNION ALL
+        SELECT 'PROCESS_PREPAY_APPLY' METHOD,
+               A.APPLY_NUM DOC_NUM,
+               A.SOURCE_ID,
+               A.INT_STATUS STATUS_CODE,
+               A.INT_CODE RETURN_CODE,
+               SUBSTR(A.INT_MES, 1, 120) RETURN_MSG
+          FROM EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY A
+         WHERE A.SOURCE_ID = '&P_APPLY_SOURCE_ID')
+ ORDER BY METHOD;
+
+PROMPT
+PROMPT 3. 调用 PROCESS_PREPAY_INVOICE，验证 ERROR 预付款发票自动重跑
+BEGIN
+   -- 连续调用多个 EBS 标准接口前清理包级缓存，避免上一入口的标准包状态影响下一入口。
+   DBMS_SESSION.RESET_PACKAGE;
+END;
+/
+
+DECLARE
+   L_ERRBUF  VARCHAR2(1000);
+   L_RETCODE VARCHAR2(100);
+   L_STATUS  VARCHAR2(50);
+   L_MSG     VARCHAR2(1000);
+BEGIN
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_PREPAY_INVOICE(ERRBUF         => L_ERRBUF,
+                                                       RETCODE        => L_RETCODE,
+                                                       P_COMPANY_CODE => TO_NUMBER('&P_PREPAY_COMPANY_CODE'),
+                                                       P_BATCH_NAME   => 'CODEX_ALL_PREPAY',
+                                                       P_EMS_NAME     => '&P_PREPAY_EMS_NAME',
+                                                       P_CHECK_REQUEST_NUMBER => '&P_PREPAY_NO');
+
+   DBMS_OUTPUT.PUT_LINE('PROCESS_PREPAY_INVOICE RETCODE=' || NVL(L_RETCODE, '<NULL>'));
+   DBMS_OUTPUT.PUT_LINE('PROCESS_PREPAY_INVOICE ERRBUF=' || NVL(L_ERRBUF, '<NULL>'));
+
+   SELECT H.INT_STATUS,
+          SUBSTR(H.INT_MES, 1, 1000)
+     INTO L_STATUS,
+          L_MSG
+     FROM EMSTOERP.CUX_CHECKS_REQUEST_H H
+    WHERE H.SOURCE_ID = '&P_PREPAY_SOURCE_ID';
+
+   IF L_STATUS <> 'COMPLETE' THEN
+      RAISE_APPLICATION_ERROR(-20101,
+                              'PROCESS_PREPAY_INVOICE 未成功，STATUS=' ||
+                              L_STATUS || '，MSG=' || L_MSG);
+   END IF;
+END;
+/
+
+PROMPT
+PROMPT 4. 调用 PROCESS_REIMB_INVOICE，验证 ERROR 报销发票自动重跑
+BEGIN
+   -- 连续调用多个 EBS 标准接口前清理包级缓存，避免上一入口的标准包状态影响下一入口。
+   DBMS_SESSION.RESET_PACKAGE;
+END;
+/
+
+DECLARE
+   L_ERRBUF  VARCHAR2(1000);
+   L_RETCODE VARCHAR2(100);
+   L_STATUS  VARCHAR2(50);
+   L_MSG     VARCHAR2(1000);
+BEGIN
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_REIMB_INVOICE(ERRBUF         => L_ERRBUF,
+                                                      RETCODE        => L_RETCODE,
+                                                      P_COMPANY_CODE => TO_NUMBER('&P_REIMB_COMPANY_CODE'),
+                                                      P_BATCH_NAME   => NULL,
+                                                      P_GROUP_ID     => NULL,
+                                                      P_INVOICE_NUM  => '&P_REIMB_NO');
+
+   DBMS_OUTPUT.PUT_LINE('PROCESS_REIMB_INVOICE RETCODE=' || NVL(L_RETCODE, '<NULL>'));
+   DBMS_OUTPUT.PUT_LINE('PROCESS_REIMB_INVOICE ERRBUF=' || NVL(L_ERRBUF, '<NULL>'));
+
+   SELECT H.INT_STATUS,
+          SUBSTR(H.INT_MES, 1, 1000)
+     INTO L_STATUS,
+          L_MSG
+     FROM EMSTOERP.CUX_REIMB_INVOICE_H H
+    WHERE H.SOURCE_ID = '&P_REIMB_SOURCE_ID';
+
+   IF L_STATUS <> 'COMPLETE' THEN
+      RAISE_APPLICATION_ERROR(-20102,
+                              'PROCESS_REIMB_INVOICE 未成功，STATUS=' ||
+                              L_STATUS || '，MSG=' || L_MSG);
+   END IF;
+END;
+/
+
+PROMPT
+PROMPT 5. 基于新生成的报销 AP 发票创建 ERROR 付款计划测试数据
+DECLARE
+   L_INTERFACE_ID NUMBER;
+   L_PAYMENT_AMT  NUMBER;
+BEGIN
+   SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL
+     INTO L_INTERFACE_ID
+     FROM DUAL;
+
+   SELECT AIA.INVOICE_AMOUNT - NVL(AIA.AMOUNT_PAID, 0)
+     INTO L_PAYMENT_AMT
+     FROM AP.AP_INVOICES_ALL AIA
+    WHERE AIA.INVOICE_NUM = '&P_REIMB_NO';
+
+   INSERT INTO EMSTOERP.CUX_PAYMENT_SCHEDULES
+      (INTERFACE_ID,
+       EXPENSE_DOC_NUM,
+       PLANNED_PAYMENT_ID,
+       DESCRIPTION,
+       CURRENCY_CODE,
+       DUE_DATE,
+       GROSS_AMOUNT,
+       PAYMENT_AMOUNT,
+       FROZEN_FLAG,
+       UPDATE_FLAG,
+       INT_STATUS,
+       PAYMENT_PRIORITY,
+       PAYMENT_METHOD,
+       CREATION_DATE,
+       LAST_UPDATE_DATE,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       VENDOR_ID,
+       ORG_ID,
+       VENDOR_SITE_ID,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   SELECT L_INTERFACE_ID,
+          AIA.INVOICE_NUM,
+          L_INTERFACE_ID,
+          'CODEX四入口一键付款计划调试',
+          AIA.INVOICE_CURRENCY_CODE,
+          DATE '&P_OPEN_GL_DATE' + 30,
+          L_PAYMENT_AMT,
+          L_PAYMENT_AMT,
+          'N',
+          'N',
+          'ERROR',
+          99,
+          'CHECK',
+          SYSDATE,
+          SYSDATE,
+          '&P_PAY_SOURCE_ID',
+          NULL,
+          AIA.VENDOR_ID,
+          TO_NUMBER('&P_PAY_COMPANY_CODE'),
+          AIA.VENDOR_SITE_ID,
+          '&P_PAY_SOURCE_ID',
+          1,
+          NULL
+     FROM AP.AP_INVOICES_ALL AIA
+    WHERE AIA.INVOICE_NUM = '&P_REIMB_NO';
+
+   IF SQL%ROWCOUNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20004,
+                              '未能生成付款计划 ERROR 测试数据，INVOICE_NUM=&P_REIMB_NO');
+   END IF;
+
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('生成 ERROR 付款计划测试数据完成，INTERFACE_ID=' || L_INTERFACE_ID ||
+                        '，SOURCE_ID=&P_PAY_SOURCE_ID');
+EXCEPTION
+   WHEN OTHERS THEN
+      ROLLBACK;
+      DBMS_OUTPUT.PUT_LINE('生成 FAILED 付款计划测试数据失败: ' || SQLCODE || '-' || SQLERRM);
+      DBMS_OUTPUT.PUT_LINE(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+      RAISE;
+END;
+/
+
+PROMPT
+PROMPT 6. 调用 PROCESS_PREPAY_APPLY，验证 ERROR 预付款核销自动重跑
+BEGIN
+   -- 连续调用多个 EBS 标准接口前清理包级缓存，避免上一入口的标准包状态影响下一入口。
+   DBMS_SESSION.RESET_PACKAGE;
+END;
+/
+
+DECLARE
+   L_ERRBUF  VARCHAR2(1000);
+   L_RETCODE VARCHAR2(100);
+   L_STATUS  VARCHAR2(50);
+   L_MSG     VARCHAR2(1000);
+BEGIN
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_PREPAY_APPLY(ERRBUF         => L_ERRBUF,
+                                                     RETCODE        => L_RETCODE,
+                                                     P_COMPANY_CODE => TO_NUMBER('&P_APPLY_COMPANY_CODE'),
+                                                     P_APPLY_NUM    => '&P_APPLY_NUM');
+
+   DBMS_OUTPUT.PUT_LINE('PROCESS_PREPAY_APPLY RETCODE=' || NVL(L_RETCODE, '<NULL>'));
+   DBMS_OUTPUT.PUT_LINE('PROCESS_PREPAY_APPLY ERRBUF=' || NVL(L_ERRBUF, '<NULL>'));
+
+   SELECT A.INT_STATUS,
+          SUBSTR(A.INT_MES, 1, 1000)
+     INTO L_STATUS,
+          L_MSG
+     FROM EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY A
+    WHERE A.SOURCE_ID = '&P_APPLY_SOURCE_ID';
+
+   IF L_STATUS <> 'COMPLETE' THEN
+      RAISE_APPLICATION_ERROR(-20103,
+                              'PROCESS_PREPAY_APPLY 未成功，STATUS=' ||
+                              L_STATUS || '，MSG=' || L_MSG);
+   END IF;
+END;
+/
+
+PROMPT
+PROMPT 7. 调用 PROCESS_PAYMENT_SCHEDULE，验证 ERROR 付款计划自动重跑
+BEGIN
+   -- 连续调用多个 EBS 标准接口前清理包级缓存，避免上一入口的标准包状态影响下一入口。
+   DBMS_SESSION.RESET_PACKAGE;
+END;
+/
+
+DECLARE
+   L_ERRBUF  VARCHAR2(1000);
+   L_RETCODE VARCHAR2(100);
+   L_STATUS  VARCHAR2(50);
+   L_MSG     VARCHAR2(500);
+BEGIN
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_PAYMENT_SCHEDULE(ERRBUF         => L_ERRBUF,
+                                                         RETCODE        => L_RETCODE,
+                                                         P_COMPANY_CODE => TO_NUMBER('&P_PAY_COMPANY_CODE'),
+                                                         P_INVOICE_NUM  => '&P_REIMB_NO',
+                                                         P_USER         => NULL);
+
+   DBMS_OUTPUT.PUT_LINE('PROCESS_PAYMENT_SCHEDULE RETCODE=' || NVL(L_RETCODE, '<NULL>'));
+   DBMS_OUTPUT.PUT_LINE('PROCESS_PAYMENT_SCHEDULE ERRBUF=' || NVL(L_ERRBUF, '<NULL>'));
+
+   SELECT P.INT_STATUS,
+          SUBSTR(P.INT_MES, 1, 500)
+     INTO L_STATUS,
+          L_MSG
+     FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+    WHERE P.SOURCE_ID = '&P_PAY_SOURCE_ID';
+
+   IF L_STATUS <> 'COMPLETED' THEN
+      RAISE_APPLICATION_ERROR(-20104,
+                              'PROCESS_PAYMENT_SCHEDULE 未成功，STATUS=' ||
+                              L_STATUS || '，MSG=' || L_MSG);
+   END IF;
+END;
+/
+
+PROMPT
+PROMPT 8. 调用后汇总四个入口处理结果
+SELECT METHOD,
+       DOC_NUM,
+       SOURCE_ID,
+       STATUS_CODE,
+       RETURN_CODE,
+       RETURN_MSG
+  FROM (SELECT 'PROCESS_PREPAY_INVOICE' METHOD,
+               H.CHECK_REQUEST_NUMBER DOC_NUM,
+               H.SOURCE_ID,
+               H.INT_STATUS STATUS_CODE,
+               H.INT_CODE RETURN_CODE,
+               SUBSTR(H.INT_MES, 1, 120) RETURN_MSG
+          FROM EMSTOERP.CUX_CHECKS_REQUEST_H H
+         WHERE H.SOURCE_ID = '&P_PREPAY_SOURCE_ID'
+        UNION ALL
+        SELECT 'PROCESS_REIMB_INVOICE' METHOD,
+               H.INVOICE_NUM DOC_NUM,
+               H.SOURCE_ID,
+               H.INT_STATUS STATUS_CODE,
+               H.INT_CODE RETURN_CODE,
+               SUBSTR(H.INT_MES, 1, 120) RETURN_MSG
+          FROM EMSTOERP.CUX_REIMB_INVOICE_H H
+         WHERE H.SOURCE_ID = '&P_REIMB_SOURCE_ID'
+        UNION ALL
+        SELECT 'PROCESS_PREPAY_APPLY' METHOD,
+               A.APPLY_NUM DOC_NUM,
+               A.SOURCE_ID,
+               A.INT_STATUS STATUS_CODE,
+               A.INT_CODE RETURN_CODE,
+               SUBSTR(A.INT_MES, 1, 120) RETURN_MSG
+          FROM EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY A
+         WHERE A.SOURCE_ID = '&P_APPLY_SOURCE_ID'
+        UNION ALL
+        SELECT 'PROCESS_PAYMENT_SCHEDULE' METHOD,
+               TO_CHAR(P.EXPENSE_DOC_NUM) DOC_NUM,
+               P.SOURCE_ID,
+               P.INT_STATUS STATUS_CODE,
+               CAST(NULL AS VARCHAR2(30)) RETURN_CODE,
+               SUBSTR(P.INT_MES, 1, 120) RETURN_MSG
+          FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+         WHERE P.SOURCE_ID = '&P_PAY_SOURCE_ID')
+ ORDER BY METHOD;
+
+PROMPT
+PROMPT 9. AP 正式单据与付款计划结果
+SELECT AIA.INVOICE_ID,
+       AIA.INVOICE_NUM,
+       AIA.INVOICE_TYPE_LOOKUP_CODE,
+       AIA.SOURCE,
+       AIA.ORG_ID,
+       AIA.INVOICE_AMOUNT,
+       AIA.PAYMENT_STATUS_FLAG
+  FROM AP.AP_INVOICES_ALL AIA
+ WHERE AIA.INVOICE_NUM IN ('&P_PREPAY_NO', '&P_REIMB_NO')
+ ORDER BY AIA.INVOICE_NUM;
+
+SELECT AIA.INVOICE_NUM,
+       APS.PAYMENT_NUM,
+       APS.GROSS_AMOUNT,
+       APS.AMOUNT_REMAINING,
+       APS.PAYMENT_STATUS_FLAG,
+       APS.HOLD_FLAG,
+       APS.ATTRIBUTE2,
+       APS.ATTRIBUTE3,
+       TO_CHAR(APS.DUE_DATE, 'YYYY-MM-DD') AS DUE_DATE
+  FROM AP.AP_INVOICES_ALL AIA,
+       AP.AP_PAYMENT_SCHEDULES_ALL APS
+ WHERE AIA.INVOICE_ID = APS.INVOICE_ID
+   AND AIA.INVOICE_NUM = '&P_REIMB_NO'
+ ORDER BY APS.PAYMENT_NUM;
+
+PROMPT
+PROMPT 10. 断言四个入口结果与锁残留
+DECLARE
+   L_FAIL_MSG VARCHAR2(4000);
+   L_LOCK_CNT NUMBER;
+BEGIN
+   SELECT LISTAGG(METHOD || '=' || STATUS_CODE, '; ') WITHIN GROUP(ORDER BY METHOD)
+     INTO L_FAIL_MSG
+     FROM (SELECT 'PROCESS_PREPAY_INVOICE' METHOD,
+                  H.INT_STATUS STATUS_CODE
+             FROM EMSTOERP.CUX_CHECKS_REQUEST_H H
+            WHERE H.SOURCE_ID = '&P_PREPAY_SOURCE_ID'
+              AND H.INT_STATUS <> 'COMPLETE'
+           UNION ALL
+           SELECT 'PROCESS_REIMB_INVOICE',
+                  H.INT_STATUS
+             FROM EMSTOERP.CUX_REIMB_INVOICE_H H
+            WHERE H.SOURCE_ID = '&P_REIMB_SOURCE_ID'
+              AND H.INT_STATUS <> 'COMPLETE'
+           UNION ALL
+           SELECT 'PROCESS_PREPAY_APPLY',
+                  A.INT_STATUS
+             FROM EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY A
+            WHERE A.SOURCE_ID = '&P_APPLY_SOURCE_ID'
+              AND A.INT_STATUS <> 'COMPLETE'
+           UNION ALL
+           SELECT 'PROCESS_PAYMENT_SCHEDULE',
+                  P.INT_STATUS
+             FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+            WHERE P.SOURCE_ID = '&P_PAY_SOURCE_ID'
+              AND P.INT_STATUS <> 'COMPLETED');
+
+   IF L_FAIL_MSG IS NOT NULL THEN
+      RAISE_APPLICATION_ERROR(-20005, '四入口一键验证存在失败状态：' || L_FAIL_MSG);
+   END IF;
+
+   SELECT SUM(LOCK_CNT)
+     INTO L_LOCK_CNT
+     FROM (SELECT COUNT(1) LOCK_CNT
+             FROM EMSTOERP.CUX_CHECKS_REQUEST_H H
+            WHERE H.SOURCE_ID = '&P_PREPAY_SOURCE_ID'
+              AND H.OBJECT_VERSION_NUMBER = 2
+           UNION ALL
+           SELECT COUNT(1)
+             FROM EMSTOERP.CUX_REIMB_INVOICE_H H
+            WHERE H.SOURCE_ID = '&P_REIMB_SOURCE_ID'
+              AND H.OBJECT_VERSION_NUMBER = 2
+           UNION ALL
+           SELECT COUNT(1)
+             FROM EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY A
+            WHERE A.SOURCE_ID = '&P_APPLY_SOURCE_ID'
+              AND A.OBJECT_VERSION_NUMBER = 2
+           UNION ALL
+           SELECT COUNT(1)
+             FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+            WHERE P.SOURCE_ID = '&P_PAY_SOURCE_ID'
+              AND P.OBJECT_VERSION_NUMBER = 2);
+
+   IF NVL(L_LOCK_CNT, 0) > 0 THEN
+      RAISE_APPLICATION_ERROR(-20006, '四入口一键验证存在锁残留，数量=' || L_LOCK_CNT);
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('四入口一键验证通过：ERROR 初始状态均已自动处理，且无锁残留。');
+END;
+/
+
+PROMPT ============================================================
+PROMPT 四入口一键调试脚本执行结束
+PROMPT ============================================================
+
+EXIT;

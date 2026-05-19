@@ -1,0 +1,30 @@
+# Environment / secrets
+.env
+*.env
+*.key
+*.pem
+
+# Logs / SQLPlus runtime artifacts
+*.log
+*_spoolfile.txt
+*_sqltempfile.sql
+download_xdf.log
+install_xdf.log
+L*.log
+
+# Temporary files
+tmp/
+temp/
+backup/
+*.tmp
+*.bak
+*.bak*
+*.~*
+*~
+*.orig
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
