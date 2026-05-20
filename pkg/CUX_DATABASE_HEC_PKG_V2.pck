@@ -1,5 +1,5 @@
 
-  CREATE OR REPLACE EDITIONABLE PACKAGE "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
+  CREATE OR REPLACE PACKAGE "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
 
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
@@ -338,7 +338,7 @@ END CUX_DATABASE_HEC_PKG_V2;
 /
 
 
-  CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
+  CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
 
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
@@ -908,7 +908,7 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND NVL(B.SUMMARY_FLAG,'N') = 'N'
             AND T.LANGUAGE = 'ZHS'
                --AND B.FLEX_VALUE IN ('100101', '570102', '200245')
-            AND T.DESCRIPTION NOT LIKE '%失效%'
+            --AND T.DESCRIPTION NOT LIKE '%失效%'
             AND T.DESCRIPTION IS NOT NULL
             AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
          --AND ROWNUM <= 10
