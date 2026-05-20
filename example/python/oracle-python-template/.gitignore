@@ -1,0 +1,47 @@
+# Oracle Python模板 - Git忽略文件
+
+# 环境变量文件（包含敏感信息）
+.env
+
+# Python缓存文件
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# 虚拟环境
+venv/
+ENV/
+env/
+.venv
+
+# IDE配置
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 日志文件
+*.log
+
+# 测试输出
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 操作系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 临时文件
+*.tmp
+*.bak
+*.swp
+*~
+
+# 数据库备份文件
+*.dmp
+*.sql.bak

@@ -1,0 +1,23 @@
+{
+  "comment": "Oracle数据库连接配置文件",
+  "database": {
+    "username": "USERNAME",
+    "password": "PASSWORD",
+    "host": "HOST",
+    "port": 1541,
+    "service_name": "ebs_DEV"
+  },
+  "oracle_client": {
+    "lib_dir": "E:\\soft\\instantclient_23_9",
+    "use_thick_mode": true
+  },
+  "connection_pool": {
+    "min": 1,
+    "max": 5,
+    "increment": 1
+  },
+  "options": {
+    "encoding": "UTF-8",
+    "auto_commit": true
+  }
+}
