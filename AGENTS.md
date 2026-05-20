@@ -121,7 +121,7 @@ execute_sqlplus(script_path="<工作区绝对路径>\\export_<PACKAGE_NAME>_sqlp
 
 导出后检查：
 
-- 文件以 `CREATE OR REPLACE EDITIONABLE PACKAGE "<SCHEMA>"."<PACKAGE_NAME>" IS` 开头。
+- 文件以 `CREATE OR REPLACE PACKAGE "<SCHEMA>"."<PACKAGE_NAME>" IS` 开头；当前项目不要新增 `EDITIONABLE` 关键字。
 - 中间分隔符为包规范 `END ...;` + `/` + 包体 `CREATE OR REPLACE PACKAGE BODY ...`。
 - 文件以 `END <PACKAGE_NAME>;` + `/` 结尾。
 - 中文注释正常显示，无乱码；如乱码，检查 `mcp-server-oracle` 的 `NLS_LANG`。
@@ -185,3 +185,17 @@ $env:NLS_LANG='SIMPLIFIED CHINESE_CHINA.AL32UTF8'
 - 未设置正确 `NLS_LANG` 时，SQLPlus 可能把中文转成乱码并破坏字符串引号或注释边界，导致 `PLS-00103`、`SP2-0734` 等伪语法错误；不能直接判断为代码逻辑问题。
 - 遇到中文乱码、编译错误行号落在正常字符串附近、或错误文本乱码时，必须先重新设置 `NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8` 后再编译验证。
 - 编译完成后仍以 `ALL_OBJECTS` 和 `ALL_ERRORS` 作为最终结果依据。
+
+### 8.5 `EDITIONABLE` 关键字规则
+
+- 当前 EBS DEV/Windows SQLPlus 编译链路不使用 `EDITIONABLE` 关键字；`.pck`、`.pks`、`.pkb` 文件不要写成 `CREATE OR REPLACE EDITIONABLE PACKAGE` 或 `CREATE OR REPLACE EDITIONABLE PACKAGE BODY`。
+- 新增或修改包文件时，必须使用普通形式：
+
+```sql
+CREATE OR REPLACE PACKAGE "<SCHEMA>"."<PACKAGE_NAME>" IS
+...
+CREATE OR REPLACE PACKAGE BODY "<SCHEMA>"."<PACKAGE_NAME>" IS
+```
+
+- 如果从数据库导出的源码自动带出 `EDITIONABLE`，提交和编译前必须先去掉该关键字。
+- SQLPlus 报 `ORA-00900`，并随后出现多条 `SP2-0734`，且首个错误落在正常的 `PROCEDURE`、常量或类型声明附近时，必须先检查文件头是否误带 `EDITIONABLE`，不能直接判断为包体业务逻辑错误。
