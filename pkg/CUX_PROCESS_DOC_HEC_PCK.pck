@@ -2702,6 +2702,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_UNIT_PRICE_OUT     NUMBER;            -- 写入接口行的 UNIT_PRICE（AMOUNT 分支为 NULL）
       L_AMOUNT_OUT         NUMBER;            -- 写入接口行的 AMOUNT
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
+      L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -2861,13 +2862,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
         --------  ----------   ---------------   --------------------
         V1.0      2026-05-20   echizen_hua       Creation
       ===============================================================*/
-      PROCEDURE CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  IN NUMBER,
-                                         P_ACTION_DESC IN VARCHAR2) IS
+      PROCEDURE CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID    IN NUMBER,
+                                         P_ACTION_DESC   IN VARCHAR2,
+                                         X_CLEAR_COUNT   OUT NOCOPY NUMBER) IS
          L_SOURCE          AP_INVOICES_ALL.SOURCE%TYPE;
          L_HEAD_AMOUNT     NUMBER;
          L_LINE_AMOUNT_SUM NUMBER;
-         L_CLEAR_COUNT     NUMBER := 0;
       BEGIN
+         X_CLEAR_COUNT := 0;
+
          -- 1. 读取当前 AP 发票来源、头金额和正式行金额合计，作为清理挂起的前置校验。
          SELECT AIA.SOURCE,
                 NVL(AIA.INVOICE_AMOUNT, 0),
@@ -2907,13 +2910,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND AHA.HOLD_LOOKUP_CODE = 'LINE VARIANCE'
             AND AHA.RELEASE_LOOKUP_CODE IS NULL;
 
-         L_CLEAR_COUNT := SQL%ROWCOUNT;
+         X_CLEAR_COUNT := SQL%ROWCOUNT;
 
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
             P_MSG => P_ACTION_DESC || '，LINE VARIANCE 挂起清理完成，INVOICE_ID=' ||
                      P_INVOICE_ID || '，头金额=' || L_HEAD_AMOUNT ||
                      '，行合计=' || L_LINE_AMOUNT_SUM ||
-                     '，清理数量=' || L_CLEAR_COUNT,
+                     '，清理数量=' || X_CLEAR_COUNT,
             P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
             P_PACKAGE_NAME => G_PKG_NAME);
       END CLEAR_LINE_VARIANCE_HOLD;
@@ -3054,7 +3057,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
             -- 4.2 续跑验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                     P_ACTION_DESC => '已导入应付发票续跑验证前');
+                                     P_ACTION_DESC => '已导入应付发票续跑验证前',
+                                     X_CLEAR_COUNT => L_LINE_VARIANCE_CLEAR_COUNT);
 
             BEGIN
                SELECT NVL(VAL.ATTRIBUTE4, 'N')
@@ -3831,7 +3835,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
             -- 14.2 验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                     P_ACTION_DESC => '应付发票导入回查成功后');
+                                     P_ACTION_DESC => '应付发票导入回查成功后',
+                                     X_CLEAR_COUNT => L_LINE_VARIANCE_CLEAR_COUNT);
 
             -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
@@ -3903,6 +3908,40 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          -- 16.1 发票验证后如税额再次调整，按 AP 行金额二次刷新头金额。
          REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
                                     P_ACTION_DESC => '应付发票验证后');
+
+         -- 16.2 AP 验证可能在头金额刷新前产生 LINE VARIANCE；清理过期挂起后重新验证一次。
+         IF NOT (V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED') THEN
+            CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                     P_ACTION_DESC => '应付发票验证后',
+                                     X_CLEAR_COUNT => L_LINE_VARIANCE_CLEAR_COUNT);
+
+            IF L_LINE_VARIANCE_CLEAR_COUNT > 0 THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '应付发票验证后已清理过期 LINE VARIANCE 挂起，重新执行 AP 验证，INVOICE_ID=' ||
+                           V_AP_INVOICE_ID || '，清理数量=' || L_LINE_VARIANCE_CLEAR_COUNT,
+                  P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
+
+               AP_APPROVAL_PKG.APPROVE(P_RUN_OPTION         => NULL,
+                                       P_INVOICE_BATCH_ID   => NULL,
+                                       P_BEGIN_INVOICE_DATE => NULL,
+                                       P_END_INVOICE_DATE   => NULL,
+                                       P_VENDOR_ID          => NULL,
+                                       P_PAY_GROUP          => NULL,
+                                       P_INVOICE_ID         => V_AP_INVOICE_ID,
+                                       P_ENTERED_BY         => NULL,
+                                       P_SET_OF_BOOKS_ID    => V_SET_OF_BOOKS_ID,
+                                       P_TRACE_OPTION       => 'N',
+                                       P_CONC_FLAG          => NULL,
+                                       P_HOLDS_COUNT        => V_HOLDS_COUNT,
+                                       P_APPROVAL_STATUS    => V_APPROVAL_STATUS,
+                                       P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
+                                       P_CALLING_SEQUENCE   => NULL);
+
+               REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                          P_ACTION_DESC => '应付发票二次验证后');
+            END IF;
+         END IF;
 
          IF V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED' THEN
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票验证成功.', P_PACKAGE_NAME => G_PKG_NAME);
