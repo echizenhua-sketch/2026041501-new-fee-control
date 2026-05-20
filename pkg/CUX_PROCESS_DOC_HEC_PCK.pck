@@ -3788,6 +3788,22 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
          IF V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED' THEN
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票验证成功.', P_PACKAGE_NAME => G_PKG_NAME);
+
+            -- 16.1 发票验证后自动计税会新增税行，按行金额合计重新更新发票头金额
+            SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
+              INTO V_AMOUNT_SUM
+              FROM AP_INVOICE_LINES_ALL AIL
+             WHERE AIL.INVOICE_ID = V_AP_INVOICE_ID;
+
+            UPDATE AP_INVOICES_ALL
+               SET INVOICE_AMOUNT = V_AMOUNT_SUM
+             WHERE INVOICE_ID = V_AP_INVOICE_ID;
+
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '发票验证成功后按行金额合计更新头金额，INVOICE_ID=' || V_AP_INVOICE_ID ||
+                        '，更新后INVOICE_AMOUNT=' || V_AMOUNT_SUM,
+               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+               P_PACKAGE_NAME => G_PKG_NAME);
          ELSE
             V_RETCODE    := G_STATUS_VALIDATE_FAILED;
             V_ERROR_CODE := 'VALIDATE_FAILED';
