@@ -190,6 +190,7 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -1322,7 +1323,8 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                 WHERE FLV.LOOKUP_TYPE = 'VENDOR TYPE'
                   AND FLV.LOOKUP_CODE = PV.VENDOR_TYPE_LOOKUP_CODE
                   AND ROWNUM = 1) VENDOR_TYPE_CODE,*/
-                PV.VENDOR_TYPE_LOOKUP_CODE VENDOR_TYPE_CODE,
+                -- 1.1 供应商类型编码输出前统一将空格替换为下划线，满足费控编码格式要求
+                REPLACE(PV.VENDOR_TYPE_LOOKUP_CODE, ' ', '_') VENDOR_TYPE_CODE,
                 NULL VENDOR_PAYMENT_LIST,
                 NULL OWNER_EMPLOYEE_ID,
                 NULL COUNTRY_CODE,
