@@ -2819,6 +2819,31 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 L.ITEM_CODE
            FROM CUX_REIMB_INVOICE_L L
           WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
+
+      /**
+       * @Description
+          v1.6 2026-05-20 13:15:53 标准应付发票生成后，按 AP 发票行金额合计回写头金额，补齐自动税行金额。
+       * @Author echizen_hua
+       * @Date 2026-05-20 13:15:53
+       **/
+      PROCEDURE REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  IN NUMBER,
+                                           P_ACTION_DESC IN VARCHAR2) IS
+      BEGIN
+         SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
+           INTO V_AMOUNT_SUM
+           FROM AP_INVOICE_LINES_ALL AIL
+          WHERE AIL.INVOICE_ID = P_INVOICE_ID;
+
+         UPDATE AP_INVOICES_ALL AIA
+            SET AIA.INVOICE_AMOUNT = V_AMOUNT_SUM
+          WHERE AIA.INVOICE_ID = P_INVOICE_ID;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => P_ACTION_DESC || '，按发票行金额合计更新头金额，INVOICE_ID=' ||
+                     P_INVOICE_ID || '，更新后INVOICE_AMOUNT=' || V_AMOUNT_SUM,
+            P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+            P_PACKAGE_NAME => G_PKG_NAME);
+      END REFRESH_AP_INV_HEAD_AMOUNT;
    -- PROCESS_ONE_REIMB_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       RETCODE := '0';
@@ -2949,6 +2974,10 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             V_ERROR_MSG  := '应付发票已导入 AP，继续执行验证，AP发票ID=' || V_AP_INVOICE_ID;
             -- 执行当前业务步骤，后续根据返回结果继续处理。
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
+
+            -- 4.1 已导入续跑时也刷新头金额，避免历史旧金额影响本次验证和后续处理。
+            REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                       P_ACTION_DESC => '已导入应付发票续跑验证前');
 
             BEGIN
                SELECT NVL(VAL.ATTRIBUTE4, 'N')
@@ -3719,6 +3748,10 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     '，BATCH_ID=' || NVL(TO_CHAR(V_AP_BATCH_ID), 'NULL') ||
                     '，ORG_ID=' || P_ORG_ID, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            -- 14.1 标准发票生成成功后自动计税可能已生成税行，按正式 AP 行金额刷新头金额。
+            REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                       P_ACTION_DESC => '应付发票导入回查成功后');
+
             -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_IMPORT_SUCCESS,
@@ -3786,21 +3819,9 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                  P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
                                  P_CALLING_SEQUENCE   => NULL);
 
-         -- 16.1 发票验证后自动计税会新增税行，按行金额合计重新更新发票头金额
-         SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
-           INTO V_AMOUNT_SUM
-           FROM AP_INVOICE_LINES_ALL AIL
-          WHERE AIL.INVOICE_ID = V_AP_INVOICE_ID;
-
-         UPDATE AP_INVOICES_ALL
-            SET INVOICE_AMOUNT = V_AMOUNT_SUM
-          WHERE INVOICE_ID = V_AP_INVOICE_ID;
-
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-            P_MSG => '发票验证后按行金额合计更新头金额，INVOICE_ID=' || V_AP_INVOICE_ID ||
-                     '，更新后INVOICE_AMOUNT=' || V_AMOUNT_SUM,
-            P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-            P_PACKAGE_NAME => G_PKG_NAME);
+         -- 16.1 发票验证后如税额再次调整，按 AP 行金额二次刷新头金额。
+         REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                    P_ACTION_DESC => '应付发票验证后');
 
          IF V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED' THEN
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票验证成功.', P_PACKAGE_NAME => G_PKG_NAME);
