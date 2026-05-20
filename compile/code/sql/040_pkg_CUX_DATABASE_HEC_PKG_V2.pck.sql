@@ -256,6 +256,7 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -1880,6 +1881,7 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_COMPANY_INFO';
@@ -1900,7 +1902,7 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                                             公司接口补充法人实体名称和纳税人识别号两个扩展字段，
                                                             customFormValues 后续按对象数组输出。 */
          SELECT HOU.SHORT_CODE COMPANY_CODE,
-                FFV.DESCRIPTION NAME,
+                FFT.DESCRIPTION NAME,
                 TO_CHAR(HOU.SET_OF_BOOKS_ID) LEGAL_ENTITY_OID,
                 'CN' COUNTRY_CODE,
                 NULL PARENT_COMPANY_CODE,
@@ -1921,8 +1923,11 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                 XEP.NAME ENTITYNAME,
                 XR.REGISTRATION_NUMBER TAXPAYERNUMBER
            FROM HR_OPERATING_UNITS HOU
-           JOIN FND_FLEX_VALUES_VL FFV
+           JOIN FND_FLEX_VALUES FFV
              ON HOU.SHORT_CODE = FFV.FLEX_VALUE
+           JOIN FND_FLEX_VALUES_TL FFT
+             ON FFT.FLEX_VALUE_ID = FFV.FLEX_VALUE_ID
+            AND FFT.LANGUAGE = 'ZHS'
            JOIN GL_LEDGERS GL
              ON HOU.SET_OF_BOOKS_ID = GL.LEDGER_ID
            JOIN XLE_ENTITY_PROFILES XEP
@@ -1931,7 +1936,8 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
              ON XR.SOURCE_ID = XEP.LEGAL_ENTITY_ID
             AND XR.SOURCE_TABLE = 'XLE_ENTITY_PROFILES'
           WHERE FFV.FLEX_VALUE_SET_ID = 1015871
-            AND (FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE OR GL.LAST_UPDATE_DATE >= I_OPERATE_DATE)
+            AND (FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE OR FFT.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                GL.LAST_UPDATE_DATE >= I_OPERATE_DATE)
             AND ROWNUM <= 10
           ORDER BY HOU.SHORT_CODE;
 

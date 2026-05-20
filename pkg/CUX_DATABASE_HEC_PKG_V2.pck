@@ -256,6 +256,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -336,6 +337,7 @@
 --FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
 /
+
 
 
   CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
@@ -2366,6 +2368,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_COMPANY_INFO';
@@ -3303,4 +3306,3 @@ END CUX_DATABASE_HEC_PKG_V2;
    END GET_ACCOUNT_INFO;
 END CUX_DATABASE_HEC_PKG_V2;
 /
-
