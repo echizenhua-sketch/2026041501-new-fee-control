@@ -1252,14 +1252,14 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
       L_RETURN_INFO_CLOB    CLOB;
       L_JSON_BUFFER         VARCHAR2(32767);
-      L_VENDOR_JSON         VARCHAR2(32767);
-      L_BANK_JSON           VARCHAR2(32767);
+      L_VENDOR_JSON_AFTER   VARCHAR2(32767);
+      L_BANK_JSON           CLOB;
+      L_BANK_ITEM_JSON      VARCHAR2(32767);
       L_BANK_CUSTOM_JSON    VARCHAR2(32767);
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_TOTAL_BANK_COUNT    PLS_INTEGER := 0;
       L_BANK_COUNT          PLS_INTEGER;
-      L_IS_FIRST_RECORD     BOOLEAN := TRUE;
 
       CURSOR CUR_VENDOR_MAIN(I_OPERATE_DATE IN DATE) IS
       /* v4.2 2026-04-21 修改说明
@@ -1483,18 +1483,10 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
 
          FOR I IN 1 .. L_VENDOR_INFO_TAB.COUNT
          LOOP
-            /* v4.3 2026-04-21 修改说明
-            L_JSON_BUFFER 改成单供应商级别的临时缓冲，
-            避免跨供应商累计导致 VARCHAR2 长度超限。 */
-            L_JSON_BUFFER := NULL;
-
-            IF L_IS_FIRST_RECORD THEN
-               L_IS_FIRST_RECORD := FALSE;
-            ELSE
-               L_JSON_BUFFER := L_JSON_BUFFER || ',';
-            END IF;
-
-            L_BANK_JSON  := '[';
+            /* v4.5 2026-05-20 修改说明
+            银行账户数组改用 CLOB 拼装，避免大供应商多银行账号时报 ORA-06502。 */
+            DBMS_LOB.CREATETEMPORARY(L_BANK_JSON, TRUE);
+            DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, '[');
             L_BANK_COUNT := 0;
 
             /* v4.2 2026-04-21 修改说明
@@ -1504,7 +1496,7 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                             I_PARTY_ID  => L_VENDOR_INFO_TAB(I).PARTY_ID)
             LOOP
                IF L_BANK_COUNT > 0 THEN
-                  L_BANK_JSON := L_BANK_JSON || ',';
+                  DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, ',');
                END IF;
 
                /* v4.4 2026-04-22 修改说明
@@ -1515,9 +1507,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                      '{"fieldCode":"BANK_BRANCH_NAME","value":' ||
                                      JSON_STRING_OR_NULL(REC_BANK.BANK_BRANCH_NAME) || '}' || ']';
 
-               L_BANK_JSON := L_BANK_JSON || '{' || '"bankAccount":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.BANK_ACCOUNT) || ',"accountType":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_TYPE) || ',"primaryFlag":' ||
+               L_BANK_ITEM_JSON := '{' || '"bankAccount":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.BANK_ACCOUNT) || ',"accountType":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_TYPE) || ',"primaryFlag":' ||
                               JSON_STRING_OR_NULL(REC_BANK.PRIMARY_FLAG) || ',"ownerName":' ||
                               JSON_STRING_OR_NULL(REC_BANK.OWNER_NAME) || ',"venBankNumberName":' ||
                               JSON_STRING_OR_NULL(REC_BANK.VEN_BANK_NUMBER_NAME) ||
@@ -1532,18 +1524,19 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                               JSON_STRING_OR_NULL(REC_BANK.COMPANY_LIST) || ',"companyGroupList":' ||
                               JSON_STRING_OR_NULL(REC_BANK.COMPANY_GROUP_LIST) ||
                               ',"currencyList":' || JSON_STRING_OR_NULL(REC_BANK.CURRENCY_LIST) ||
-                              ',"accountBusinessType":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_BUSINESS_TYPE) ||
-                              ',"paymentMethodCode":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.PAYMENT_METHOD_CODE) || '}';
+                               ',"accountBusinessType":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_BUSINESS_TYPE) ||
+                               ',"paymentMethodCode":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.PAYMENT_METHOD_CODE) || '}';
+               DBMS_LOB.WRITEAPPEND(L_BANK_JSON, LENGTH(L_BANK_ITEM_JSON), L_BANK_ITEM_JSON);
 
                L_BANK_COUNT       := L_BANK_COUNT + 1;
                L_TOTAL_BANK_COUNT := L_TOTAL_BANK_COUNT + 1;
             END LOOP;
 
-            L_BANK_JSON := L_BANK_JSON || ']';
+            DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, ']');
 
-            L_VENDOR_JSON := '{' || '"vendorNumber":' ||
+            L_JSON_BUFFER := '{' || '"vendorNumber":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).VENDOR_NUMBER) ||
                              ',"updatedVendorNumber":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UPDATED_VENDOR_NUMBER) ||
@@ -1564,8 +1557,21 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).CONTACT_MAIL) || ',"fax":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).FAX) || ',"address":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).ADDRESS) || ',"notes":' ||
-                             JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).NOTES) || ',"bankAccounts":' ||
-                             L_BANK_JSON || ',"customFormValues":null' || ',"effectiveDate":' ||
+                             JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).NOTES) || ',"bankAccounts":';
+
+            IF L_TOTAL_COUNT > 0 THEN
+               DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ',');
+            END IF;
+            DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, LENGTH(L_JSON_BUFFER), L_JSON_BUFFER);
+
+            IF DBMS_LOB.GETLENGTH(L_BANK_JSON) > 0 THEN
+               DBMS_LOB.APPEND(L_RETURN_INFO_CLOB, L_BANK_JSON);
+            END IF;
+
+            DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
+            L_BANK_JSON := NULL;
+
+            L_VENDOR_JSON_AFTER := ',"customFormValues":null' || ',"effectiveDate":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).EFFECTIVE_DATE) ||
                              ',"expiredDate":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).EXPIRED_DATE) ||
@@ -1595,14 +1601,12 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).RELEVANCE_COMPANY_GROUP_LIST) ||
                              ',"unrelevanceCompanyGroupList":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UNRELEVANCE_COMPANY_GROUP_LIST) || '}';
+            DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, LENGTH(L_VENDOR_JSON_AFTER), L_VENDOR_JSON_AFTER);
 
             /* v4.3 2026-04-21 修改说明
             每完成一个供应商对象就立即刷入 CLOB，
             不再等整批供应商都拼完后再统一写入。 */
-            L_JSON_BUFFER := L_JSON_BUFFER || L_VENDOR_JSON;
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
-
-            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理供应商=' ||
@@ -1627,6 +1631,10 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
             CLOSE CUR_VENDOR_MAIN;
          END IF;
 
+         IF L_BANK_JSON IS NOT NULL AND DBMS_LOB.ISTEMPORARY(L_BANK_JSON) = 1 THEN
+            DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
+         END IF;
+
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
@@ -1635,6 +1643,10 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       WHEN OTHERS THEN
          IF CUR_VENDOR_MAIN%ISOPEN THEN
             CLOSE CUR_VENDOR_MAIN;
+         END IF;
+
+         IF L_BANK_JSON IS NOT NULL AND DBMS_LOB.ISTEMPORARY(L_BANK_JSON) = 1 THEN
+            DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
          END IF;
 
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;

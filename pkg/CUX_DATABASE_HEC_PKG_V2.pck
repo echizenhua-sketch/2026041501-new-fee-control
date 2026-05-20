@@ -1658,14 +1658,14 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
       L_RETURN_INFO_CLOB    CLOB;
       L_JSON_BUFFER         VARCHAR2(32767);
-      L_VENDOR_JSON         VARCHAR2(32767);
-      L_BANK_JSON           VARCHAR2(32767);
+      L_VENDOR_JSON_AFTER   VARCHAR2(32767);
+      L_BANK_JSON           CLOB;
+      L_BANK_ITEM_JSON      VARCHAR2(32767);
       L_BANK_CUSTOM_JSON    VARCHAR2(32767);
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_TOTAL_BANK_COUNT    PLS_INTEGER := 0;
       L_BANK_COUNT          PLS_INTEGER;
-      L_IS_FIRST_RECORD     BOOLEAN := TRUE;
       CURSOR CUR_VENDOR_MAIN(I_OPERATE_DATE IN DATE) IS
          WITH CONTACT_INFO AS
           (SELECT OBJECT_ID PARTY_ID,
@@ -1880,20 +1880,9 @@ END CUX_DATABASE_HEC_PKG_V2;
          FOR I IN 1 .. L_VENDOR_INFO_TAB.COUNT
          LOOP
 
-            -- 18 清空当前JSON缓冲
-            L_JSON_BUFFER := NULL;
-
-            -- 19 控制JSON数组分隔符
-            IF L_IS_FIRST_RECORD THEN
-               L_IS_FIRST_RECORD := FALSE;
-            ELSE
-
-               -- 20 设置JSON输出缓冲
-               L_JSON_BUFFER := L_JSON_BUFFER || ',';
-            END IF;
-
-            -- 21 拼装当前记录JSON对象
-            L_BANK_JSON  := '[';
+            -- 21 拼装当前记录JSON对象（银行账户使用CLOB避免溢出）
+            DBMS_LOB.CREATETEMPORARY(L_BANK_JSON, TRUE);
+            DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, '[');
             L_BANK_COUNT := 0;
 
             -- 22 循环处理供应商银行账户
@@ -1907,7 +1896,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                IF L_BANK_COUNT > 0 THEN
 
                   -- 25 拼装当前记录JSON对象
-                  L_BANK_JSON := L_BANK_JSON || ',';
+                  DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, ',');
                END IF;
 
                -- 26 拼装扩展字段JSON数组
@@ -1916,8 +1905,8 @@ END CUX_DATABASE_HEC_PKG_V2;
                                      '{"fieldCode":"BANK_BRANCH_NAME","value":' ||
                                      JSON_STRING_OR_NULL(REC_BANK.BANK_BRANCH_NAME) || '}' || ']';
 
-               -- 27 拼装当前记录JSON对象
-               L_BANK_JSON  := L_BANK_JSON || '{' || '"bankAccount":' ||
+               -- 27 拼装当前银行账户记录JSON
+               L_BANK_ITEM_JSON := '{' || '"bankAccount":' ||
                                JSON_STRING_OR_NULL(REC_BANK.BANK_ACCOUNT) || ',"accountType":' ||
                                JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_TYPE) || ',"primaryFlag":' ||
                                JSON_STRING_OR_NULL(REC_BANK.PRIMARY_FLAG) || ',"ownerName":' ||
@@ -1938,17 +1927,18 @@ END CUX_DATABASE_HEC_PKG_V2;
                                JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_BUSINESS_TYPE) ||
                                ',"paymentMethodCode":' ||
                                JSON_STRING_OR_NULL(REC_BANK.PAYMENT_METHOD_CODE) || '}';
+               DBMS_LOB.WRITEAPPEND(L_BANK_JSON, LENGTH(L_BANK_ITEM_JSON), L_BANK_ITEM_JSON);
                L_BANK_COUNT := L_BANK_COUNT + 1;
 
                -- 28 累计银行账户数量
                L_TOTAL_BANK_COUNT := L_TOTAL_BANK_COUNT + 1;
             END LOOP;
 
-            -- 29 拼装当前记录JSON对象
-            L_BANK_JSON := L_BANK_JSON || ']';
+            -- 29 拼装当前记录JSON对象（闭合银行账户数组）
+            DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, ']');
 
-            -- 30 拼装当前记录JSON对象
-            L_VENDOR_JSON := '{' || '"vendorNumber":' ||
+            -- 30 拼装当前供应商JSON对象（分段写入CLOB，避免VARCHAR2溢出）
+            L_JSON_BUFFER := '{' || '"vendorNumber":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).VENDOR_NUMBER) ||
                              ',"updatedVendorNumber":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UPDATED_VENDOR_NUMBER) ||
@@ -1969,8 +1959,25 @@ END CUX_DATABASE_HEC_PKG_V2;
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).CONTACT_MAIL) || ',"fax":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).FAX) || ',"address":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).ADDRESS) || ',"notes":' ||
-                             JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).NOTES) || ',"bankAccounts":' ||
-                             L_BANK_JSON || ',"customFormValues":null' || ',"effectiveDate":' ||
+                             JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).NOTES) || ',"bankAccounts":';
+
+            -- 30.1 写入供应商JSON前半段（含逗号分隔符）
+            IF L_TOTAL_COUNT > 0 THEN
+               DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ',');
+            END IF;
+            DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, LENGTH(L_JSON_BUFFER), L_JSON_BUFFER);
+
+            -- 30.2 写入银行账户CLOB数据
+            IF DBMS_LOB.GETLENGTH(L_BANK_JSON) > 0 THEN
+               DBMS_LOB.APPEND(L_RETURN_INFO_CLOB, L_BANK_JSON);
+            END IF;
+
+            -- 30.3 释放银行账户临时CLOB
+            DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
+            L_BANK_JSON := NULL;
+
+            -- 30.4 写入供应商JSON后半段
+            L_VENDOR_JSON_AFTER := ',"customFormValues":null' || ',"effectiveDate":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).EFFECTIVE_DATE) ||
                              ',"expiredDate":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).EXPIRED_DATE) ||
@@ -2000,17 +2007,12 @@ END CUX_DATABASE_HEC_PKG_V2;
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).RELEVANCE_COMPANY_GROUP_LIST) ||
                              ',"unrelevanceCompanyGroupList":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UNRELEVANCE_COMPANY_GROUP_LIST) || '}';
+            DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, LENGTH(L_VENDOR_JSON_AFTER), L_VENDOR_JSON_AFTER);
 
-            -- 31 设置JSON输出缓冲
-            L_JSON_BUFFER := L_JSON_BUFFER || L_VENDOR_JSON;
-
-            -- 32 累计处理记录数量
+            -- 31 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
-            -- 33 写入JSON缓冲内容
-            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
-
-            -- 34 按间隔输出处理进度
+            -- 32 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
 
                -- 35 记录处理节点日志
@@ -2049,6 +2051,11 @@ END CUX_DATABASE_HEC_PKG_V2;
             CLOSE CUR_VENDOR_MAIN;
          END IF;
 
+         -- 44.1 释放银行账户临时CLOB
+         IF L_BANK_JSON IS NOT NULL AND DBMS_LOB.ISTEMPORARY(L_BANK_JSON) = 1 THEN
+            DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
+         END IF;
+
          -- 45 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
@@ -2064,6 +2071,11 @@ END CUX_DATABASE_HEC_PKG_V2;
 
             -- 49 关闭业务数据游标
             CLOSE CUR_VENDOR_MAIN;
+         END IF;
+
+         -- 49.1 释放银行账户临时CLOB
+         IF L_BANK_JSON IS NOT NULL AND DBMS_LOB.ISTEMPORARY(L_BANK_JSON) = 1 THEN
+            DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
          END IF;
 
          -- 50 设置返回状态
