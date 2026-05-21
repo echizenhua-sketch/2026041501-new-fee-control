@@ -197,6 +197,7 @@
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    ECHIZEN          Creation
      V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
+     V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -227,6 +228,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
+     V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -1652,6 +1654,8 @@ END CUX_DATABASE_HEC_PKG_V2;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
+     V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_INFO';
@@ -1687,7 +1691,9 @@ END CUX_DATABASE_HEC_PKG_V2;
              FROM AP_SUPPLIER_SITES_ALL ASSA
              JOIN HR_OPERATING_UNITS HOU
                ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
-            WHERE HOU.DATE_TO IS NULL)
+            WHERE HOU.DATE_TO IS NULL
+              -- 1.1 供应商接口排除公司编码20，避免向HEC同步该公司口径的供应商数据
+              AND NVL(HOU.SHORT_CODE, '#') <> '20')
          SELECT PV.SEGMENT1 VENDOR_NUMBER,
                 NULL UPDATED_VENDOR_NUMBER,
                 PV.VENDOR_NAME VENDOR_NAME,
@@ -1749,7 +1755,9 @@ END CUX_DATABASE_HEC_PKG_V2;
                    JOIN HR_OPERATING_UNITS HOU
                      ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
                   WHERE ASSA.VENDOR_ID = ASS.VENDOR_ID
-                    AND HOU.DATE_TO IS NULL)
+                    AND HOU.DATE_TO IS NULL
+                    -- 1.2 供应商存在性判断仅保留非20公司编码的有效地点
+                    AND NVL(HOU.SHORT_CODE, '#') <> '20')
             AND (PV.LAST_UPDATE_DATE > I_OPERATE_DATE OR ASS.LAST_UPDATE_DATE > I_OPERATE_DATE OR
                 NVL(ZPT.LAST_UPDATE_DATE, G_DEFAULT_OPERATE_DATE) > I_OPERATE_DATE OR EXISTS
                  (SELECT 1
@@ -1758,6 +1766,8 @@ END CUX_DATABASE_HEC_PKG_V2;
                       ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
                    WHERE ASSA.VENDOR_ID = ASS.VENDOR_ID
                      AND HOU.DATE_TO IS NULL
+                     -- 1.3 供应商增量触发仅统计非20公司编码的地点变更
+                     AND NVL(HOU.SHORT_CODE, '#') <> '20'
                      AND ASSA.LAST_UPDATE_DATE > I_OPERATE_DATE) OR EXISTS
                  (SELECT 1
                     FROM IBY_ACCOUNT_OWNERS IAO
@@ -1862,6 +1872,9 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+
+      -- 10.1 记录公司编码过滤口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 公司编码过滤=排除20');
 
       -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
@@ -2117,6 +2130,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
+     V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_SITE_INFO';
@@ -2164,6 +2178,8 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON APS.FUTURE_DATED_PAYMENT_CCID = GCC2.CODE_COMBINATION_ID
           WHERE TRUNC(SYSDATE) BETWEEN NVL(HOU.DATE_FROM, TRUNC(SYSDATE)) AND
                 NVL(HOU.DATE_TO, SYSDATE + 1)
+            -- 1.1 供应商地点接口排除公司编码20，避免向HEC同步该公司地点层数据
+            AND NVL(HOU.SHORT_CODE, '#') <> '20'
             AND (APL.LAST_UPDATE_DATE >= I_OPERATE_DATE OR APS.LAST_UPDATE_DATE >= I_OPERATE_DATE)
          --AND HOU.SHORT_CODE = '100'
          --AND APL.SEGMENT1 = '100544'
@@ -2208,6 +2224,9 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+
+      -- 10.1 记录公司编码过滤口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 公司编码过滤=排除20');
 
       -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
