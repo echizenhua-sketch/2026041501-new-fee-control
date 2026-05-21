@@ -146,8 +146,9 @@ END CUX_DOC_HEC_PCK;
    G_SOURCE     CONSTANT VARCHAR2(30) := 'N_HEC';
    G_NEW_STATUS CONSTANT VARCHAR2(50) := 'NEW';
    G_MAX_RETURN_MSG_LEN CONSTANT PLS_INTEGER := 3500;
-   -- 1.1 日志 ID 按每次入口调用动态生成，避免包级状态在会话复用时串单。
-   G_LOG_ID   NUMBER;
+   -- vinsion@2026-05-21 重构：日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表，
+   --     移除 G_LOG_ID，接口级别日志统一通过 CUX_ERP_2_HEC_LOG 表记录。
+   G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
 
    TYPE T_REIMB_INVOICE_LINE_TBL IS TABLE OF CUX_REIMB_INVOICE_L%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_PREPAY_INVOICE_LINE_TBL IS TABLE OF CUX_CHECKS_REQUEST_L%ROWTYPE INDEX BY PLS_INTEGER;
@@ -321,26 +322,6 @@ END CUX_DOC_HEC_PCK;
    END BUILD_EXCEPTION_RETURN_MSG;
 
    /*===============================================================
-     Program Name:   INIT_LOG_ID
-     Author      :   echizen_hua
-     Created     :   2026-04-28
-     Purpose     :   初始化本次接口调用日志 ID
-     Parameters  :   无
-     Return      :   无
-     Description :
-                  每次入口调用按序列生成独立日志 ID，便于串联单次调用日志。
-
-     Update History
-     Version    Date         Name             Description
-     --------  ----------   ---------------   --------------------
-     V1.0      2026-04-28   echizen_hua       Creation
-   ===============================================================*/
-   PROCEDURE INIT_LOG_ID IS
-   BEGIN
-      G_LOG_ID := CUX_TRACE_LOG_S.NEXTVAL;
-   END INIT_LOG_ID;
-
-   /*===============================================================
      Program Name:   FINALIZE_RETURN
      Author      :   echizen_hua
      Created     :   2026-04-28
@@ -421,26 +402,132 @@ END CUX_DOC_HEC_PCK;
 
      Return      :   无
      Description :
-                  对 CUX_COMMON_UTL.LOG_MSG 做一层保护，避免日志异常影响主流程。
+                  改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG 输出调试日志，
+                  接口级结构化日志由 INIT_LOG_REC / HANDLE_SUCCESS / HANDLE_EXCEPTION 统一闭环。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     V1.1      2026-05-21   echizen_hua       改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG
    ===============================================================*/
    PROCEDURE LOG_MSG(P_MSG           IN VARCHAR2,
                      P_FUNCTION_NAME IN VARCHAR2 DEFAULT NULL) IS
    BEGIN
-      CUX_COMMON_UTL.LOG_MSG(P_MSG           => P_MSG,
-                              P_PACKAGE_NAME  => G_PKG_NAME,
-                              P_FUNCTION_NAME => NVL(P_FUNCTION_NAME, 'UNKNOWN'),
-                              P_LOG_ID        => G_LOG_ID);
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || NVL(P_FUNCTION_NAME, 'UNKNOWN') || ': ' || P_MSG);
    EXCEPTION
       WHEN OTHERS THEN
          DBMS_OUTPUT.PUT_LINE('LOG_MSG失败: ' || G_PKG_NAME || '.' ||
                               NVL(P_FUNCTION_NAME, 'UNKNOWN') || ' - ' ||
                               P_MSG || ', ERR=' || SQLERRM);
    END LOG_MSG;
+
+   /*===============================================================
+     Program Name:   INIT_LOG_REC
+     Author      :   echizen_hua
+     Created     :   2026-05-21
+     Purpose     :   初始化接口日志
+     Parameters  :
+                   in   P_API_NAME          -- 接口名称
+                   in   P_REQ_MSG           -- 请求报文
+                   in   P_SOURCE_CODE       -- 来源编码
+                   out  P_LOG_REC           -- 日志记录
+     Return      :   无
+     Description :
+                   参考 CUX_DATABASE_HEC_PKG_V2.INIT_LOG_REC 实现，
+                   统一初始化日志记录并插入 CUX_ERP_2_HEC_LOG 表。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-21   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE INIT_LOG_REC(P_API_NAME    IN VARCHAR2,
+                          P_REQ_MSG     IN CLOB,
+                          P_SOURCE_CODE IN VARCHAR2,
+                          P_LOG_REC     OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.PACKAGE_NAME  := G_PKG_NAME;
+      -- 2 填充接口日志字段
+      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
+      -- 3 填充接口日志字段
+      P_LOG_REC.REQ_MSG       := P_REQ_MSG;
+      -- 4 填充接口日志字段
+      P_LOG_REC.STATUS        := 'R';
+      -- 5 填充接口日志字段
+      P_LOG_REC.SOURCE_CODE   := P_SOURCE_CODE;
+      -- 6 填充接口日志字段
+      P_LOG_REC.REQUEST_ID    := G_REQUEST_ID;
+      -- 7 写入接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'INSERT');
+   END INIT_LOG_REC;
+
+   /*===============================================================
+     Program Name:   HANDLE_SUCCESS
+     Author      :   echizen_hua
+     Created     :   2026-05-21
+     Purpose     :   成功结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_DATA     -- 返回数据
+     Return      :   无
+     Description :
+                   统一回写成功日志，更新 CUX_ERP_2_HEC_LOG 表状态为成功。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-21   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_SUCCESS(P_LOG_REC     IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                            P_RETURN_DATA IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := P_RETURN_DATA;
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS  := FND_API.G_RET_STS_SUCCESS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := NULL;
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_SUCCESS;
+
+   /*===============================================================
+     Program Name:   HANDLE_EXCEPTION
+     Author      :   echizen_hua
+     Created     :   2026-05-21
+     Purpose     :   异常结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_STATUS   -- 返回状态
+                   in     P_RETURN_MESG     -- 返回消息
+     Return      :   无
+     Description :
+                   统一处理异常日志，更新 CUX_ERP_2_HEC_LOG 表状态和错误信息。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-21   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_EXCEPTION(P_LOG_REC       IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                              P_RETURN_STATUS IN VARCHAR2,
+                              P_RETURN_MESG   IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := '{"RETURN_STATUS":"' || REPLACE_LINE_FEED(P_RETURN_STATUS) ||
+                           '","RETURN_DATA":"' || REPLACE_LINE_FEED(P_RETURN_MESG) || '"}';
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS := P_RETURN_STATUS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := SUBSTR(P_RETURN_MESG, 1, 2000);
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_EXCEPTION;
 
    /*===============================================================
      Program Name:   REPLACE_LINE_FEED
@@ -3358,9 +3445,16 @@ END CUX_DOC_HEC_PCK;
       L_RETURN_MESG         VARCHAR2(4000);
       L_SOURCE_NUM          VARCHAR2(200);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3370,6 +3464,16 @@ END CUX_DOC_HEC_PCK;
                                      X_SOURCE_NUM    => L_SOURCE_NUM,
                                      X_RETURN_STATUS => L_RETURN_STATUS,
                                      X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3385,6 +3489,10 @@ END CUX_DOC_HEC_PCK;
          LOG_MSG('系统异常：' || L_API_NAME || '-SQLERRM:' || SQLERRM || '-' ||
                  DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
                  L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3730,9 +3838,16 @@ END CUX_DOC_HEC_PCK;
       L_RETURN_MESG         VARCHAR2(4000);
       L_SOURCE_NUM          VARCHAR2(50);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3742,6 +3857,16 @@ END CUX_DOC_HEC_PCK;
                                 X_SOURCE_NUM    => L_SOURCE_NUM,
                                 X_RETURN_STATUS => L_RETURN_STATUS,
                                 X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3756,6 +3881,10 @@ END CUX_DOC_HEC_PCK;
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3788,9 +3917,16 @@ END CUX_DOC_HEC_PCK;
       L_RETURN_MESG         VARCHAR2(4000);
       L_SOURCE_NUM          VARCHAR2(50);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3800,6 +3936,16 @@ END CUX_DOC_HEC_PCK;
                                  X_SOURCE_NUM    => L_SOURCE_NUM,
                                  X_RETURN_STATUS => L_RETURN_STATUS,
                                  X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3814,6 +3960,10 @@ END CUX_DOC_HEC_PCK;
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3848,9 +3998,16 @@ END CUX_DOC_HEC_PCK;
       L_RETURN_MESG         VARCHAR2(4000);
       L_SOURCE_NUM          VARCHAR2(200);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3860,6 +4017,16 @@ END CUX_DOC_HEC_PCK;
                                    X_SOURCE_NUM    => L_SOURCE_NUM,
                                    X_RETURN_STATUS => L_RETURN_STATUS,
                                    X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3874,6 +4041,10 @@ END CUX_DOC_HEC_PCK;
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3910,9 +4081,16 @@ END CUX_DOC_HEC_PCK;
       -- 2026-05-02 echizen_hua: 付款计划 EXPENSE_DOC_NUM 为 NVARCHAR2(200)，放大日志来源单号变量避免长单号触发 ORA-06502。
       L_SOURCE_NUM          VARCHAR2(200);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3922,6 +4100,16 @@ END CUX_DOC_HEC_PCK;
                                     X_SOURCE_NUM    => L_SOURCE_NUM,
                                     X_RETURN_STATUS => L_RETURN_STATUS,
                                     X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3936,6 +4124,10 @@ END CUX_DOC_HEC_PCK;
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
