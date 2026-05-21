@@ -198,6 +198,7 @@
      V1.0      2026-04-21    ECHIZEN          Creation
      V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
      V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
+     V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -1657,6 +1658,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.0      2026-04-21    ECHIZEN          Creation
      V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
      V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
+     V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_INFO';
@@ -1794,13 +1796,8 @@ END CUX_DATABASE_HEC_PKG_V2;
                          END ACCOUNT_TYPE,
                          NULL PRIMARY_FLAG,
                          NULL OWNER_NAME,
-                         CASE
-                            WHEN IEBA.BANK_ID IS NOT NULL OR IEBA.BRANCH_ID IS NOT NULL OR
-                                 IEB.BRANCH_NUMBER IS NOT NULL THEN
-                             IEBA.BANK_ACCOUNT_NAME
-                            ELSE
-                             NULL
-                         END VEN_BANK_NUMBER_NAME,
+                         -- 1.1 供应商银行户名直接取银行账户名称，不再按银行/分行信息置空
+                         IEBA.BANK_ACCOUNT_NAME VEN_BANK_NUMBER_NAME,
                          CASE
                             WHEN IEBA.BANK_ID IS NOT NULL OR IEBA.BRANCH_ID IS NOT NULL OR
                                  IEB.BRANCH_NUMBER IS NOT NULL THEN
