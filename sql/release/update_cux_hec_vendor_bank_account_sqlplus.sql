@@ -1,15 +1,15 @@
 SET SERVEROUTPUT ON SIZE UNLIMITED;
 SET TIMING ON;
-SET LINESIZE 220;
+SET LINESIZE 260;
 SET PAGESIZE 1000;
 
 PROMPT ============================================================
-PROMPT Update supplier bank account by staging data with backup
+PROMPT Update supplier bank account by deterministic target mapping
 PROMPT ============================================================
 
 DECLARE
    L_TOTAL_ROWS    NUMBER;
-   L_MATCHED_ROWS  NUMBER;
+   L_TARGET_ROWS   NUMBER;
    L_MISSING_ROWS  NUMBER;
    L_MULTI_ROWS    NUMBER;
    L_BACKUP_ID     NUMBER;
@@ -19,90 +19,239 @@ DECLARE
    L_LOGIN_ID      NUMBER := NVL(FND_GLOBAL.LOGIN_ID, -1);
 
    CURSOR CUR_BANK IS
-      WITH MATCHED AS
-       (SELECT DISTINCT S.IMPORT_ID,
-                        S.VENDOR_NUMBER,
-                        S.BANK_ACCOUNT,
-                        S.BANK_ACCOUNT_OLD,
-                        ASS.VENDOR_ID,
-                        ASS.PARTY_ID,
-                        IEBA.EXT_BANK_ACCOUNT_ID,
-                        IEBA.BANK_ACCOUNT_NUM,
-                        IEBA.BANK_ACCOUNT_NUM_ELECTRONIC,
-                        IEBA.OBJECT_VERSION_NUMBER,
-                        IEBA.LAST_UPDATE_DATE,
-                        IEBA.LAST_UPDATED_BY,
-                        IEBA.LAST_UPDATE_LOGIN
-          FROM CUX.CUX_HEC_VENDOR_BANK_UPD_STG S
-          JOIN PO_VENDORS PV
-            ON PV.SEGMENT1 = S.VENDOR_NUMBER
+      WITH STG AS
+       (SELECT S.IMPORT_ID,
+               S.VENDOR_NUMBER,
+               S.BANK_ACCOUNT,
+               S.BANK_ACCOUNT_OLD,
+               REGEXP_REPLACE(REPLACE(TRIM(NVL(S.BANK_ACCOUNT, '#')), CHR(160), ''),
+                              '[[:space:]()（）\-－—–]',
+                              '') BANK_ACCOUNT_NORM,
+               REGEXP_REPLACE(REPLACE(TRIM(NVL(S.BANK_ACCOUNT_OLD, '#')), CHR(160), ''),
+                              '[[:space:]()（）\-－—–]',
+                              '') BANK_ACCOUNT_OLD_NORM
+          FROM CUX.CUX_HEC_VENDOR_BANK_UPD_STG S),
+      BANK_BASE AS
+       (SELECT PV.SEGMENT1 VENDOR_NUMBER,
+               ASS.VENDOR_ID,
+               ASS.PARTY_ID,
+               IEBA.EXT_BANK_ACCOUNT_ID,
+               IEBA.BANK_ACCOUNT_NUM,
+               IEBA.BANK_ACCOUNT_NUM_ELECTRONIC,
+               IEBA.OBJECT_VERSION_NUMBER,
+               IEBA.LAST_UPDATE_DATE,
+               IEBA.LAST_UPDATED_BY,
+               IEBA.LAST_UPDATE_LOGIN,
+               IEBA.START_DATE,
+               REGEXP_REPLACE(REPLACE(TRIM(NVL(IEBA.BANK_ACCOUNT_NUM, '#')), CHR(160), ''),
+                              '[[:space:]()（）\-－—–]',
+                              '') BANK_ACCOUNT_NUM_NORM,
+               REGEXP_REPLACE(REPLACE(TRIM(NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, '#')), CHR(160), ''),
+                              '[[:space:]()（）\-－—–]',
+                              '') BANK_ACCOUNT_ELEC_NORM,
+               COUNT(1) OVER(PARTITION BY ASS.VENDOR_ID) VENDOR_BANK_CNT,
+               CASE
+                  WHEN EXISTS
+                   (SELECT 1
+                      FROM IBY_PMT_INSTR_USES_ALL PIU
+                      JOIN IBY_EXTERNAL_PAYEES_ALL EPA
+                        ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
+                     WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                       AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                       AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                       AND NVL(PIU.END_DATE, SYSDATE + 1) > SYSDATE
+                       AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                       AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE) THEN
+                   'Y'
+                  ELSE
+                   'N'
+               END ACTIVE_PAYMENT_FLAG
+          FROM PO_VENDORS PV
           JOIN AP_SUPPLIERS ASS
             ON ASS.VENDOR_ID = PV.VENDOR_ID
           JOIN IBY_ACCOUNT_OWNERS IAO
             ON IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
           JOIN IBY_EXT_BANK_ACCOUNTS IEBA
             ON IEBA.EXT_BANK_ACCOUNT_ID = IAO.EXT_BANK_ACCOUNT_ID
-         WHERE NVL(IAO.END_DATE, SYSDATE + 1) > SYSDATE
-           AND (IEBA.BANK_ACCOUNT_NUM = S.BANK_ACCOUNT_OLD OR
-               IEBA.BANK_ACCOUNT_NUM_ELECTRONIC = S.BANK_ACCOUNT_OLD))
+         WHERE NVL(IAO.END_DATE, SYSDATE + 1) > SYSDATE),
+      CANDIDATES AS
+       (SELECT S.IMPORT_ID,
+               S.VENDOR_NUMBER,
+               S.BANK_ACCOUNT,
+               S.BANK_ACCOUNT_OLD,
+               B.VENDOR_ID,
+               B.PARTY_ID,
+               B.EXT_BANK_ACCOUNT_ID,
+               B.BANK_ACCOUNT_NUM,
+               B.BANK_ACCOUNT_NUM_ELECTRONIC,
+               B.OBJECT_VERSION_NUMBER,
+               B.LAST_UPDATE_DATE,
+               B.LAST_UPDATED_BY,
+               B.LAST_UPDATE_LOGIN,
+               ROW_NUMBER() OVER(PARTITION BY S.IMPORT_ID ORDER BY CASE
+                                    WHEN B.ACTIVE_PAYMENT_FLAG = 'Y' THEN
+                                     1
+                                    ELSE
+                                     2
+                                 END,
+                                 CASE
+                                    WHEN B.BANK_ACCOUNT_NUM = S.BANK_ACCOUNT THEN
+                                     1
+                                    WHEN B.BANK_ACCOUNT_NUM_ELECTRONIC = S.BANK_ACCOUNT THEN
+                                     2
+                                    WHEN B.BANK_ACCOUNT_NUM_NORM = S.BANK_ACCOUNT_NORM THEN
+                                     3
+                                    WHEN B.BANK_ACCOUNT_ELEC_NORM = S.BANK_ACCOUNT_NORM THEN
+                                     4
+                                    WHEN B.BANK_ACCOUNT_NUM_NORM = S.BANK_ACCOUNT_OLD_NORM THEN
+                                     5
+                                    WHEN B.BANK_ACCOUNT_ELEC_NORM = S.BANK_ACCOUNT_OLD_NORM THEN
+                                     6
+                                    WHEN B.VENDOR_BANK_CNT = 1 THEN
+                                     9
+                                    ELSE
+                                     99
+                                 END,
+                                 NVL(B.START_DATE, DATE '1900-01-01'),
+                                 B.EXT_BANK_ACCOUNT_ID) RN,
+               COUNT(1) OVER(PARTITION BY S.IMPORT_ID) CANDIDATE_CNT
+          FROM STG S
+          JOIN BANK_BASE B
+            ON B.VENDOR_NUMBER = S.VENDOR_NUMBER
+         WHERE B.BANK_ACCOUNT_NUM_NORM IN (S.BANK_ACCOUNT_NORM, S.BANK_ACCOUNT_OLD_NORM)
+            OR B.BANK_ACCOUNT_ELEC_NORM IN (S.BANK_ACCOUNT_NORM, S.BANK_ACCOUNT_OLD_NORM)
+            OR B.VENDOR_BANK_CNT = 1)
       SELECT *
-        FROM MATCHED
+        FROM CANDIDATES
+       WHERE RN = 1
        ORDER BY IMPORT_ID;
 BEGIN
-   -- 1.1 检查导入数据是否能唯一匹配供应商银行账号，避免误更新
-   SELECT COUNT(1)
-     INTO L_TOTAL_ROWS
-     FROM CUX.CUX_HEC_VENDOR_BANK_UPD_STG;
-
-   WITH MATCHED AS
-    (SELECT DISTINCT S.IMPORT_ID,
-                     IEBA.EXT_BANK_ACCOUNT_ID
-       FROM CUX.CUX_HEC_VENDOR_BANK_UPD_STG S
-       JOIN PO_VENDORS PV
-         ON PV.SEGMENT1 = S.VENDOR_NUMBER
+   -- 1.1 检查每条导入数据是否能定位到一个确定的原表银行账号
+   WITH STG AS
+    (SELECT S.IMPORT_ID,
+            S.VENDOR_NUMBER,
+            S.BANK_ACCOUNT,
+            S.BANK_ACCOUNT_OLD,
+            REGEXP_REPLACE(REPLACE(TRIM(NVL(S.BANK_ACCOUNT, '#')), CHR(160), ''),
+                           '[[:space:]()（）\-－—–]',
+                           '') BANK_ACCOUNT_NORM,
+            REGEXP_REPLACE(REPLACE(TRIM(NVL(S.BANK_ACCOUNT_OLD, '#')), CHR(160), ''),
+                           '[[:space:]()（）\-－—–]',
+                           '') BANK_ACCOUNT_OLD_NORM
+       FROM CUX.CUX_HEC_VENDOR_BANK_UPD_STG S),
+   BANK_BASE AS
+    (SELECT PV.SEGMENT1 VENDOR_NUMBER,
+            ASS.VENDOR_ID,
+            ASS.PARTY_ID,
+            IEBA.EXT_BANK_ACCOUNT_ID,
+            IEBA.BANK_ACCOUNT_NUM,
+            IEBA.BANK_ACCOUNT_NUM_ELECTRONIC,
+            IEBA.START_DATE,
+            REGEXP_REPLACE(REPLACE(TRIM(NVL(IEBA.BANK_ACCOUNT_NUM, '#')), CHR(160), ''),
+                           '[[:space:]()（）\-－—–]',
+                           '') BANK_ACCOUNT_NUM_NORM,
+            REGEXP_REPLACE(REPLACE(TRIM(NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, '#')), CHR(160), ''),
+                           '[[:space:]()（）\-－—–]',
+                           '') BANK_ACCOUNT_ELEC_NORM,
+            COUNT(1) OVER(PARTITION BY ASS.VENDOR_ID) VENDOR_BANK_CNT,
+            CASE
+               WHEN EXISTS
+                (SELECT 1
+                   FROM IBY_PMT_INSTR_USES_ALL PIU
+                   JOIN IBY_EXTERNAL_PAYEES_ALL EPA
+                     ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
+                  WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                    AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                    AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                    AND NVL(PIU.END_DATE, SYSDATE + 1) > SYSDATE
+                    AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                    AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE) THEN
+                'Y'
+               ELSE
+                'N'
+            END ACTIVE_PAYMENT_FLAG
+       FROM PO_VENDORS PV
        JOIN AP_SUPPLIERS ASS
          ON ASS.VENDOR_ID = PV.VENDOR_ID
        JOIN IBY_ACCOUNT_OWNERS IAO
          ON IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
        JOIN IBY_EXT_BANK_ACCOUNTS IEBA
          ON IEBA.EXT_BANK_ACCOUNT_ID = IAO.EXT_BANK_ACCOUNT_ID
-      WHERE NVL(IAO.END_DATE, SYSDATE + 1) > SYSDATE
-        AND (IEBA.BANK_ACCOUNT_NUM = S.BANK_ACCOUNT_OLD OR
-            IEBA.BANK_ACCOUNT_NUM_ELECTRONIC = S.BANK_ACCOUNT_OLD)),
-   MATCH_COUNT AS
+      WHERE NVL(IAO.END_DATE, SYSDATE + 1) > SYSDATE),
+   CANDIDATES AS
     (SELECT S.IMPORT_ID,
-            COUNT(M.EXT_BANK_ACCOUNT_ID) MATCH_CNT
-       FROM CUX.CUX_HEC_VENDOR_BANK_UPD_STG S
-       LEFT JOIN MATCHED M
-         ON M.IMPORT_ID = S.IMPORT_ID
-      GROUP BY S.IMPORT_ID)
-   SELECT SUM(CASE WHEN MATCH_CNT = 1 THEN 1 ELSE 0 END),
-          SUM(CASE WHEN MATCH_CNT = 0 THEN 1 ELSE 0 END),
-          SUM(CASE WHEN MATCH_CNT > 1 THEN 1 ELSE 0 END)
-     INTO L_MATCHED_ROWS,
+            ROW_NUMBER() OVER(PARTITION BY S.IMPORT_ID ORDER BY CASE
+                                 WHEN B.ACTIVE_PAYMENT_FLAG = 'Y' THEN
+                                  1
+                                 ELSE
+                                  2
+                              END,
+                              CASE
+                                 WHEN B.BANK_ACCOUNT_NUM = S.BANK_ACCOUNT THEN
+                                  1
+                                 WHEN B.BANK_ACCOUNT_NUM_ELECTRONIC = S.BANK_ACCOUNT THEN
+                                  2
+                                 WHEN B.BANK_ACCOUNT_NUM_NORM = S.BANK_ACCOUNT_NORM THEN
+                                  3
+                                 WHEN B.BANK_ACCOUNT_ELEC_NORM = S.BANK_ACCOUNT_NORM THEN
+                                  4
+                                 WHEN B.BANK_ACCOUNT_NUM_NORM = S.BANK_ACCOUNT_OLD_NORM THEN
+                                  5
+                                 WHEN B.BANK_ACCOUNT_ELEC_NORM = S.BANK_ACCOUNT_OLD_NORM THEN
+                                  6
+                                 WHEN B.VENDOR_BANK_CNT = 1 THEN
+                                  9
+                                 ELSE
+                                  99
+                              END,
+                              NVL(B.START_DATE, DATE '1900-01-01'),
+                              B.EXT_BANK_ACCOUNT_ID) RN,
+            COUNT(1) OVER(PARTITION BY S.IMPORT_ID) CANDIDATE_CNT
+       FROM STG S
+       JOIN BANK_BASE B
+         ON B.VENDOR_NUMBER = S.VENDOR_NUMBER
+      WHERE B.BANK_ACCOUNT_NUM_NORM IN (S.BANK_ACCOUNT_NORM, S.BANK_ACCOUNT_OLD_NORM)
+         OR B.BANK_ACCOUNT_ELEC_NORM IN (S.BANK_ACCOUNT_NORM, S.BANK_ACCOUNT_OLD_NORM)
+         OR B.VENDOR_BANK_CNT = 1),
+   BEST_MATCH AS
+    (SELECT *
+       FROM CANDIDATES
+      WHERE RN = 1)
+   SELECT (SELECT COUNT(1) FROM STG),
+          (SELECT COUNT(1) FROM BEST_MATCH),
+          (SELECT COUNT(1)
+             FROM STG S
+            WHERE NOT EXISTS (SELECT 1
+                     FROM BEST_MATCH BM
+                    WHERE BM.IMPORT_ID = S.IMPORT_ID)),
+          (SELECT COUNT(1)
+             FROM BEST_MATCH
+            WHERE CANDIDATE_CNT > 1)
+     INTO L_TOTAL_ROWS,
+          L_TARGET_ROWS,
           L_MISSING_ROWS,
           L_MULTI_ROWS
-     FROM MATCH_COUNT;
+     FROM DUAL;
 
    DBMS_OUTPUT.PUT_LINE('STAGING_ROWS=' || L_TOTAL_ROWS);
-   DBMS_OUTPUT.PUT_LINE('MATCHED_ROWS=' || L_MATCHED_ROWS);
-   DBMS_OUTPUT.PUT_LINE('MISSING_ROWS=' || L_MISSING_ROWS);
-   DBMS_OUTPUT.PUT_LINE('MULTI_MATCH_ROWS=' || L_MULTI_ROWS);
+   DBMS_OUTPUT.PUT_LINE('SELECTED_TARGET_ROWS=' || L_TARGET_ROWS);
+   DBMS_OUTPUT.PUT_LINE('MISSING_TARGET_ROWS=' || L_MISSING_ROWS);
+   DBMS_OUTPUT.PUT_LINE('MULTI_CANDIDATE_ROWS=' || L_MULTI_ROWS);
 
    IF L_TOTAL_ROWS = 0 THEN
       RAISE_APPLICATION_ERROR(-20001, 'CUX_HEC_VENDOR_BANK_UPD_STG has no data.');
    END IF;
 
-   IF NVL(L_MISSING_ROWS, 0) > 0 OR NVL(L_MULTI_ROWS, 0) > 0 THEN
+   IF NVL(L_MISSING_ROWS, 0) > 0 THEN
       RAISE_APPLICATION_ERROR(-20002,
-                              'Vendor bank account update stopped. Please run precheck script and resolve missing or multi-match rows.');
+                              'Vendor bank account update stopped. Please resolve missing target rows.');
    END IF;
 
    SELECT NVL(MAX(BACKUP_ID), 0)
      INTO L_BACKUP_ID
      FROM CUX.CUX_HEC_VENDOR_BANK_UPD_BAK;
 
-   -- 1.2 逐行备份目标账号原值，再更新为 Excel 中清洗后的银行账号
+   -- 1.2 按确定性目标逐行备份原值，再统一更新银行账号字段
    FOR REC IN CUR_BANK LOOP
       L_BACKUP_ID := L_BACKUP_ID + 1;
 
@@ -152,24 +301,12 @@ BEGIN
           L_USER_ID);
 
       UPDATE IBY_EXT_BANK_ACCOUNTS IEBA
-         SET IEBA.BANK_ACCOUNT_NUM =
-             CASE
-                WHEN IEBA.BANK_ACCOUNT_NUM = REC.BANK_ACCOUNT_OLD THEN
-                 REC.BANK_ACCOUNT
-                ELSE
-                 IEBA.BANK_ACCOUNT_NUM
-             END,
-             IEBA.BANK_ACCOUNT_NUM_ELECTRONIC =
-             CASE
-                WHEN IEBA.BANK_ACCOUNT_NUM_ELECTRONIC = REC.BANK_ACCOUNT_OLD THEN
-                 REC.BANK_ACCOUNT
-                ELSE
-                 IEBA.BANK_ACCOUNT_NUM_ELECTRONIC
-             END,
-             IEBA.OBJECT_VERSION_NUMBER = NVL(IEBA.OBJECT_VERSION_NUMBER, 0) + 1,
-             IEBA.LAST_UPDATE_DATE      = SYSDATE,
-             IEBA.LAST_UPDATED_BY       = L_USER_ID,
-             IEBA.LAST_UPDATE_LOGIN     = L_LOGIN_ID
+         SET IEBA.BANK_ACCOUNT_NUM            = REC.BANK_ACCOUNT,
+             IEBA.BANK_ACCOUNT_NUM_ELECTRONIC = REC.BANK_ACCOUNT,
+             IEBA.OBJECT_VERSION_NUMBER       = NVL(IEBA.OBJECT_VERSION_NUMBER, 0) + 1,
+             IEBA.LAST_UPDATE_DATE            = SYSDATE,
+             IEBA.LAST_UPDATED_BY             = L_USER_ID,
+             IEBA.LAST_UPDATE_LOGIN           = L_LOGIN_ID
        WHERE IEBA.EXT_BANK_ACCOUNT_ID = REC.EXT_BANK_ACCOUNT_ID;
 
       L_UPDATED_ROWS := L_UPDATED_ROWS + SQL%ROWCOUNT;
