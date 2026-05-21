@@ -2785,6 +2785,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
+     V1.1      2026-05-21   vinsion           新增 CURRENT_PAY_AMOUNT 字段解析
    ===============================================================*/
    PROCEDURE PARSE_PAYMENT_SCHEDULES(P_JSON_DATA    IN JSON,
                                      X_SCHEDULE_REC IN OUT CUX_PAYMENT_SCHEDULES%ROWTYPE) IS
@@ -2800,6 +2801,8 @@ END CUX_DOC_HEC_PCK;
       X_SCHEDULE_REC.DUE_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'DUE_DATE');
       X_SCHEDULE_REC.GROSS_AMOUNT       := GET_NUMBER_VALUE(P_JSON_DATA, 'GROSS_AMOUNT');
       X_SCHEDULE_REC.PAYMENT_AMOUNT     := GET_NUMBER_VALUE(P_JSON_DATA, 'PAYMENT_AMOUNT');
+      -- vinsion@2026-05-21 新增：解析本次支付金额
+      X_SCHEDULE_REC.CURRENT_PAY_AMOUNT := GET_NUMBER_VALUE(P_JSON_DATA, 'CURRENT_PAY_AMOUNT');
       X_SCHEDULE_REC.FROZEN_FLAG        := JSON_EXT.GET_STRING(P_JSON_DATA, 'FROZEN_FLAG');
       X_SCHEDULE_REC.UPDATE_FLAG        := JSON_EXT.GET_STRING(P_JSON_DATA, 'UPDATE_FLAG');
       X_SCHEDULE_REC.INT_STATUS         := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_STATUS'), G_NEW_STATUS);
@@ -3412,6 +3415,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-05-06   echizen_hua       Support DATA array batch receive
+     V1.2      2026-05-21   vinsion           INSERT 增加 CURRENT_PAY_AMOUNT 字段
    ===============================================================*/
    PROCEDURE SAVE_PAYMENT_SCHEDULES_DOC(P_REQUEST_DATA  IN CLOB,
                                         X_SOURCE_NUM    OUT VARCHAR2,
@@ -3590,6 +3594,7 @@ END CUX_DOC_HEC_PCK;
                 DUE_DATE,
                 GROSS_AMOUNT,
                 PAYMENT_AMOUNT,
+                CURRENT_PAY_AMOUNT,
                 FROZEN_FLAG,
                 UPDATE_FLAG,
                 INT_STATUS,
@@ -3626,6 +3631,7 @@ END CUX_DOC_HEC_PCK;
                 L_SCHEDULE_TBL(I).DUE_DATE,
                 L_SCHEDULE_TBL(I).GROSS_AMOUNT,
                 L_SCHEDULE_TBL(I).PAYMENT_AMOUNT,
+                L_SCHEDULE_TBL(I).CURRENT_PAY_AMOUNT,
                 L_SCHEDULE_TBL(I).FROZEN_FLAG,
                 L_SCHEDULE_TBL(I).UPDATE_FLAG,
                 L_SCHEDULE_TBL(I).INT_STATUS,
@@ -3894,6 +3900,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-05-06   echizen_hua       Support DATA array batch receive
+     V1.2      2026-05-21   vinsion           支持 CURRENT_PAY_AMOUNT 参数存表
    ===============================================================*/
    FUNCTION RECEIVE_PAYMENT_SCHEDULES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       PRAGMA AUTONOMOUS_TRANSACTION;
