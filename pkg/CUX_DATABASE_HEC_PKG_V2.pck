@@ -196,6 +196,8 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
+     V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -226,6 +228,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
+     V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -256,6 +259,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -336,6 +340,7 @@
 --FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
 /
+
 
 
   CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
@@ -1649,6 +1654,8 @@ END CUX_DATABASE_HEC_PKG_V2;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
+     V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_INFO';
@@ -1684,7 +1691,9 @@ END CUX_DATABASE_HEC_PKG_V2;
              FROM AP_SUPPLIER_SITES_ALL ASSA
              JOIN HR_OPERATING_UNITS HOU
                ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
-            WHERE HOU.DATE_TO IS NULL)
+            WHERE HOU.DATE_TO IS NULL
+              -- 1.1 供应商接口排除公司编码20，避免向HEC同步该公司口径的供应商数据
+              AND NVL(HOU.SHORT_CODE, '#') <> '20')
          SELECT PV.SEGMENT1 VENDOR_NUMBER,
                 NULL UPDATED_VENDOR_NUMBER,
                 PV.VENDOR_NAME VENDOR_NAME,
@@ -1708,7 +1717,8 @@ END CUX_DATABASE_HEC_PKG_V2;
                 NULL CUSTOM_FORM_VALUES,
                 TO_CHAR(ASS.START_DATE_ACTIVE, 'YYYY-MM-DD HH24:MI:SS') EFFECTIVE_DATE,
                 TO_CHAR(ASS.END_DATE_ACTIVE, 'YYYY-MM-DD HH24:MI:SS') EXPIRED_DATE,
-                PV.VENDOR_TYPE_LOOKUP_CODE VENDOR_TYPE_CODE,
+                -- 1.1 供应商类型编码输出前统一将空格替换为下划线，满足费控编码格式要求
+                REPLACE(PV.VENDOR_TYPE_LOOKUP_CODE, ' ', '_') VENDOR_TYPE_CODE,
                 NULL VENDOR_PAYMENT_LIST,
                 NULL OWNER_EMPLOYEE_ID,
                 NULL COUNTRY_CODE,
@@ -1745,7 +1755,9 @@ END CUX_DATABASE_HEC_PKG_V2;
                    JOIN HR_OPERATING_UNITS HOU
                      ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
                   WHERE ASSA.VENDOR_ID = ASS.VENDOR_ID
-                    AND HOU.DATE_TO IS NULL)
+                    AND HOU.DATE_TO IS NULL
+                    -- 1.2 供应商存在性判断仅保留非20公司编码的有效地点
+                    AND NVL(HOU.SHORT_CODE, '#') <> '20')
             AND (PV.LAST_UPDATE_DATE > I_OPERATE_DATE OR ASS.LAST_UPDATE_DATE > I_OPERATE_DATE OR
                 NVL(ZPT.LAST_UPDATE_DATE, G_DEFAULT_OPERATE_DATE) > I_OPERATE_DATE OR EXISTS
                  (SELECT 1
@@ -1754,6 +1766,8 @@ END CUX_DATABASE_HEC_PKG_V2;
                       ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
                    WHERE ASSA.VENDOR_ID = ASS.VENDOR_ID
                      AND HOU.DATE_TO IS NULL
+                     -- 1.3 供应商增量触发仅统计非20公司编码的地点变更
+                     AND NVL(HOU.SHORT_CODE, '#') <> '20'
                      AND ASSA.LAST_UPDATE_DATE > I_OPERATE_DATE) OR EXISTS
                  (SELECT 1
                     FROM IBY_ACCOUNT_OWNERS IAO
@@ -1858,6 +1872,9 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+
+      -- 10.1 记录公司编码过滤口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 公司编码过滤=排除20');
 
       -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
@@ -2113,6 +2130,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
+     V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_SITE_INFO';
@@ -2160,6 +2178,8 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON APS.FUTURE_DATED_PAYMENT_CCID = GCC2.CODE_COMBINATION_ID
           WHERE TRUNC(SYSDATE) BETWEEN NVL(HOU.DATE_FROM, TRUNC(SYSDATE)) AND
                 NVL(HOU.DATE_TO, SYSDATE + 1)
+            -- 1.1 供应商地点接口排除公司编码20，避免向HEC同步该公司地点层数据
+            AND NVL(HOU.SHORT_CODE, '#') <> '20'
             AND (APL.LAST_UPDATE_DATE >= I_OPERATE_DATE OR APS.LAST_UPDATE_DATE >= I_OPERATE_DATE)
          --AND HOU.SHORT_CODE = '100'
          --AND APL.SEGMENT1 = '100544'
@@ -2204,6 +2224,9 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+
+      -- 10.1 记录公司编码过滤口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 公司编码过滤=排除20');
 
       -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
@@ -2366,6 +2389,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_COMPANY_INFO';
@@ -2382,7 +2406,7 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
       CURSOR CUR_COMPANY_INFO(I_OPERATE_DATE IN DATE) IS
          SELECT HOU.SHORT_CODE COMPANY_CODE,
-                FFV.DESCRIPTION NAME,
+                FFT.DESCRIPTION NAME,
                 TO_CHAR(HOU.SET_OF_BOOKS_ID) LEGAL_ENTITY_OID,
                 'CN' COUNTRY_CODE,
                 NULL PARENT_COMPANY_CODE,
@@ -2402,18 +2426,22 @@ END CUX_DATABASE_HEC_PKG_V2;
                 NULL REMARK,
                 XEP.NAME ENTITYNAME,
                 XR.REGISTRATION_NUMBER TAXPAYERNUMBER
-           FROM HR_OPERATING_UNITS HOU
-           JOIN FND_FLEX_VALUES_VL FFV
+          FROM HR_OPERATING_UNITS HOU
+          JOIN FND_FLEX_VALUES FFV
              ON HOU.SHORT_CODE = FFV.FLEX_VALUE
-           JOIN GL_LEDGERS GL
+          JOIN FND_FLEX_VALUES_TL FFT
+            ON FFT.FLEX_VALUE_ID = FFV.FLEX_VALUE_ID
+           AND FFT.LANGUAGE = 'ZHS'
+          JOIN GL_LEDGERS GL
              ON HOU.SET_OF_BOOKS_ID = GL.LEDGER_ID
            JOIN XLE_ENTITY_PROFILES XEP
              ON XEP.LEGAL_ENTITY_IDENTIFIER = HOU.SHORT_CODE
            LEFT JOIN XLE_REGISTRATIONS XR
              ON XR.SOURCE_ID = XEP.LEGAL_ENTITY_ID
             AND XR.SOURCE_TABLE = 'XLE_ENTITY_PROFILES'
-          WHERE FFV.FLEX_VALUE_SET_ID = 1015871
-            AND (FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE OR GL.LAST_UPDATE_DATE >= I_OPERATE_DATE)
+         WHERE FFV.FLEX_VALUE_SET_ID = 1015871
+            AND (FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE OR FFT.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                GL.LAST_UPDATE_DATE >= I_OPERATE_DATE)
          --AND ROWNUM <= 10
           ORDER BY HOU.SHORT_CODE;
       TYPE T_COMPANY_INFO_TAB IS TABLE OF CUR_COMPANY_INFO%ROWTYPE INDEX BY PLS_INTEGER;
@@ -3299,4 +3327,3 @@ END CUX_DATABASE_HEC_PKG_V2;
    END GET_ACCOUNT_INFO;
 END CUX_DATABASE_HEC_PKG_V2;
 /
-

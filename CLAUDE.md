@@ -69,6 +69,8 @@
 ## 6. SQLPlus 脚本规范
 
 - SQLPlus 脚本文件名必须包含 `_sqlplus`，文件末尾必须有 `EXIT;`。
+- 所有 `.sql` 文件必须按照 `sql\README.md` 的文件夹用途说明存放到对应目录，例如 `sql\release`、`sql\precheck`、`sql\postcheck`、`sql\rollback`、`sql\test`、`sql\dev_tmp`；禁止随意放在不符合用途说明的目录。
+- 如果要做上线初始化，必须按照 `compile\init.md` 的步骤执行，统一整理 `pkg`、`sql\release`、`table`、`view` 到 `compile\objectslist.cfg`、`compile\code\package` 和 `compile\code\sql`。
 - 非 SQLPlus 脚本不要添加 `SET SERVEROUTPUT`、`SET TIMING`、`SET LINESIZE`、`SET PAGESIZE` 等 SQLPlus 环境设置。
 - 执行文件时：SQLPlus 脚本用 SQLPlus；其它 `.sql`、`.pks`、`.pkb`、`.pck` 优先用 `execute-batch`，不可用时再用执行 SQL 的工具。
 - 禁止用 SQLPlus 执行非 SQLPlus 脚本。
