@@ -1466,7 +1466,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                        GROUP BY FLEX_VALUE) PC
              ON PC.FLEX_VALUE = B.FLEX_VALUE
           WHERE FVS.FLEX_VALUE_SET_NAME LIKE 'ALPHA_GL_MEM%'
-            AND B.FLEX_VALUE <> '0'
+            --AND B.FLEX_VALUE <> '0'
             AND NVL(B.SUMMARY_FLAG,'N') = 'N'
             AND T.LANGUAGE = 'ZHS'
             AND T.DESCRIPTION NOT LIKE '%失效%'
