@@ -1,0 +1,59 @@
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+SET TIMING ON;
+SET LINESIZE 220;
+SET PAGESIZE 1000;
+
+PROMPT ============================================================
+PROMPT Rollback latest supplier bank account update batch
+PROMPT ============================================================
+
+DECLARE
+   L_BATCH_ID      NUMBER;
+   L_ROLLBACK_ROWS NUMBER := 0;
+   L_USER_ID       NUMBER := NVL(FND_GLOBAL.USER_ID, -1);
+   L_LOGIN_ID      NUMBER := NVL(FND_GLOBAL.LOGIN_ID, -1);
+BEGIN
+   -- 1.1 默认回滚最近一次尚未回滚的备份批次
+   SELECT MAX(BACKUP_BATCH_ID)
+     INTO L_BATCH_ID
+     FROM CUX.CUX_HEC_VENDOR_BANK_UPD_BAK
+    WHERE RESTORE_FLAG = 'N';
+
+   IF L_BATCH_ID IS NULL THEN
+      RAISE_APPLICATION_ERROR(-20001, 'No un-restored backup batch found.');
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('ROLLBACK_BATCH_ID=' || L_BATCH_ID);
+
+   -- 1.2 按备份表恢复银行账号原值，并标记备份记录已回滚
+   FOR REC IN (SELECT *
+                 FROM CUX.CUX_HEC_VENDOR_BANK_UPD_BAK
+                WHERE BACKUP_BATCH_ID = L_BATCH_ID
+                  AND RESTORE_FLAG = 'N'
+                ORDER BY BACKUP_ID) LOOP
+      UPDATE IBY_EXT_BANK_ACCOUNTS IEBA
+         SET IEBA.BANK_ACCOUNT_NUM             = REC.OLD_BANK_ACCOUNT_NUM,
+             IEBA.BANK_ACCOUNT_NUM_ELECTRONIC  = REC.OLD_BANK_ACCOUNT_NUM_ELECTRONIC,
+             IEBA.OBJECT_VERSION_NUMBER        = NVL(IEBA.OBJECT_VERSION_NUMBER, 0) + 1,
+             IEBA.LAST_UPDATE_DATE             = SYSDATE,
+             IEBA.LAST_UPDATED_BY              = L_USER_ID,
+             IEBA.LAST_UPDATE_LOGIN            = L_LOGIN_ID
+       WHERE IEBA.EXT_BANK_ACCOUNT_ID = REC.EXT_BANK_ACCOUNT_ID;
+
+      L_ROLLBACK_ROWS := L_ROLLBACK_ROWS + SQL%ROWCOUNT;
+
+      UPDATE CUX.CUX_HEC_VENDOR_BANK_UPD_BAK BAK
+         SET BAK.RESTORE_FLAG     = 'Y',
+             BAK.RESTORE_DATE     = SYSDATE,
+             BAK.LAST_UPDATE_DATE = SYSDATE,
+             BAK.LAST_UPDATED_BY  = L_USER_ID
+       WHERE BAK.BACKUP_ID = REC.BACKUP_ID;
+   END LOOP;
+
+   COMMIT;
+
+   DBMS_OUTPUT.PUT_LINE('ROLLBACK_ROWS=' || L_ROLLBACK_ROWS);
+END;
+/
+
+EXIT;
