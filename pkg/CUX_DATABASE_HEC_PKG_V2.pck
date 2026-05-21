@@ -322,7 +322,7 @@
    ===============================================================*/
    FUNCTION GET_ACCOUNT_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
-/*===============================================================
+   /*===============================================================
      Program Name:   GET_BAL_JE_LINES
      Author      :   vinsion
      Created     :   2026-05-19
@@ -337,7 +337,7 @@
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-19    vinsion          Creation
    ===============================================================*/
---FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+   FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
 /
 
@@ -3325,5 +3325,354 @@ END CUX_DATABASE_HEC_PKG_V2;
          -- 46 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_ACCOUNT_INFO;
+
+   /*===============================================================
+     Program Name:   GET_BAL_JE_LINES
+     Author      :   vinsion
+     Created     :   2026-05-19
+     Purpose     :   获取日记账分录明细行
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 格式请求数据
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+     Description:
+                   查询 CUX_GL_BAL_JE_LINES_V 视图，
+                   关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-19    vinsion          Creation
+   ===============================================================*/
+   FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(2000);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+      L_RETURN_INFO_CLOB    CLOB;
+      L_JSON_BUFFER         VARCHAR2(32767);
+      L_LINE_JSON           VARCHAR2(32767);
+      L_TOTAL_COUNT         PLS_INTEGER := 0;
+      L_IS_FIRST_RECORD     BOOLEAN := TRUE;
+			L_JSON_DATA           JSON;
+			L_PERIOD_NAME         VARCHAR2(100);
+      CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME VARCHAR2) IS
+         SELECT GCC.CONCATENATED_SEGMENTS,
+                S1.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：公司描述
+                S2.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：事业部描述
+                S3.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：会计科目描述
+                S4.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：明细科目描述
+                S5.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：项目编号描述
+                S6.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：内部往来描述
+                S7.DESCRIPTION AS CONCATENATED_SEGMENTS_DESC, -- vinsion@2026-05-19 新增：备用段描述
+                L.CREATED_BY_NAME,
+                L.DEFAULT_EFFECTIVE_DATE,
+                L.BATCH_NAME,
+                L.HEADER_NAME,
+                L.HEADER_DESC, -- vinsion@2026-05-19 补全：日记账标题描述
+                L.USER_JE_SOURCE_NAME,
+                L.STATUS_DESC,
+                L.STATUS, -- vinsion@2026-05-19 补全：日记账状态码
+                L.JE_LINE_NUM,
+                L.CURRENCY_CODE,
+                L.VOUCHER_NUMBER,
+                L.USER_JE_CATEGORY_NAME,
+                L.LINE_DESC,
+                L.ENTERED_DR,
+                L.ENTERED_CR,
+                L.ACCOUNTED_DR,
+                L.ACCOUNTED_CR,
+                L.JE_HEADER_ID,
+                L.JE_BATCH_ID,
+                L.AE_HEADER_ID,
+                L.CODE_COMBINATION_ID, -- vinsion@2026-05-19 补全：科目组合ID
+                L.CHART_OF_ACCOUNTS_ID,
+                L.PERIOD_START_DATE,
+                L.PERIOD_YEAR, -- vinsion@2026-05-19 补全：会计年度
+                L.PERIOD_NUM, -- vinsion@2026-05-19 补全：会计期号
+                L.LEDGER_ID,
+                L.SUBLEGER_FLAG,
+                L.PERIOD_NAME,
+                L.JE_SOURCE,
+                L.JE_CATEGORY,
+                L.SOURCE_ID,
+                L.ENTITY_CODE,
+                L.ATTRIBUTE4,
+                L.CONTEXT,
+                L.ATTRIBUTE11,
+                L.ATTRIBUTE12,
+                L.XLAT.XX_NUMBER AS XLAT_XX_NUMBER, -- vinsion@2026-05-19 补全：XLAT对象属性
+                L.XLAT.ACCOUNT_NUMBER AS XLAT_ACCOUNT_NUMBER,
+                L.XLAT.PARTY_NAME AS XLAT_PARTY_NAME,
+                L.XLAT.CREATED_BY_NAME AS XLAT_CREATED_BY_NAME,
+                L.XLAT.TXN_DESC AS XLAT_TXN_DESC
+           FROM CUX_GL_BAL_JE_LINES_V    L,
+                GL_CODE_COMBINATIONS_KFV GCC,
+                FND_FLEX_VALUES_VL       S1, -- vinsion@2026-05-19 新增：关联各段描述
+                FND_FLEX_VALUES_VL       S2,
+                FND_FLEX_VALUES_VL       S3,
+                FND_FLEX_VALUES_VL       S4,
+                FND_FLEX_VALUES_VL       S5,
+                FND_FLEX_VALUES_VL       S6,
+                FND_FLEX_VALUES_VL       S7
+          WHERE 1 = 1
+            AND L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+               -- vinsion@2026-05-19 新增：各段与值集描述关联
+            AND S1.FLEX_VALUE_SET_ID(+) = 1015871
+            AND S1.FLEX_VALUE(+) = GCC.SEGMENT1
+            AND S2.FLEX_VALUE_SET_ID(+) = 1015872
+            AND S2.FLEX_VALUE(+) = GCC.SEGMENT2
+            AND S3.FLEX_VALUE_SET_ID(+) = 1015873
+            AND S3.FLEX_VALUE(+) = GCC.SEGMENT3
+            AND S4.FLEX_VALUE_SET_ID(+) = 1016139
+            AND S4.FLEX_VALUE(+) = GCC.SEGMENT4
+            AND S5.FLEX_VALUE_SET_ID(+) = 1015877
+            AND S5.FLEX_VALUE(+) = GCC.SEGMENT5
+            AND S6.FLEX_VALUE_SET_ID(+) = 1015878
+            AND S6.FLEX_VALUE(+) = GCC.SEGMENT6
+            AND S7.FLEX_VALUE_SET_ID(+) = 1016141
+            AND S7.FLEX_VALUE(+) = GCC.SEGMENT7
+						AND L.period_name >= I_PERIOD_NAME
+						AND rownum <= 10;
+      TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
+      L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
+
+   -- 1 开始主流程
+   BEGIN
+      L_CUX_REQUEST_RES_TBL.EXTEND;
+
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
+
+      -- 3 初始化接口调用日志
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'GET_BAL_JE_LINES',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      -- 4 校验请求报文为空
+      IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+
+         -- 6 设置返回消息
+         L_RETURN_MESG   := '数据为空!';
+
+         -- 7 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+			
+			-- 9 解析增量同步时间
+      L_JSON_DATA         := JSON(P_REQUEST_DATA);
+      L_PERIOD_NAME       := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_PERIOD_NAME');
+
+      -- 9 创建返回数据临时 CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 10 写入 JSON 数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      OPEN CUR_BAL_JE_LINES(L_PERIOD_NAME);
+
+      -- 11 循环处理业务数据
+      LOOP
+
+         -- 12 批量读取游标数据
+         FETCH CUR_BAL_JE_LINES BULK COLLECT
+            INTO L_BAL_JE_LINES_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 13 无数据时退出循环
+         EXIT WHEN L_BAL_JE_LINES_TAB.COUNT = 0;
+
+         -- 14 逐条处理当前批次记录
+         FOR I IN 1 .. L_BAL_JE_LINES_TAB.COUNT
+         LOOP
+
+            -- 15 清空当前 JSON 缓冲
+            L_JSON_BUFFER := NULL;
+
+            -- 16 控制 JSON 数组分隔符
+            IF L_IS_FIRST_RECORD THEN
+               L_IS_FIRST_RECORD := FALSE;
+            ELSE
+
+               -- 17 设置 JSON 输出缓冲
+               L_JSON_BUFFER := ',';
+            END IF;
+
+            -- 18 拼装当前记录 JSON 对象
+            L_LINE_JSON := '{' || '"concatenatedSegments":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS) ||
+                           ',"concatenatedSegmentsDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC) ||
+                           ',"createdByName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CREATED_BY_NAME) ||
+                           ',"defaultEffectiveDate":' ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).DEFAULT_EFFECTIVE_DATE, 'YYYY-MM-DD')) ||
+                           ',"batchName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).BATCH_NAME) ||
+                           ',"headerName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_NAME) ||
+                           ',"headerDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_DESC) || -- vinsion@2026-05-19 补全：日记账标题描述
+                           ',"userJeSourceName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_SOURCE_NAME) ||
+                           ',"statusDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS_DESC) ||
+                           ',"status":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS) || -- vinsion@2026-05-19 补全：日记账状态码
+                           ',"jeLineNum":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_LINE_NUM), 'null') ||
+                           ',"currencyCode":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CURRENCY_CODE) ||
+                           ',"voucherNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).VOUCHER_NUMBER) ||
+                           ',"userJeCategoryName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_CATEGORY_NAME) ||
+                           ',"lineDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).LINE_DESC) ||
+                           ',"enteredDr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ENTERED_DR), 'null') ||
+                           ',"enteredCr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ENTERED_CR), 'null') ||
+                           ',"accountedDr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ACCOUNTED_DR), 'null') ||
+                           ',"accountedCr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ACCOUNTED_CR), 'null') ||
+                           ',"jeHeaderId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_HEADER_ID), 'null') ||
+                           ',"jeBatchId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_BATCH_ID), 'null') ||
+                           ',"aeHeaderId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).AE_HEADER_ID), 'null') ||
+                           ',"codeCombinationId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CODE_COMBINATION_ID), 'null') || -- vinsion@2026-05-19 补全：科目组合ID
+                           ',"chartOfAccountsId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CHART_OF_ACCOUNTS_ID), 'null') ||
+                           ',"periodStartDate":' ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_START_DATE, 'YYYY-MM-DD')) ||
+                           ',"periodYear":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_YEAR), 'null') || -- vinsion@2026-05-19 补全：会计年度
+                           ',"periodNum":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_NUM), 'null') || -- vinsion@2026-05-19 补全：会计期号
+                           ',"ledgerId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).LEDGER_ID), 'null') ||
+                           ',"sublegerFlag":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SUBLEGER_FLAG) ||
+                           ',"periodName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).PERIOD_NAME) ||
+                           ',"jeSource":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_SOURCE) ||
+                           ',"jeCategory":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_CATEGORY) ||
+                           ',"sourceId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).SOURCE_ID), 'null') ||
+                           ',"entityCode":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTITY_CODE) ||
+                           ',"attribute4":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE4) ||
+                           ',"context":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONTEXT) ||
+                           ',"attribute11":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE11) ||
+                           ',"attribute12":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE12) ||
+                           ',"xlatXxNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_XX_NUMBER) || -- vinsion@2026-05-19 补全：XLAT-XX编号
+                           ',"xlatAccountNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_ACCOUNT_NUMBER) || -- vinsion@2026-05-19 补全：XLAT-账户编号
+                           ',"xlatPartyName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_PARTY_NAME) || -- vinsion@2026-05-19 补全：XLAT-往来方名称
+                           ',"xlatCreatedByName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_CREATED_BY_NAME) || -- vinsion@2026-05-19 补全：XLAT-创建人名称
+                           ',"xlatTxnDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_TXN_DESC) || '}'; -- vinsion@2026-05-19 补全：XLAT-事务描述
+
+
+            -- 19 设置 JSON 输出缓冲
+            L_JSON_BUFFER := L_JSON_BUFFER || L_LINE_JSON;
+
+            -- 20 累计处理记录数量
+            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 21 写入 JSON 缓冲内容
+            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
+
+            -- 22 按间隔输出处理进度
+            IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 23 记录处理节点日志
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
+                                         L_TOTAL_COUNT || ' 条分录明细记录');
+            END IF;
+         END LOOP;
+      END LOOP;
+
+      -- 24 关闭业务数据游标
+      CLOSE CUR_BAL_JE_LINES;
+
+      -- 25 写入 JSON 数组结束标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
+
+      -- 26 统一回写成功结果
+      HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                     P_RETURN_DATA => L_RETURN_INFO_CLOB,
+                     P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
+
+      -- 27 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 28 返回处理结果
+      RETURN L_CUX_REQUEST_RES_TBL;
+
+   -- 29 进入异常处理流程
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 30 异常时检查游标状态
+         IF CUR_BAL_JE_LINES%ISOPEN THEN
+
+            -- 31 关闭业务数据游标
+            CLOSE CUR_BAL_JE_LINES;
+         END IF;
+
+         -- 32 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 33 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+      WHEN OTHERS THEN
+
+         -- 34 异常时检查游标状态
+         IF CUR_BAL_JE_LINES%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
+            CLOSE CUR_BAL_JE_LINES;
+         END IF;
+
+         -- 36 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
+
+         -- 37 设置返回消息
+         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 38 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
+                                   REPLACE_LINE_FEED(L_RETURN_MESG));
+
+         -- 39 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 40 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END GET_BAL_JE_LINES;
 END CUX_DATABASE_HEC_PKG_V2;
 /
