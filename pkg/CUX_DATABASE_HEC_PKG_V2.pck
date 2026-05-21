@@ -202,6 +202,8 @@
      V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
      V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
      V1.4      2026-05-21    echizen_hua      增加 vendorNumbers 数组过滤供应商编码。
+     V1.5      2026-05-21    echizen_hua      供应商银行记录仅保留有效付款工具分配。
+     V1.6      2026-05-21    echizen_hua      仅同步在系统上线日(2026-01-01)仍处于有效期内的供应商主信息。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -372,6 +374,8 @@ END CUX_DATABASE_HEC_PKG_V2;
    G_PKG_NAME CONSTANT VARCHAR2(30) := 'CUX_DATABASE_HEC_PKG_V2';
    G_REQUEST_ID NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    G_DEFAULT_OPERATE_DATE CONSTANT DATE := DATE '1990-01-01';
+   -- 系统上线日：供应商主信息有效日期需覆盖该日期才同步到费控
+   G_GO_LIVE_DATE         CONSTANT DATE := DATE '2026-01-01';
    G_FETCH_LIMIT          CONSTANT PLS_INTEGER := 200;
    --G_BUFFER_LIMIT         CONSTANT PLS_INTEGER := 28000;
    G_LOG_INTERVAL CONSTANT PLS_INTEGER := 200;
@@ -1669,6 +1673,8 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
      V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
      V1.4      2026-05-21    echizen_hua      增加 vendorNumbers 数组过滤供应商编码。
+     V1.5      2026-05-21    echizen_hua      供应商银行记录仅保留有效付款工具分配。
+     V1.6      2026-05-21    echizen_hua      仅同步在系统上线日(2026-01-01)仍处于有效期内的供应商主信息。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_INFO';
@@ -1769,6 +1775,10 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON ZPT.PARTY_ID = HP.PARTY_ID
             AND ZPT.PARTY_TYPE_CODE = 'THIRD_PARTY'
           WHERE 1 = 1
+            -- 1.4 仅同步在系统上线日(G_GO_LIVE_DATE)仍处于有效期内的供应商主信息，
+            --     即 START_DATE_ACTIVE <= 上线日 <= END_DATE_ACTIVE
+            AND NVL(ASS.START_DATE_ACTIVE, G_GO_LIVE_DATE)     <= G_GO_LIVE_DATE
+            AND NVL(ASS.END_DATE_ACTIVE,   G_GO_LIVE_DATE + 1) >= G_GO_LIVE_DATE
             AND (I_VENDOR_NUMBER_STR IS NULL OR
                 INSTR(I_VENDOR_NUMBER_STR, ',' || PV.SEGMENT1 || ',') > 0)
             AND EXISTS
@@ -1854,7 +1864,19 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
           WHERE ASS.VENDOR_ID = I_VENDOR_ID
             AND ASS.PARTY_ID = I_PARTY_ID
-          ORDER BY ACCOUNT_ID;
+            -- 1.2 仅输出已分配给供应商付款用途的有效银行账户，过滤界面不可见的历史账户
+            AND EXISTS
+           (SELECT 1
+                   FROM IBY_PMT_INSTR_USES_ALL PIU
+                   JOIN IBY_EXTERNAL_PAYEES_ALL EPA
+                     ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
+                  WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                    AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                    AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                    AND NVL(PIU.END_DATE, SYSDATE + 1) > SYSDATE
+                    AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                    AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE)
+           ORDER BY ACCOUNT_ID;
 
       -- 1 开始主流程
    BEGIN
