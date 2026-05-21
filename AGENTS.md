@@ -20,7 +20,7 @@
 ```sql
 /*===============================================================
   Program Name:   VALIDATE_PAYMENT_SCHEDULES
-  Author      :   echizen_hua
+  Author      :   git用户名称
   Created     :   2026-05-01
   Purpose     :   校验付款计划信息必填字段
   Parameters  :
@@ -32,7 +32,7 @@
   Update History
   Version    Date         Name             Description
   --------  ----------   ---------------   --------------------
-  V1.0      2026-05-01   echizen_hua       Creation
+  V1.0      2026-05-01   git用户名称       Creation
 ===============================================================*/
 ```
 

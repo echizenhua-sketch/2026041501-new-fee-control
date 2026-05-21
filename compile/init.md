@@ -1,10 +1,10 @@
-# 新费控上线初始化流程
+# Oracle EBS 发布目录初始化流程
 
-本文档用于初始化 `compile` 发布目录，确保上线对象清单、源码归档目录和实际执行脚本保持一致。
+本文档用于初始化任意项目的 `compile` 发布目录，确保上线对象清单、源码归档目录和实际执行脚本保持一致。文档中的对象名、Schema、序号和脚本名均为通用模板，落地到具体项目时需要按真实上线范围替换。
 
 ## 1. 初始化目标
 
-上线初始化时，必须把以下目录中的数据库对象和上线文件统一整理到 `compile` 目录：
+上线初始化时，建议把以下来源目录中的数据库对象和上线文件统一整理到 `compile` 目录：
 
 - `pkg\`：PL/SQL Package 源码。
 - `sql\release\`：正式上线 SQL / SQLPlus 脚本。
@@ -27,16 +27,16 @@
 格式固定为：
 
 ```text
-PACKAGE_SPECIAL APPS.<PACKAGE_NAME>
-PACKAGE_BODY APPS.<PACKAGE_NAME>
+PACKAGE_SPECIAL <SCHEMA>.<PACKAGE_NAME>
+PACKAGE_BODY <SCHEMA>.<PACKAGE_NAME>
 ```
 
 示例：
 
 ```text
-# 基础数据输出与公共工具
-PACKAGE_SPECIAL APPS.CUX_ERP_2_HEC_PUB
-PACKAGE_BODY APPS.CUX_ERP_2_HEC_PUB
+# <包对象分组说明>
+PACKAGE_SPECIAL <SCHEMA>.<PACKAGE_NAME>
+PACKAGE_BODY <SCHEMA>.<PACKAGE_NAME>
 ```
 
 对应文件处理：
@@ -65,16 +65,14 @@ VIEW <SCHEMA>.<VIEW_NAME>
 示例：
 
 ```text
-# 基础日志对象
-#TABLE CUX.CUX_ERP_2_HEC_LOG
-#SEQUENCE CUX.CUX_ERP_2_HEC_LOG_S
+# <表和序列分组说明>
+TABLE <SCHEMA>.<TABLE_NAME>
+SEQUENCE <SCHEMA>.<SEQUENCE_NAME>
 ```
 
 ```text
-# 运维监控视图
-#VIEW APPS.CUX_HEC_DOC_PROCESS_MON_V
-#VIEW APPS.CUX_HEC_PAY_SCHED_RISK_V
-#VIEW APPS.CUX_HEC_PROCESS_ALERT_V
+# <视图分组说明>
+VIEW <SCHEMA>.<VIEW_NAME>
 ```
 
 对应文件处理：
@@ -107,10 +105,10 @@ compile\code\sql\<序号>_<类型>_<对象或脚本名>.sql
 常用命名示例：
 
 ```text
-010_table_CUX_ERP_2_HEC_LOG.sql
-020_pkg_CUX_ERP_2_HEC_PUB.pck.sql
-030_view_CUX_VENDOR_CONTACT_V.sql
-050_release_alter_cux_reimb_invoice_source_fields_sqlplus.sql
+010_table_<TABLE_NAME>.sql
+020_pkg_<PACKAGE_NAME>.pck.sql
+030_view_<VIEW_NAME>.sql
+040_release_<SCRIPT_NAME>_sqlplus.sql
 ```
 
 `compile\code\sql` 的内容必须能和 `compile\objectslist.cfg` 的对象分组互相对应，避免对象清单列了但没有执行文件，或执行文件存在但对象清单没有记录。
