@@ -176,8 +176,9 @@
      Purpose     :   获取供应商及银行信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
-                                              - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
-                                                                默认为1990-01-01 00:00:00
+                                             - operateDate: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
+                                                            默认为1990-01-01 00:00:00
+                                             - vendorNumbers: 供应商编码数组，不传时查询全部增量供应商
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的供应商数据
@@ -191,7 +192,8 @@
                                               notes, bankAccounts
      Description:
                    基于供应商主信息游标和银行信息游标拼装供应商报文，
-                   根据 P_OPERATE_DATE 做增量过滤并返回嵌套银行账户数组。
+                   根据 operateDate 做增量过滤，可按 vendorNumbers 限定供应商编码，
+                   并返回嵌套银行账户数组。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -199,6 +201,7 @@
      V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
      V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
      V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
+     V1.4      2026-05-21    echizen_hua      增加 vendorNumbers 数组过滤供应商编码。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -468,11 +471,12 @@ END CUX_DATABASE_HEC_PKG_V2;
                    in   P_REQUEST_DATA      -- JSON 请求报文
      Return     :   DATE                   -- 解析后的操作日期
      Description:
-                   从请求 JSON 中读取 P_OPERATE_DATE，未传时使用默认日期。
+                   从请求 JSON 中读取 operateDate，兼容旧字段 P_OPERATE_DATE，未传时使用默认日期。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    echizen          Creation
+     V1.1      2026-05-21    echizen_hua      增加 operateDate 入参兼容。
    ===============================================================*/
    FUNCTION GET_OPERATE_DATE(P_REQUEST_DATA IN CLOB) RETURN DATE IS
       L_JSON_DATA         JSON;
@@ -481,7 +485,11 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 1 开始主流程
    BEGIN
       L_JSON_DATA         := JSON(P_REQUEST_DATA);
-      L_OPERATE_DATE_TEXT := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_OPERATE_DATE');
+      -- 1.1 优先解析新入参 operateDate，兼容旧字段 P_OPERATE_DATE
+      L_OPERATE_DATE_TEXT := JSON_EXT.GET_STRING(L_JSON_DATA, 'operateDate');
+      IF L_OPERATE_DATE_TEXT IS NULL THEN
+         L_OPERATE_DATE_TEXT := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_OPERATE_DATE');
+      END IF;
       IF L_OPERATE_DATE_TEXT IS NULL THEN
          RETURN G_DEFAULT_OPERATE_DATE;
       END IF;
@@ -495,7 +503,7 @@ END CUX_DATABASE_HEC_PKG_V2;
          IF SQLCODE IN (-1841, -1843, -1858, -1861) THEN
 
             -- 4 返回业务校验错误
-            RAISE_APPLICATION_ERROR(-20001, 'P_OPERATE_DATE格式错误，要求YYYY-MM-DD HH24:MI:SS');
+            RAISE_APPLICATION_ERROR(-20001, 'operateDate格式错误，要求YYYY-MM-DD HH24:MI:SS');
          END IF;
          RAISE;
    END GET_OPERATE_DATE;
@@ -1651,7 +1659,8 @@ END CUX_DATABASE_HEC_PKG_V2;
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    通过供应商主信息游标驱动报文主结构，
-                   再按供应商维度补充银行账户数组，最终返回供应商 JSON 数组。
+                   可按 vendorNumbers 限定供应商编码，再按供应商维度补充银行账户数组，
+                   最终返回供应商 JSON 数组。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -1659,6 +1668,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
      V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
      V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
+     V1.4      2026-05-21    echizen_hua      增加 vendorNumbers 数组过滤供应商编码。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_INFO';
@@ -1672,11 +1682,18 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_BANK_JSON           CLOB;
       L_BANK_ITEM_JSON      VARCHAR2(32767);
       L_BANK_CUSTOM_JSON    VARCHAR2(32767);
+      L_JSON_DATA           JSON;
+      L_JSON_LIST           JSON_LIST;
+      L_VENDOR_NUMBER       VARCHAR2(150);
+      L_VENDOR_NUMBER_STR   VARCHAR2(32767);
+      L_VENDOR_NUMBER_COUNT PLS_INTEGER := 0;
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_TOTAL_BANK_COUNT    PLS_INTEGER := 0;
       L_BANK_COUNT          PLS_INTEGER;
-      CURSOR CUR_VENDOR_MAIN(I_OPERATE_DATE IN DATE) IS
+
+      CURSOR CUR_VENDOR_MAIN(I_OPERATE_DATE      IN DATE,
+                             I_VENDOR_NUMBER_STR IN VARCHAR2) IS
          WITH CONTACT_INFO AS
           (SELECT OBJECT_ID PARTY_ID,
                   PERSON_LAST_NAME CONTACT,
@@ -1752,6 +1769,8 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON ZPT.PARTY_ID = HP.PARTY_ID
             AND ZPT.PARTY_TYPE_CODE = 'THIRD_PARTY'
           WHERE 1 = 1
+            AND (I_VENDOR_NUMBER_STR IS NULL OR
+                INSTR(I_VENDOR_NUMBER_STR, ',' || PV.SEGMENT1 || ',') > 0)
             AND EXISTS
           (SELECT 1
                    FROM AP_SUPPLIER_SITES_ALL ASSA
@@ -1781,8 +1800,10 @@ END CUX_DATABASE_HEC_PKG_V2;
                          IEBA.LAST_UPDATE_DATE > I_OPERATE_DATE)))
          --AND ROWNUM <= 10
           ORDER BY PV.SEGMENT1;
+
       TYPE T_VENDOR_INFO_TAB IS TABLE OF CUR_VENDOR_MAIN%ROWTYPE INDEX BY PLS_INTEGER;
       L_VENDOR_INFO_TAB T_VENDOR_INFO_TAB;
+
       CURSOR CUR_VENDOR_BANK(I_VENDOR_ID IN NUMBER,
                              I_PARTY_ID  IN NUMBER) IS
          SELECT DISTINCT IEBA.EXT_BANK_ACCOUNT_ID ACCOUNT_ID,
@@ -1871,15 +1892,47 @@ END CUX_DATABASE_HEC_PKG_V2;
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
-      -- 10.1 记录公司编码过滤口径
+      -- 10.1 解析供应商编码数组过滤条件，未传 vendorNumbers 时保持全量增量口径
+      L_JSON_DATA := JSON(P_REQUEST_DATA);
+      BEGIN
+         L_JSON_LIST := JSON_EXT.GET_JSON_LIST(L_JSON_DATA, 'vendorNumbers');
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_JSON_LIST := NULL;
+      END;
+
+      IF L_JSON_LIST IS NOT NULL AND L_JSON_LIST.COUNT > 0 THEN
+         FOR I IN 1 .. L_JSON_LIST.COUNT
+         LOOP
+            L_VENDOR_NUMBER := JSON_EXT.GET_STRING(L_JSON_DATA, 'vendorNumbers[' || I || ']');
+            IF L_VENDOR_NUMBER IS NOT NULL THEN
+               L_VENDOR_NUMBER := TRIM(L_VENDOR_NUMBER);
+               IF L_VENDOR_NUMBER IS NOT NULL THEN
+                  L_VENDOR_NUMBER_COUNT := L_VENDOR_NUMBER_COUNT + 1;
+                  IF L_VENDOR_NUMBER_STR IS NULL THEN
+                     L_VENDOR_NUMBER_STR := ',' || REPLACE(L_VENDOR_NUMBER, ',', '') || ',';
+                  ELSE
+                     L_VENDOR_NUMBER_STR := L_VENDOR_NUMBER_STR || REPLACE(L_VENDOR_NUMBER, ',', '') || ',';
+                  END IF;
+               END IF;
+            END IF;
+         END LOOP;
+      END IF;
+
+      -- 10.2 记录公司编码过滤口径
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 公司编码过滤=排除20');
+
+      -- 10.3 记录供应商编码过滤数量
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 供应商编码过滤数量=' ||
+                                L_VENDOR_NUMBER_COUNT);
 
       -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
 
       -- 12 写入JSON数组开始标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
-      OPEN CUR_VENDOR_MAIN(L_OPERATE_DATE);
+      OPEN CUR_VENDOR_MAIN(I_OPERATE_DATE      => L_OPERATE_DATE,
+                           I_VENDOR_NUMBER_STR => L_VENDOR_NUMBER_STR);
 
       -- 13 循环处理业务数据
       LOOP

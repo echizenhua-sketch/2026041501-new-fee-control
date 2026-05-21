@@ -350,7 +350,8 @@ DECLARE
 BEGIN
    P_REQUEST_DATA := TO_CLOB(q'~
 {
-  "P_OPERATE_DATE": "2020-10-16 11:47:06"
+  "operateDate": "1900-10-16 11:47:06",
+  "vendorNumbers": ["1212121", "21321312"]
 }
 ~');
 
