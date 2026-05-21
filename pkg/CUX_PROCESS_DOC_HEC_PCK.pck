@@ -128,6 +128,22 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
                                           P_USER        IN VARCHAR2 DEFAULT NULL);
 
+   /*===============================================================
+   *    Program Name:   SYNC_PAYMENT_CONFIRM
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-21
+   *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-21   echizen_hua     Creation
+     ===============================================================*/
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
+                                  RETCODE OUT NOCOPY VARCHAR2);
+
 END CUX_PROCESS_DOC_HEC_PCK;
 /
 
@@ -7745,5 +7761,154 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
    END PROCESS_PAYMENT_SCHEDULE_CP;
+
+   /*===============================================================
+   *    Program Name:   SYNC_PAYMENT_CONFIRM
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-21
+   *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-21   echizen_hua     Creation
+     ===============================================================*/
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
+                                  RETCODE OUT NOCOPY VARCHAR2) IS
+      -- vinsion@2026-05-21 新增：付款确认回传HEC主方法
+      L_API_NAME CONSTANT VARCHAR2(30) := 'SYNC_PAYMENT_CONFIRM';
+      L_HTTP_URL CONSTANT VARCHAR2(500) := 'https://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm';
+
+      -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
+      CURSOR CUR_PAYMENT_CONFIRM IS
+         SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
+                PF.ATTRIBUTE2 EMPLOYEE_ID,
+                HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
+                TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
+           FROM AP_INVOICES_ALL AI,
+                AP_PAYMENT_SCHEDULES_ALL APS,
+                AP_INVOICE_PAYMENTS_ALL AIP,
+                AP_CHECKS_ALL AC,
+                HR_OPERATING_UNITS HOU,
+                FND_USER FU,
+                PER_ALL_PEOPLE_F PF,
+                CUX_PAYMENT_SCHEDULES CPS
+          WHERE 1 = 1
+            AND AI.INVOICE_ID = APS.INVOICE_ID
+            AND AI.INVOICE_ID = AIP.INVOICE_ID
+            AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
+            AND AIP.CHECK_ID = AC.CHECK_ID
+            AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
+            AND AI.ORG_ID = HOU.ORGANIZATION_ID
+            AND APS.CREATED_BY = FU.USER_ID
+            AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
+            AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
+            AND APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)
+            AND EXISTS (
+                SELECT 1
+                  FROM CUX_PAYMENT_SCHEDULES CPS2
+                 WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
+                   AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
+            )
+          GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
+                   PF.ATTRIBUTE2,
+                   HOU.SHORT_CODE,
+                   AI.INVOICE_DATE
+         HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0));
+
+      L_JSON_BODY     CLOB;
+      L_RETURN_STATUS VARCHAR2(10);
+      L_RETURN_MSG    VARCHAR2(32767);
+      L_RECORD_COUNT  NUMBER := 0;
+   BEGIN
+      -- 2. 初始化返回值
+      ERRBUF  := NULL;
+      RETCODE := '0';
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => L_API_NAME || ' 开始执行',
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 3. 拼接JSON数组请求体
+      L_JSON_BODY := '[';
+
+      FOR REC IN CUR_PAYMENT_CONFIRM LOOP
+         L_RECORD_COUNT := L_RECORD_COUNT + 1;
+
+         -- 3.1 多条记录之间添加逗号分隔
+         IF L_RECORD_COUNT > 1 THEN
+            L_JSON_BODY := L_JSON_BODY || ',';
+         END IF;
+
+         -- 3.2 拼接单条JSON对象，字段值中的双引号需转义避免破坏JSON结构
+         L_JSON_BODY := L_JSON_BODY || '{' ||
+            '"businessCode":"' || REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+            '"comment":"",' ||
+            '"corporateFlag":true,' ||
+            '"createPaymentJournal":true,' ||
+            '"documentCompanyCode":"' || REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+            '"employeeID":"' || REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+            '"orderType":0,' ||
+            '"payAccountNumber":"",' ||
+            '"payCompanyCode":"",' ||
+            '"paymentTime":"' || NVL(REC.PAYMENT_TIME, '') || '"' ||
+            '}';
+      END LOOP;
+
+      L_JSON_BODY := L_JSON_BODY || ']';
+
+      -- 4. 判断是否有数据需要推送
+      IF L_RECORD_COUNT = 0 THEN
+         ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => L_API_NAME || ' 待推送记录数=' || L_RECORD_COUNT || '，JSON长度=' || LENGTH(L_JSON_BODY),
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 5. 调用HTTP POST接口推送JSON数据
+      CUX_ERP_2_HEC_PUB.SEND_HTTP_POST(P_REQURL        => L_HTTP_URL,
+                                       P_JSON_PARAMS   => L_JSON_BODY,
+                                       X_RETURN_STATUS => L_RETURN_STATUS,
+                                       X_RETURN_MSG    => L_RETURN_MSG);
+
+      -- 6. 根据接口返回状态处理结果
+      IF L_RETURN_STATUS = 'S' THEN
+         ERRBUF  := L_API_NAME || ' 推送成功，记录数=' || L_RECORD_COUNT || '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+         RETCODE := '0';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+      ELSE
+         ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT || '，错误消息=' || SUBSTR(L_RETURN_MSG, 1, 1000);
+         RETCODE := '2';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+      END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+   -- 7. 异常分支统一记录错误并回写状态，避免失败原因丢失
+   EXCEPTION
+      WHEN OTHERS THEN
+         ERRBUF  := L_API_NAME || ' 异常：' || SQLCODE || '-' || SQLERRM;
+         RETCODE := '2';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+   END SYNC_PAYMENT_CONFIRM;
+
 END CUX_PROCESS_DOC_HEC_PCK;
 /
