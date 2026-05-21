@@ -409,7 +409,8 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
-     V1.1      2026-05-21   echizen_hua       改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG
+     -- vinsion@2026-05-21 改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG
+     V1.1      2026-05-21   vinsion           改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG
    ===============================================================*/
    PROCEDURE LOG_MSG(P_MSG           IN VARCHAR2,
                      P_FUNCTION_NAME IN VARCHAR2 DEFAULT NULL) IS
@@ -424,7 +425,7 @@ END CUX_DOC_HEC_PCK;
 
    /*===============================================================
      Program Name:   INIT_LOG_REC
-     Author      :   echizen_hua
+     Author      :   vinsion
      Created     :   2026-05-21
      Purpose     :   初始化接口日志
      Parameters  :
@@ -440,7 +441,7 @@ END CUX_DOC_HEC_PCK;
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
-     V1.0      2026-05-21   echizen_hua       Creation
+     V1.0      2026-05-21   vinsion           Creation
    ===============================================================*/
    PROCEDURE INIT_LOG_REC(P_API_NAME    IN VARCHAR2,
                           P_REQ_MSG     IN CLOB,
@@ -466,7 +467,7 @@ END CUX_DOC_HEC_PCK;
 
    /*===============================================================
      Program Name:   HANDLE_SUCCESS
-     Author      :   echizen_hua
+     Author      :   vinsion
      Created     :   2026-05-21
      Purpose     :   成功结果统一收口
      Parameters  :
@@ -479,7 +480,7 @@ END CUX_DOC_HEC_PCK;
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
-     V1.0      2026-05-21   echizen_hua       Creation
+     V1.0      2026-05-21   vinsion           Creation
    ===============================================================*/
    PROCEDURE HANDLE_SUCCESS(P_LOG_REC     IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
                             P_RETURN_DATA IN VARCHAR2) IS
@@ -497,7 +498,7 @@ END CUX_DOC_HEC_PCK;
 
    /*===============================================================
      Program Name:   HANDLE_EXCEPTION
-     Author      :   echizen_hua
+     Author      :   vinsion
      Created     :   2026-05-21
      Purpose     :   异常结果统一收口
      Parameters  :
@@ -511,7 +512,7 @@ END CUX_DOC_HEC_PCK;
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
-     V1.0      2026-05-21   echizen_hua       Creation
+     V1.0      2026-05-21   vinsion           Creation
    ===============================================================*/
    PROCEDURE HANDLE_EXCEPTION(P_LOG_REC       IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
                               P_RETURN_STATUS IN VARCHAR2,
