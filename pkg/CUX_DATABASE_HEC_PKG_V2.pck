@@ -260,6 +260,7 @@
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
      V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
+     V1.2      2026-05-21    echizen_hua      法人实体改用经营组织默认法人上下文关联。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2390,6 +2391,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
      V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
+     V1.2      2026-05-21    echizen_hua      法人实体改用经营组织默认法人上下文关联。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_COMPANY_INFO';
@@ -2435,7 +2437,8 @@ END CUX_DATABASE_HEC_PKG_V2;
           JOIN GL_LEDGERS GL
              ON HOU.SET_OF_BOOKS_ID = GL.LEDGER_ID
            JOIN XLE_ENTITY_PROFILES XEP
-             ON XEP.LEGAL_ENTITY_IDENTIFIER = HOU.SHORT_CODE
+             -- 1.1 法人实体按经营组织默认法人上下文关联，保证税务登记取默认法人数据
+             ON XEP.LEGAL_ENTITY_ID = HOU.DEFAULT_LEGAL_CONTEXT_ID
            LEFT JOIN XLE_REGISTRATIONS XR
              ON XR.SOURCE_ID = XEP.LEGAL_ENTITY_ID
             AND XR.SOURCE_TABLE = 'XLE_ENTITY_PROFILES'
@@ -2482,6 +2485,10 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+
+      -- 10.1 记录法人实体关联口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME ||
+                                ' 法人实体关联=DEFAULT_LEGAL_CONTEXT_ID');
 
       -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
