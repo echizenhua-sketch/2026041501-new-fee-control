@@ -7945,10 +7945,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                    P_SOURCE_CODE => 'PAYMENT_CONFIRM',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
-      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => L_API_NAME || ' 开始执行',
-                                           P_MODULE => L_API_NAME,
-                                           P_PACKAGE_NAME => G_PKG_NAME);
-
       -- 3. 拼接JSON数组请求体
       L_JSON_BODY := '[';
 
@@ -7980,18 +7976,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 4. 判断是否有数据需要推送
       IF L_RECORD_COUNT = 0 THEN
          ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
-                                              P_MODULE => L_API_NAME,
-                                              P_PACKAGE_NAME => G_PKG_NAME);
          -- 4.1 无数据时更新日志为成功
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => ERRBUF);
          RETURN;
       END IF;
-
-      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => L_API_NAME || ' 待推送记录数=' || L_RECORD_COUNT || '，JSON长度=' || LENGTH(L_JSON_BODY),
-                                           P_MODULE => L_API_NAME,
-                                           P_PACKAGE_NAME => G_PKG_NAME);
 
       -- 5. 调用HTTP POST接口推送JSON数据
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
@@ -8004,18 +7993,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       IF L_RETURN_STATUS = 'S' THEN
          ERRBUF  := L_API_NAME || ' 推送成功，记录数=' || L_RECORD_COUNT || '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
          RETCODE := '0';
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
-                                              P_MODULE => L_API_NAME,
-                                              P_PACKAGE_NAME => G_PKG_NAME);
          -- 6.1 推送成功时更新日志
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => ERRBUF);
       ELSE
          ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT || '，错误消息=' || SUBSTR(L_RETURN_MSG, 1, 1000);
          RETCODE := '2';
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
-                                              P_MODULE => L_API_NAME,
-                                              P_PACKAGE_NAME => G_PKG_NAME);
          -- 6.2 推送失败时更新日志
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
@@ -8027,9 +8010,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       WHEN OTHERS THEN
          ERRBUF  := L_API_NAME || ' 异常：' || SQLCODE || '-' || SQLERRM;
          RETCODE := '2';
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
-                                              P_MODULE => L_API_NAME,
-                                              P_PACKAGE_NAME => G_PKG_NAME);
          -- 7.1 异常时更新日志状态为失败
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
