@@ -7893,41 +7893,45 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm';
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
+      -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
       CURSOR CUR_PAYMENT_CONFIRM IS
-         SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
-                PF.ATTRIBUTE2 EMPLOYEE_ID,
-                HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
-                TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
-           FROM AP_INVOICES_ALL AI,
-                AP_PAYMENT_SCHEDULES_ALL APS,
-                AP_INVOICE_PAYMENTS_ALL AIP,
-                AP_CHECKS_ALL AC,
-                HR_OPERATING_UNITS HOU,
-                FND_USER FU,
-                PER_ALL_PEOPLE_F PF,
-                CUX_PAYMENT_SCHEDULES CPS
-          WHERE 1 = 1
-            AND AI.INVOICE_ID = APS.INVOICE_ID
-            AND AI.INVOICE_ID = AIP.INVOICE_ID
-            AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
-            AND AIP.CHECK_ID = AC.CHECK_ID
-            AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
-            AND AI.ORG_ID = HOU.ORGANIZATION_ID
-            AND APS.CREATED_BY = FU.USER_ID
-            AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
-            AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
-            AND APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)
-            AND EXISTS (
-                SELECT 1
-                  FROM CUX_PAYMENT_SCHEDULES CPS2
-                 WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
-                   AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
-            )
-          GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
-                   PF.ATTRIBUTE2,
-                   HOU.SHORT_CODE,
-                   AI.INVOICE_DATE
-         HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0));
+         SELECT BUSINESS_CODE, EMPLOYEE_ID, DOCUMENT_COMPANY_CODE, PAYMENT_TIME
+           FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
+                        PF.ATTRIBUTE2 EMPLOYEE_ID,
+                        HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
+                        TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
+                   FROM AP_INVOICES_ALL AI,
+                        AP_PAYMENT_SCHEDULES_ALL APS,
+                        AP_INVOICE_PAYMENTS_ALL AIP,
+                        AP_CHECKS_ALL AC,
+                        HR_OPERATING_UNITS HOU,
+                        FND_USER FU,
+                        PER_ALL_PEOPLE_F PF,
+                        CUX_PAYMENT_SCHEDULES CPS
+                  WHERE 1 = 1
+                    AND AI.INVOICE_ID = APS.INVOICE_ID
+                    AND AI.INVOICE_ID = AIP.INVOICE_ID
+                    AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
+                    AND AIP.CHECK_ID = AC.CHECK_ID
+                    AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
+                    AND AI.ORG_ID = HOU.ORGANIZATION_ID
+                    AND APS.CREATED_BY = FU.USER_ID
+                    AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
+                    AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
+                    AND APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)
+                    AND EXISTS (
+                        SELECT 1
+                          FROM CUX_PAYMENT_SCHEDULES CPS2
+                         WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
+                           AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
+                    )
+                  GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
+                           PF.ATTRIBUTE2,
+                           HOU.SHORT_CODE,
+                           AI.INVOICE_DATE
+                 HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
+                  ORDER BY MAX(AC.CHECK_DATE) DESC)
+          WHERE ROWNUM <= 5;
 
       L_JSON_BODY     CLOB;
       L_RETURN_STATUS VARCHAR2(10);
