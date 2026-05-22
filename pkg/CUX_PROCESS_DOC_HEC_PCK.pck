@@ -7994,10 +7994,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       -- 5. 调用HTTP POST接口推送JSON数据
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
-      CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
-                                        P_JSON_PARAMS   => L_JSON_BODY,
-                                        X_RETURN_STATUS => L_RETURN_STATUS,
-                                        X_RETURN_MSG    => L_RETURN_MSG);
+      -- 5.1 设置 HTTP 传输超时 60 秒，避免网络不通时无限挂起导致日志无法闭环
+      UTL_HTTP.SET_TRANSFER_TIMEOUT(60);
+
+      BEGIN
+         CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
+                                           P_JSON_PARAMS   => L_JSON_BODY,
+                                           X_RETURN_STATUS => L_RETURN_STATUS,
+                                           X_RETURN_MSG    => L_RETURN_MSG);
+      EXCEPTION
+         WHEN UTL_HTTP.REQUEST_FAILED THEN
+            L_RETURN_STATUS := 'E';
+            L_RETURN_MSG    := 'HTTP请求失败：' || SQLERRM;
+         WHEN UTL_HTTP.TOO_MANY_REQUESTS THEN
+            L_RETURN_STATUS := 'E';
+            L_RETURN_MSG    := 'HTTP请求过多：' || SQLERRM;
+         WHEN OTHERS THEN
+            L_RETURN_STATUS := 'E';
+            L_RETURN_MSG    := 'HTTP调用异常：' || SQLERRM;
+      END;
 
       -- 6. 根据接口返回状态处理结果
       IF L_RETURN_STATUS = 'S' THEN
