@@ -7983,8 +7983,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
                                               P_MODULE => L_API_NAME,
                                               P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
-                                              P_PACKAGE_NAME => G_PKG_NAME);
          -- 4.1 无数据时更新日志为成功
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => ERRBUF);
@@ -7996,10 +7994,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                            P_PACKAGE_NAME => G_PKG_NAME);
 
       -- 5. 调用HTTP POST接口推送JSON数据
-      CUX_ERP_2_HEC_PUB.SEND_HTTP_POST(P_REQURL        => L_HTTP_URL,
-                                       P_JSON_PARAMS   => L_JSON_BODY,
-                                       X_RETURN_STATUS => L_RETURN_STATUS,
-                                       X_RETURN_MSG    => L_RETURN_MSG);
+      -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
+      CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
+                                        P_JSON_PARAMS   => L_JSON_BODY,
+                                        X_RETURN_STATUS => L_RETURN_STATUS,
+                                        X_RETURN_MSG    => L_RETURN_MSG);
 
       -- 6. 根据接口返回状态处理结果
       IF L_RETURN_STATUS = 'S' THEN
@@ -8023,9 +8022,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                           P_RETURN_MESG   => ERRBUF);
       END IF;
 
-      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
-                                           P_PACKAGE_NAME => G_PKG_NAME);
-
    -- 7. 异常分支统一记录错误并回写状态，避免失败原因丢失
    EXCEPTION
       WHEN OTHERS THEN
@@ -8038,8 +8034,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
                           P_RETURN_MESG   => ERRBUF);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
-                                              P_PACKAGE_NAME => G_PKG_NAME);
    END SYNC_PAYMENT_CONFIRM;
 
 END CUX_PROCESS_DOC_HEC_PCK;
