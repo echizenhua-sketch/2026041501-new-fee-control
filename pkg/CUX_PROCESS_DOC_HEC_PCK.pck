@@ -7982,6 +7982,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          RETURN;
       END IF;
 
+      -- vinsion@2026-05-22 推送前将请求报文回写日志表
+      UPDATE CUX_ERP_2_HEC_LOG
+         SET REQ_MSG = L_JSON_BODY
+       WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
+
       -- 5. 调用HTTP POST接口推送JSON数据
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
       CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
