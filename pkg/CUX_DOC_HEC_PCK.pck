@@ -120,6 +120,26 @@
    ===============================================================*/
    FUNCTION RECEIVE_PREPAY_NUM_UPAPPLY(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
+   /*===============================================================
+     Program Name:   RECEIVE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   HEC 总账日记账接口数据接收入口
+     Parameters  :
+                  in   P_REQUEST_DATA      -- 日记账 JSON 数组请求报文
+
+     Return      :   CUX_REQUEST_RES_TBL   -- 返回处理状态和处理说明
+     Description :
+                  独立接收总账日记账数据，写入 CUX_HEC_GL_INTERFACE；
+                  支持 JSON 数组多行接收，并兼容原单对象格式。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   FUNCTION RECEIVE_GL_INTERFACE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+
 END CUX_DOC_HEC_PCK;
 /
 
@@ -156,6 +176,8 @@ END CUX_DOC_HEC_PCK;
    TYPE T_PAYMENT_SCHEDULES_TBL IS TABLE OF CUX_PAYMENT_SCHEDULES%ROWTYPE INDEX BY PLS_INTEGER;
 	 -- vinsion@2026-05-19 新增：取消核销记录表类型
 	 TYPE T_PREPAY_NUM_UPAPPLY_TBL IS TABLE OF CUX_ERP_PREPAY_NUM_UPAPPLY%ROWTYPE INDEX BY PLS_INTEGER;
+   -- vinsion@2026-05-22 新增：总账日记账接口记录表类型
+   TYPE T_GL_INTERFACE_TBL IS TABLE OF CUX_HEC_GL_INTERFACE%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_INDEX_MAP IS TABLE OF PLS_INTEGER INDEX BY PLS_INTEGER;
    TYPE T_VARCHAR_FLAG_MAP IS TABLE OF VARCHAR2(1) INDEX BY VARCHAR2(500);
 
@@ -3814,6 +3836,519 @@ END CUX_DOC_HEC_PCK;
          LOG_MSG('系统异常：' || L_API_NAME || '-SQLERRM:' ||
                  SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
    END SAVE_PAYMENT_SCHEDULES_DOC;
+
+   /*===============================================================
+     Program Name:   PARSE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   解析总账日记账 JSON 到接口表行记录
+     Parameters  :
+                  in     P_JSON_DATA       -- 请求 JSON 对象
+                  in out X_GL_REC           -- 日记账记录
+
+     Return      :   无
+     Description :
+                  字段直接按 CUX_HEC_GL_INTERFACE 表字段名读取；
+                  INTERFACE_ID 强制使用序列生成，不接收外部传入。
+                  日期格式兼容 YYYY/MM/DD 和 YYYY-MM-DD。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE PARSE_GL_INTERFACE(P_JSON_DATA IN JSON,
+                                X_GL_REC    IN OUT CUX_HEC_GL_INTERFACE%ROWTYPE) IS
+      L_DATE_TEXT VARCHAR2(50);
+   BEGIN
+      LOG_MSG('开始解析总账日记账数据', 'PARSE_GL_INTERFACE');
+
+      -- 1.1 使用序列生成接口表主键
+      X_GL_REC.INTERFACE_ID := CUX.CUX_HEC_GL_INTERFACE_S.NEXTVAL;
+
+      -- 1.2 解析截图中的业务字段
+      X_GL_REC.OU_CODE                  := GET_NUMBER_VALUE(P_JSON_DATA, 'OU_CODE');
+      X_GL_REC.CURRENCY_CODE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
+      X_GL_REC.USER_JE_CATEGORY_NAME    := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_CATEGORY_NAME');
+      X_GL_REC.USER_JE_SOURCE_NAME      := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_SOURCE_NAME');
+
+      -- 1.3 日期兼容 YYYY/MM/DD 和 YYYY-MM-DD 两种格式
+      L_DATE_TEXT := JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNTING_DATE');
+      IF L_DATE_TEXT IS NOT NULL THEN
+         L_DATE_TEXT := REPLACE(L_DATE_TEXT, '/', '-');
+         BEGIN
+            X_GL_REC.ACCOUNTING_DATE := TO_DATE(L_DATE_TEXT, 'YYYY-MM-DD');
+         EXCEPTION
+            WHEN OTHERS THEN
+               LOG_MSG('日期格式无法识别: KEY=ACCOUNTING_DATE, 原始值=' ||
+                       JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNTING_DATE'), 'PARSE_GL_INTERFACE');
+               RAISE_APPLICATION_ERROR(-20001,
+                                       '字段【ACCOUNTING_DATE】日期格式错误，当前值=' ||
+                                       JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNTING_DATE') ||
+                                       '，支持 YYYY/MM/DD 或 YYYY-MM-DD');
+         END;
+      END IF;
+
+      X_GL_REC.PERIOD_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'PERIOD_NAME');
+      X_GL_REC.CONCATENATED_SEGMENTS    := JSON_EXT.GET_STRING(P_JSON_DATA, 'CONCATENATED_SEGMENTS');
+      X_GL_REC.TRANSACTION_QUANTITY     := GET_NUMBER_VALUE(P_JSON_DATA, 'TRANSACTION_QUANTITY');
+      X_GL_REC.AMOUNT                   := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
+      X_GL_REC.REFERENCE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE1');
+      X_GL_REC.REFERENCE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE2');
+      X_GL_REC.REFERENCE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE4');
+      X_GL_REC.REFERENCE10              := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE10');
+      X_GL_REC.USER_CURRENCY_CONVERSION := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_CURRENCY_CONVERSION');
+      X_GL_REC.CURRENCY_CONVERSION_RATE := GET_NUMBER_VALUE(P_JSON_DATA, 'CURRENCY_CONVERSION_RATE');
+      X_GL_REC.DESCRIPTION              := JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION');
+      X_GL_REC.SOURCE_CODE              := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_CODE'), G_SOURCE);
+      X_GL_REC.SOURCE_LINE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'SOURCE_LINE_ID');
+      X_GL_REC.SOURCE_REFERENCE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_REFERENCE');
+
+      -- 1.4 接口处理控制字段
+      X_GL_REC.PROCESS_STATUS := G_NEW_STATUS;
+      X_GL_REC.OBJECT_VERSION_NUMBER := 1;
+
+      -- 1.5 审计字段
+      X_GL_REC.CREATION_DATE     := SYSDATE;
+      X_GL_REC.CREATED_BY        := GET_USER_ID;
+      X_GL_REC.LAST_UPDATE_DATE  := SYSDATE;
+      X_GL_REC.LAST_UPDATED_BY   := GET_USER_ID;
+      X_GL_REC.LAST_UPDATE_LOGIN := GET_LOGIN_ID;
+
+      LOG_MSG('日记账解析完成，INTERFACE_ID=' || X_GL_REC.INTERFACE_ID ||
+              ', OU_CODE=' || X_GL_REC.OU_CODE ||
+              ', AMOUNT=' || X_GL_REC.AMOUNT, 'PARSE_GL_INTERFACE');
+   END PARSE_GL_INTERFACE;
+
+   /*===============================================================
+     Program Name:   VALIDATE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   校验总账日记账必填字段
+     Parameters  :
+                  in     P_GL_REC           -- 日记账记录
+                  in     P_ROW_INDEX        -- 当前行序号
+                  out    X_RETURN_STATUS    -- 返回状态
+                  out    X_RETURN_MESG      -- 返回消息
+
+     Return      :   无
+     Description :
+                  按 CUX_HEC_GL_INTERFACE 当前 NOT NULL 字段做最小必填校验。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE VALIDATE_GL_INTERFACE(P_GL_REC        IN CUX_HEC_GL_INTERFACE%ROWTYPE,
+                                   P_ROW_INDEX     IN NUMBER,
+                                   X_RETURN_STATUS OUT VARCHAR2,
+                                   X_RETURN_MESG   OUT VARCHAR2) IS
+      L_PREFIX VARCHAR2(100);
+   BEGIN
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := NULL;
+      L_PREFIX        := '第' || P_ROW_INDEX || '行';
+
+      ADD_REQUIRED_MSG(P_GL_REC.OU_CODE, L_PREFIX || '.OU_CODE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.CURRENCY_CODE, L_PREFIX || '.CURRENCY_CODE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.USER_JE_CATEGORY_NAME, L_PREFIX || '.USER_JE_CATEGORY_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.USER_JE_SOURCE_NAME, L_PREFIX || '.USER_JE_SOURCE_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.ACCOUNTING_DATE, L_PREFIX || '.ACCOUNTING_DATE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.PERIOD_NAME, L_PREFIX || '.PERIOD_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.CONCATENATED_SEGMENTS, L_PREFIX || '.CONCATENATED_SEGMENTS', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.AMOUNT, L_PREFIX || '.AMOUNT', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.SOURCE_CODE, L_PREFIX || '.SOURCE_CODE', X_RETURN_MESG);
+
+      IF X_RETURN_MESG IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         LOG_MSG('日记账校验失败：' || X_RETURN_MESG, 'VALIDATE_GL_INTERFACE');
+      END IF;
+   END VALIDATE_GL_INTERFACE;
+
+   /*===============================================================
+     Program Name:   SAVE_GL_INTERFACE_DOC
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   解析并插入 HEC 总账日记账数据
+     Parameters  :
+                  in     P_REQUEST_DATA     -- JSON 请求报文
+                  out    X_SOURCE_NUM       -- 来源单号
+                  out    X_RETURN_STATUS    -- 返回状态
+                  out    X_RETURN_MESG      -- 返回消息
+
+     Return      :   无
+     Description :
+                  参考付款计划接收流程，支持 JSON 数组多行接收，
+                  按 SOURCE_CODE + SOURCE_LINE_ID 做幂等校验。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE SAVE_GL_INTERFACE_DOC(P_REQUEST_DATA  IN CLOB,
+                                   X_SOURCE_NUM    OUT VARCHAR2,
+                                   X_RETURN_STATUS OUT VARCHAR2,
+                                   X_RETURN_MESG   OUT VARCHAR2) IS
+      L_API_NAME       VARCHAR2(50) := 'SAVE_GL_INTERFACE_DOC';
+      L_JSON_DATA      JSON;
+      L_JSON_LIST      JSON_LIST;
+      L_ROW_JSON       JSON;
+      L_GL_REC         CUX_HEC_GL_INTERFACE%ROWTYPE;
+      L_GL_TBL         T_GL_INTERFACE_TBL;
+      L_GL_ROW_NO_MAP  T_INDEX_MAP;
+      L_SEEN_SRC_MAP   T_VARCHAR_FLAG_MAP;
+      L_RECORD_COUNT   NUMBER := 0;
+      L_GL_COUNT       NUMBER := 0;
+      L_EXISTS         NUMBER;
+      L_ROW_MESG       VARCHAR2(4000);
+      L_BATCH_MESG     VARCHAR2(4000);
+      L_DUP_KEY        VARCHAR2(500);
+      L_HAS_ROW_ERROR  BOOLEAN;
+      L_BULK_IDX       PLS_INTEGER;
+      L_BULK_ERR       PLS_INTEGER;
+      E_BULK_ERRORS    EXCEPTION;
+      PRAGMA EXCEPTION_INIT(E_BULK_ERRORS, -24381);
+   BEGIN
+      LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := NULL;
+
+      BEGIN
+         L_JSON_DATA := JSON(P_REQUEST_DATA);
+      EXCEPTION
+         WHEN OTHERS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '请求报文不是合法的JSON对象，请检查报文格式;';
+            LOG_MSG(X_RETURN_MESG || ' SQLERRM=' || SQLERRM, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+      END;
+
+      -- 1.1 解析 JSON 数组批量接收日记账记录，未传数组时兼容单对象格式
+      BEGIN
+         L_JSON_LIST := JSON_EXT.GET_JSON_LIST(L_JSON_DATA, 'DATA');
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_JSON_LIST := NULL;
+      END;
+
+      IF L_JSON_LIST IS NULL THEN
+         L_RECORD_COUNT := 1;
+         LOG_MSG('未传 DATA 数组，按兼容单对象格式处理日记账记录', L_API_NAME);
+      ELSE
+         IF L_JSON_LIST.COUNT = 0 THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '字段【DATA】不能为空，至少需要一条日记账记录;';
+            LOG_MSG(X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+         END IF;
+
+         L_RECORD_COUNT := L_JSON_LIST.COUNT;
+         LOG_MSG('DATA 数组解析完成，日记账记录数=' || L_RECORD_COUNT, L_API_NAME);
+      END IF;
+
+      FOR I IN 1 .. L_RECORD_COUNT LOOP
+         L_GL_REC      := NULL;
+         L_ROW_MESG    := NULL;
+         L_HAS_ROW_ERROR := FALSE;
+
+         -- 2.1 捕获行级解析异常
+         BEGIN
+            IF L_JSON_LIST IS NULL THEN
+               L_ROW_JSON := L_JSON_DATA;
+            ELSE
+               L_ROW_JSON := JSON(L_JSON_LIST.GET(I));
+            END IF;
+
+            PARSE_GL_INTERFACE(P_JSON_DATA => L_ROW_JSON,
+                               X_GL_REC    => L_GL_REC);
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_HAS_ROW_ERROR := TRUE;
+               X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+               L_ROW_MESG      := '第' || I || '行解析失败:' ||
+                                  REGEXP_REPLACE(REPLACE_LINE_FEED(SQLERRM),
+                                                 '^ORA-[0-9]+: ',
+                                                 '');
+               APPEND_RETURN_MSG(L_ROW_MESG || ';', L_BATCH_MESG);
+               LOG_MSG('日记账第' || I || '行解析失败：' || SQLERRM, L_API_NAME);
+         END;
+
+         IF NOT L_HAS_ROW_ERROR THEN
+            VALIDATE_GL_INTERFACE(P_GL_REC        => L_GL_REC,
+                                  P_ROW_INDEX     => I,
+                                  X_RETURN_STATUS => X_RETURN_STATUS,
+                                  X_RETURN_MESG   => L_ROW_MESG);
+
+            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               APPEND_RETURN_MSG('第' || I || '行:' || L_ROW_MESG || ';', L_BATCH_MESG);
+               LOG_MSG('日记账第' || I || '行校验失败：' || L_ROW_MESG, L_API_NAME);
+            ELSE
+               L_DUP_KEY := NVL(L_GL_REC.SOURCE_CODE, '#NULL#') || '|' ||
+                            NVL(TO_CHAR(L_GL_REC.SOURCE_LINE_ID), '#NULL#');
+               IF L_SEEN_SRC_MAP.EXISTS(L_DUP_KEY) THEN
+                  APPEND_RETURN_MSG('第' || I || '行.SOURCE_CODE+SOURCE_LINE_ID重复，值=' ||
+                                    L_DUP_KEY || ';',
+                                    L_BATCH_MESG);
+                  LOG_MSG('日记账第' || I || '行报文内 SOURCE_CODE+SOURCE_LINE_ID 重复：' ||
+                          L_DUP_KEY, L_API_NAME);
+               ELSE
+                  L_SEEN_SRC_MAP(L_DUP_KEY) := 'Y';
+
+                  -- 2.2 幂等校验：数据库已存在则跳过
+                  IF L_GL_REC.SOURCE_LINE_ID IS NOT NULL THEN
+                     SELECT COUNT(1)
+                       INTO L_EXISTS
+                       FROM DUAL
+                      WHERE EXISTS (SELECT 1
+                                      FROM CUX_HEC_GL_INTERFACE
+                                     WHERE SOURCE_CODE = L_GL_REC.SOURCE_CODE
+                                       AND SOURCE_LINE_ID = L_GL_REC.SOURCE_LINE_ID);
+
+                     IF L_EXISTS > 0 THEN
+                        APPEND_RETURN_MSG('第' || I || '行日记账来源ID已存在，SOURCE_CODE=' ||
+                                          L_GL_REC.SOURCE_CODE || '，SOURCE_LINE_ID=' ||
+                                          L_GL_REC.SOURCE_LINE_ID || '，不允许重复接收;',
+                                          L_BATCH_MESG);
+                        LOG_MSG('日记账第' || I || '行来源ID已存在：' ||
+                                L_GL_REC.SOURCE_CODE || '|' || L_GL_REC.SOURCE_LINE_ID, L_API_NAME);
+                     ELSE
+                        L_GL_COUNT := L_GL_COUNT + 1;
+                        L_GL_TBL(L_GL_COUNT) := L_GL_REC;
+                        L_GL_ROW_NO_MAP(L_GL_COUNT) := I;
+
+                        IF X_SOURCE_NUM IS NULL THEN
+                           X_SOURCE_NUM := NVL(L_GL_REC.REFERENCE1, L_GL_REC.INTERFACE_ID);
+                        END IF;
+                     END IF;
+                  ELSE
+                     L_GL_COUNT := L_GL_COUNT + 1;
+                     L_GL_TBL(L_GL_COUNT) := L_GL_REC;
+                     L_GL_ROW_NO_MAP(L_GL_COUNT) := I;
+
+                     IF X_SOURCE_NUM IS NULL THEN
+                        X_SOURCE_NUM := NVL(L_GL_REC.REFERENCE1, L_GL_REC.INTERFACE_ID);
+                     END IF;
+                  END IF;
+               END IF;
+            END IF;
+         END IF;
+      END LOOP;
+
+      IF L_BATCH_MESG IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := L_BATCH_MESG;
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      IF L_GL_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '未解析到有效的日记账记录;';
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      IF L_GL_COUNT > 1 THEN
+         X_SOURCE_NUM := NVL(X_SOURCE_NUM, '日记账批量') || '等' || L_GL_COUNT || '条';
+      END IF;
+
+      -- 3.1 使用 FORALL 批量写入日记账记录
+      LOG_MSG('开始批量写入日记账记录，记录数=' || L_GL_COUNT, L_API_NAME);
+      BEGIN
+         FORALL I IN 1 .. L_GL_COUNT SAVE EXCEPTIONS
+            INSERT INTO CUX_HEC_GL_INTERFACE
+               (INTERFACE_ID,
+                OU_CODE,
+                CURRENCY_CODE,
+                USER_JE_CATEGORY_NAME,
+                USER_JE_SOURCE_NAME,
+                ACCOUNTING_DATE,
+                PERIOD_NAME,
+                CONCATENATED_SEGMENTS,
+                TRANSACTION_QUANTITY,
+                AMOUNT,
+                REFERENCE1,
+                REFERENCE2,
+                REFERENCE4,
+                REFERENCE10,
+                USER_CURRENCY_CONVERSION,
+                CURRENCY_CONVERSION_RATE,
+                DESCRIPTION,
+                SOURCE_CODE,
+                SOURCE_LINE_ID,
+                SOURCE_REFERENCE,
+                PROCESS_STATUS,
+                PROCESS_MESSAGE,
+                PROCESS_DATE,
+                PROCESS_GROUP_ID,
+                OBJECT_VERSION_NUMBER,
+                CREATION_DATE,
+                CREATED_BY,
+                LAST_UPDATE_DATE,
+                LAST_UPDATED_BY,
+                LAST_UPDATE_LOGIN,
+                REQUEST_ID)
+            VALUES
+               (L_GL_TBL(I).INTERFACE_ID,
+                L_GL_TBL(I).OU_CODE,
+                L_GL_TBL(I).CURRENCY_CODE,
+                L_GL_TBL(I).USER_JE_CATEGORY_NAME,
+                L_GL_TBL(I).USER_JE_SOURCE_NAME,
+                L_GL_TBL(I).ACCOUNTING_DATE,
+                L_GL_TBL(I).PERIOD_NAME,
+                L_GL_TBL(I).CONCATENATED_SEGMENTS,
+                L_GL_TBL(I).TRANSACTION_QUANTITY,
+                L_GL_TBL(I).AMOUNT,
+                L_GL_TBL(I).REFERENCE1,
+                L_GL_TBL(I).REFERENCE2,
+                L_GL_TBL(I).REFERENCE4,
+                L_GL_TBL(I).REFERENCE10,
+                L_GL_TBL(I).USER_CURRENCY_CONVERSION,
+                L_GL_TBL(I).CURRENCY_CONVERSION_RATE,
+                L_GL_TBL(I).DESCRIPTION,
+                L_GL_TBL(I).SOURCE_CODE,
+                L_GL_TBL(I).SOURCE_LINE_ID,
+                L_GL_TBL(I).SOURCE_REFERENCE,
+                L_GL_TBL(I).PROCESS_STATUS,
+                L_GL_TBL(I).PROCESS_MESSAGE,
+                L_GL_TBL(I).PROCESS_DATE,
+                L_GL_TBL(I).PROCESS_GROUP_ID,
+                L_GL_TBL(I).OBJECT_VERSION_NUMBER,
+                L_GL_TBL(I).CREATION_DATE,
+                L_GL_TBL(I).CREATED_BY,
+                L_GL_TBL(I).LAST_UPDATE_DATE,
+                L_GL_TBL(I).LAST_UPDATED_BY,
+                L_GL_TBL(I).LAST_UPDATE_LOGIN,
+                L_GL_TBL(I).REQUEST_ID);
+      EXCEPTION
+         WHEN E_BULK_ERRORS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := NULL;
+
+            FOR J IN 1 .. SQL%BULK_EXCEPTIONS.COUNT LOOP
+               L_BULK_IDX := SQL%BULK_EXCEPTIONS(J).ERROR_INDEX;
+               L_BULK_ERR := ABS(SQL%BULK_EXCEPTIONS(J).ERROR_CODE);
+
+               IF L_BULK_ERR = 1 THEN
+                  APPEND_RETURN_MSG('第' || L_GL_ROW_NO_MAP(L_BULK_IDX) ||
+                                    '行.SOURCE_CODE+SOURCE_LINE_ID已存在;',
+                                    X_RETURN_MESG);
+               ELSE
+                  APPEND_RETURN_MSG('第' || L_GL_ROW_NO_MAP(L_BULK_IDX) ||
+                                    '行写入失败，ORA-' || L_BULK_ERR ||
+                                    '，INTERFACE_ID=' ||
+                                    TO_CHAR(L_GL_TBL(L_BULK_IDX).INTERFACE_ID) || ';',
+                                    X_RETURN_MESG);
+               END IF;
+            END LOOP;
+
+            LOG_MSG('日记账批量写入失败：' || X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+      END;
+
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := '接收成功，日记账记录数=' || L_GL_COUNT ||
+                         '，首条INTERFACE_ID=' || L_GL_TBL(1).INTERFACE_ID;
+
+      LOG_MSG(L_API_NAME || ' 处理完成：' || X_RETURN_MESG, L_API_NAME);
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         IF X_RETURN_MESG IS NULL THEN
+            X_RETURN_MESG := G_PKG_NAME || '.' || L_API_NAME || ':业务校验失败';
+         ELSE
+            X_RETURN_MESG := G_PKG_NAME || '.' || L_API_NAME || ':' || X_RETURN_MESG;
+         END IF;
+         LOG_MSG('业务异常：' || X_RETURN_MESG, L_API_NAME);
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
+         LOG_MSG('系统异常：' || L_API_NAME || '-SQLERRM:' ||
+                 SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+   END SAVE_GL_INTERFACE_DOC;
+
+   /*===============================================================
+     Program Name:   RECEIVE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   HEC 总账日记账接口数据接收入口
+     Parameters  :
+                  in   P_REQUEST_DATA      -- 日记账 JSON 数组请求报文
+
+     Return      :   CUX_REQUEST_RES_TBL   -- 返回处理状态和处理说明
+     Description :
+                  独立接收总账日记账数据，写入 CUX_HEC_GL_INTERFACE；
+                  支持 DATA 数组多行接收，并兼容原单对象格式。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   FUNCTION RECEIVE_GL_INTERFACE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      PRAGMA AUTONOMOUS_TRANSACTION;
+      L_API_NAME            VARCHAR2(50) := 'RECEIVE_GL_INTERFACE';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(4000);
+      L_SOURCE_NUM          VARCHAR2(200);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+   BEGIN
+      LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      IF P_REQUEST_DATA IS NULL THEN
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         L_RETURN_MESG   := '数据为空!';
+      ELSE
+         SAVE_GL_INTERFACE_DOC(P_REQUEST_DATA  => P_REQUEST_DATA,
+                               X_SOURCE_NUM    => L_SOURCE_NUM,
+                               X_RETURN_STATUS => L_RETURN_STATUS,
+                               X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
+                     P_RETURN_STATUS => L_RETURN_STATUS,
+                     P_SOURCE_NUM    => L_SOURCE_NUM,
+                     P_RETURN_MESG   => L_RETURN_MESG,
+                     X_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+      RETURN L_CUX_REQUEST_RES_TBL;
+   EXCEPTION
+      WHEN OTHERS THEN
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
+         LOG_MSG('系统异常：' || L_API_NAME ||
+                 '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
+         FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
+                        P_RETURN_STATUS => L_RETURN_STATUS,
+                        P_SOURCE_NUM    => L_SOURCE_NUM,
+                        P_RETURN_MESG   => L_RETURN_MESG,
+                        X_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END RECEIVE_GL_INTERFACE;
 
    /*===============================================================
      Program Name:   RECEIVE_REIMB_INVOICE
