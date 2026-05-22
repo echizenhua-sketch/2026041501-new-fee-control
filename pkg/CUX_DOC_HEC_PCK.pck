@@ -137,6 +137,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           新增 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段
    ===============================================================*/
    FUNCTION RECEIVE_GL_INTERFACE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -3856,6 +3857,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           新增 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段解析
    ===============================================================*/
    PROCEDURE PARSE_GL_INTERFACE(P_JSON_DATA IN JSON,
                                 X_GL_REC    IN OUT CUX_HEC_GL_INTERFACE%ROWTYPE) IS
@@ -3903,6 +3905,24 @@ END CUX_DOC_HEC_PCK;
       X_GL_REC.SOURCE_CODE              := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_CODE'), G_SOURCE);
       X_GL_REC.SOURCE_LINE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'SOURCE_LINE_ID');
       X_GL_REC.SOURCE_REFERENCE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_REFERENCE');
+
+      -- vinsion@2026-05-22 新增：ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段解析
+      X_GL_REC.ATTRIBUTE_CATEGORY       := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY');
+      X_GL_REC.ATTRIBUTE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1');
+      X_GL_REC.ATTRIBUTE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2');
+      X_GL_REC.ATTRIBUTE3               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3');
+      X_GL_REC.ATTRIBUTE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE4');
+      X_GL_REC.ATTRIBUTE5               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE5');
+      X_GL_REC.ATTRIBUTE6               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE6');
+      X_GL_REC.ATTRIBUTE7               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE7');
+      X_GL_REC.ATTRIBUTE8               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE8');
+      X_GL_REC.ATTRIBUTE9               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9');
+      X_GL_REC.ATTRIBUTE10              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10');
+      X_GL_REC.ATTRIBUTE11              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11');
+      X_GL_REC.ATTRIBUTE12              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12');
+      X_GL_REC.ATTRIBUTE13              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13');
+      X_GL_REC.ATTRIBUTE14              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14');
+      X_GL_REC.ATTRIBUTE15              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15');
 
       -- 1.4 接口处理控制字段
       X_GL_REC.PROCESS_STATUS := G_NEW_STATUS;
@@ -3986,6 +4006,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           INSERT 增加 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 字段
    ===============================================================*/
    PROCEDURE SAVE_GL_INTERFACE_DOC(P_REQUEST_DATA  IN CLOB,
                                    X_SOURCE_NUM    OUT VARCHAR2,
@@ -4190,7 +4211,23 @@ END CUX_DOC_HEC_PCK;
                 LAST_UPDATE_DATE,
                 LAST_UPDATED_BY,
                 LAST_UPDATE_LOGIN,
-                REQUEST_ID)
+                REQUEST_ID,
+                ATTRIBUTE_CATEGORY,
+                ATTRIBUTE1,
+                ATTRIBUTE2,
+                ATTRIBUTE3,
+                ATTRIBUTE4,
+                ATTRIBUTE5,
+                ATTRIBUTE6,
+                ATTRIBUTE7,
+                ATTRIBUTE8,
+                ATTRIBUTE9,
+                ATTRIBUTE10,
+                ATTRIBUTE11,
+                ATTRIBUTE12,
+                ATTRIBUTE13,
+                ATTRIBUTE14,
+                ATTRIBUTE15)
             VALUES
                (L_GL_TBL(I).INTERFACE_ID,
                 L_GL_TBL(I).OU_CODE,
@@ -4222,7 +4259,23 @@ END CUX_DOC_HEC_PCK;
                 L_GL_TBL(I).LAST_UPDATE_DATE,
                 L_GL_TBL(I).LAST_UPDATED_BY,
                 L_GL_TBL(I).LAST_UPDATE_LOGIN,
-                L_GL_TBL(I).REQUEST_ID);
+                L_GL_TBL(I).REQUEST_ID,
+                L_GL_TBL(I).ATTRIBUTE_CATEGORY,
+                L_GL_TBL(I).ATTRIBUTE1,
+                L_GL_TBL(I).ATTRIBUTE2,
+                L_GL_TBL(I).ATTRIBUTE3,
+                L_GL_TBL(I).ATTRIBUTE4,
+                L_GL_TBL(I).ATTRIBUTE5,
+                L_GL_TBL(I).ATTRIBUTE6,
+                L_GL_TBL(I).ATTRIBUTE7,
+                L_GL_TBL(I).ATTRIBUTE8,
+                L_GL_TBL(I).ATTRIBUTE9,
+                L_GL_TBL(I).ATTRIBUTE10,
+                L_GL_TBL(I).ATTRIBUTE11,
+                L_GL_TBL(I).ATTRIBUTE12,
+                L_GL_TBL(I).ATTRIBUTE13,
+                L_GL_TBL(I).ATTRIBUTE14,
+                L_GL_TBL(I).ATTRIBUTE15);
       EXCEPTION
          WHEN E_BULK_ERRORS THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -4287,6 +4340,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           新增 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段
    ===============================================================*/
    FUNCTION RECEIVE_GL_INTERFACE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       PRAGMA AUTONOMOUS_TRANSACTION;
