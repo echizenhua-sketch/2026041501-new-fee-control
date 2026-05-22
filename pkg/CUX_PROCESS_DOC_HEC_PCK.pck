@@ -7889,7 +7889,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   RETCODE OUT NOCOPY VARCHAR2) IS
       -- vinsion@2026-05-21 新增：付款确认回传HEC主方法
       L_API_NAME CONSTANT VARCHAR2(30) := 'SYNC_PAYMENT_CONFIRM';
-      L_HTTP_URL CONSTANT VARCHAR2(500) := 'https://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm';
+      -- vinsion@2026-05-22 协议改为 HTTP
+      L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm';
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       CURSOR CUR_PAYMENT_CONFIRM IS
