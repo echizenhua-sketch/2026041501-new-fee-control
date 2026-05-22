@@ -130,7 +130,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
    /*===============================================================
    *    Program Name:   SYNC_PAYMENT_CONFIRM
-   *    Author      :   echizen_hua
+   *    Author      :   vinsion
    *    Date        :   2026-05-21
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
@@ -139,7 +139,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
-   *     V1.0     2026-05-21   echizen_hua     Creation
+   *     V1.0     2026-05-21   vinsion     Creation
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
                                   RETCODE OUT NOCOPY VARCHAR2);
@@ -164,6 +164,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *===============================================================*/
 
    G_PKG_NAME         CONSTANT VARCHAR2(30) := 'CUX_PROCESS_DOC_HEC_PCK';
+   -- vinsion@2026-05-22 新增：REQUEST_ID 常量，用于接口日志记录
+   G_REQUEST_ID       CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    G_DOC_SOURCE       CONSTANT VARCHAR2(30) := 'N_HEC';
    G_AP_IMPORT_SOURCE CONSTANT VARCHAR2(80) := 'CUX_EMS_INVOICE';
 
@@ -7763,8 +7765,115 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    END PROCESS_PAYMENT_SCHEDULE_CP;
 
    /*===============================================================
+     Program Name:   INIT_LOG_REC
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   初始化接口日志
+     Parameters  :
+                   in   P_API_NAME          -- 接口名称
+                   in   P_REQ_MSG           -- 请求报文
+                   in   P_SOURCE_CODE       -- 来源编码
+                   out  P_LOG_REC           -- 日志记录
+     Return      :   无
+     Description :
+                   参考 CUX_DOC_HEC_PCK.INIT_LOG_REC 实现，
+                   统一初始化日志记录并插入 CUX_ERP_2_HEC_LOG 表。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE INIT_LOG_REC(P_API_NAME    IN VARCHAR2,
+                          P_REQ_MSG     IN CLOB,
+                          P_SOURCE_CODE IN VARCHAR2,
+                          P_LOG_REC     OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.PACKAGE_NAME  := G_PKG_NAME;
+      -- 2 填充接口日志字段
+      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
+      -- 3 填充接口日志字段
+      P_LOG_REC.REQ_MSG       := P_REQ_MSG;
+      -- 4 填充接口日志字段
+      P_LOG_REC.STATUS        := 'R';
+      -- 5 填充接口日志字段
+      P_LOG_REC.SOURCE_CODE   := P_SOURCE_CODE;
+      -- 6 填充接口日志字段
+      P_LOG_REC.REQUEST_ID    := G_REQUEST_ID;
+      -- 7 写入接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'INSERT');
+   END INIT_LOG_REC;
+
+   /*===============================================================
+     Program Name:   HANDLE_SUCCESS
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   成功结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_DATA     -- 返回数据
+     Return      :   无
+     Description :
+                   统一回写成功日志，更新 CUX_ERP_2_HEC_LOG 表状态为成功。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_SUCCESS(P_LOG_REC     IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                            P_RETURN_DATA IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := P_RETURN_DATA;
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS  := FND_API.G_RET_STS_SUCCESS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := NULL;
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_SUCCESS;
+
+   /*===============================================================
+     Program Name:   HANDLE_EXCEPTION
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   异常结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_STATUS   -- 返回状态
+                   in     P_RETURN_MESG     -- 返回消息
+     Return      :   无
+     Description :
+                   统一处理异常日志，更新 CUX_ERP_2_HEC_LOG 表状态和错误信息。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_EXCEPTION(P_LOG_REC       IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                              P_RETURN_STATUS IN VARCHAR2,
+                              P_RETURN_MESG   IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := '{"RETURN_STATUS":"' || REPLACE(REPLACE(P_RETURN_STATUS, CHR(10), ''), CHR(13), '') ||
+                           '","RETURN_DATA":"' || REPLACE(REPLACE(P_RETURN_MESG, CHR(10), ''), CHR(13), '') || '"}';
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS := P_RETURN_STATUS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := SUBSTR(P_RETURN_MESG, 1, 2000);
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_EXCEPTION;
+
+   /*===============================================================
    *    Program Name:   SYNC_PAYMENT_CONFIRM
-   *    Author      :   echizen_hua
+   *    Author      :   vinsion
    *    Date        :   2026-05-21
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
@@ -7773,7 +7882,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
-   *     V1.0     2026-05-21   echizen_hua     Creation
+   *     V1.0     2026-05-21   vinsion     Creation
+   *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
                                   RETCODE OUT NOCOPY VARCHAR2) IS
@@ -7822,10 +7932,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_RETURN_STATUS VARCHAR2(10);
       L_RETURN_MSG    VARCHAR2(32767);
       L_RECORD_COUNT  NUMBER := 0;
+      -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
       -- 2. 初始化返回值
       ERRBUF  := NULL;
       RETCODE := '0';
+
+      -- 2.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => NULL,
+                   P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => L_API_NAME || ' 开始执行',
                                            P_MODULE => L_API_NAME,
@@ -7867,6 +7985,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                               P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
                                               P_PACKAGE_NAME => G_PKG_NAME);
+         -- 4.1 无数据时更新日志为成功
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => ERRBUF);
          RETURN;
       END IF;
 
@@ -7887,12 +8008,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
                                               P_MODULE => L_API_NAME,
                                               P_PACKAGE_NAME => G_PKG_NAME);
+         -- 6.1 推送成功时更新日志
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => ERRBUF);
       ELSE
          ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT || '，错误消息=' || SUBSTR(L_RETURN_MSG, 1, 1000);
          RETCODE := '2';
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
                                               P_MODULE => L_API_NAME,
                                               P_PACKAGE_NAME => G_PKG_NAME);
+         -- 6.2 推送失败时更新日志
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
+                          P_RETURN_MESG   => ERRBUF);
       END IF;
 
       CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
@@ -7906,6 +8034,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
                                               P_MODULE => L_API_NAME,
                                               P_PACKAGE_NAME => G_PKG_NAME);
+         -- 7.1 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
+                          P_RETURN_MESG   => ERRBUF);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF,
                                               P_PACKAGE_NAME => G_PKG_NAME);
    END SYNC_PAYMENT_CONFIRM;
