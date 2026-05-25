@@ -1,4 +1,4 @@
-CREATE OR REPLACE EDITIONABLE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
+CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
                             AllRights Reserved
@@ -156,7 +156,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
 END CUX_PROCESS_DOC_HEC_UTIL_PKG;
 /
 
-CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
+CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
                             AllRights Reserved
