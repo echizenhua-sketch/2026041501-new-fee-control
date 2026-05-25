@@ -5444,6 +5444,28 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       UPDATE CUX_PAYMENT_SCHEDULES CPS
          SET CPS.INT_STATUS = P_STATUS_CODE,
              CPS.INT_MES    = P_ERROR_MSG,
+             CPS.PAYMENT_RESULT_STATUS =
+                CASE
+                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_SUCCESS,
+                                          G_PAY_STATUS_LEGACY_SUCCESS) THEN
+                    'SUCCESS'
+                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_FAILED,
+                                          G_PAY_STATUS_LEGACY_FAILED) THEN
+                    'FAILED'
+                   ELSE
+                    CPS.PAYMENT_RESULT_STATUS
+                END,
+             CPS.PAYMENT_RESULT_MESSAGE =
+                CASE
+                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_SUCCESS,
+                                          G_PAY_STATUS_LEGACY_SUCCESS) THEN
+                    NULL
+                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_FAILED,
+                                          G_PAY_STATUS_LEGACY_FAILED) THEN
+                    SUBSTR(P_ERROR_MSG, 1, 4000)
+                   ELSE
+                    CPS.PAYMENT_RESULT_MESSAGE
+                END,
              CPS.LAST_UPDATE_DATE = SYSDATE
        WHERE CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
          AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
@@ -7344,7 +7366,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             END LOOP;
             -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
             UPDATE CUX_PAYMENT_SCHEDULES CPS
-               SET CPS.INT_STATUS = G_PAY_STATUS_SUCCESS
+               SET CPS.INT_STATUS             = G_PAY_STATUS_SUCCESS,
+                   CPS.PAYMENT_RESULT_STATUS  = 'SUCCESS',
+                   CPS.PAYMENT_RESULT_MESSAGE = NULL
              WHERE 1 = 1
                AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                AND (P_LOCK_REQUEST_ID IS NULL OR
@@ -7356,8 +7380,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             WHEN L_EXCEPTION THEN
                ROLLBACK;
                UPDATE CUX_PAYMENT_SCHEDULES CPS
-                  SET CPS.INT_STATUS = G_PAY_STATUS_FAILED,
-                      CPS.INT_MES    = L_MSG
+                  SET CPS.INT_STATUS             = G_PAY_STATUS_FAILED,
+                      CPS.INT_MES                = L_MSG,
+                      CPS.PAYMENT_RESULT_STATUS  = 'FAILED',
+                      CPS.PAYMENT_RESULT_MESSAGE = SUBSTR(L_MSG, 1, 4000)
                 WHERE 1 = 1
                   AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                   AND (P_LOCK_REQUEST_ID IS NULL OR
