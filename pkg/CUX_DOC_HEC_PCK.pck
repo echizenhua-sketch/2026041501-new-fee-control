@@ -836,6 +836,39 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.RECEIVE_END_DATE         := GET_DATE_VALUE(P_JSON_DATA, 'RECEIVE_END_DATE');
       X_HEADER_REC.VENDOR_ID                := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
       X_HEADER_REC.VENDOR_NUM               := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NUM');
+      /**
+       * @Description
+          v1.2 2026-05-25 echizen_hua 调用方未传 VENDOR_ID 时，根据供应商编码 VENDOR_NUM 回填供应商 ID。
+       * @Author echizen_hua
+       * @Date 2026-05-25
+       **/
+      -- 1.4 普通供应商场景允许调用方只传供应商编码；查不到或查到多条时保留为空，交由处理包既有供应商校验返回明确错误。
+      IF X_HEADER_REC.VENDOR_ID IS NULL AND X_HEADER_REC.VENDOR_NUM IS NOT NULL THEN
+         LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_NUM=' ||
+                 X_HEADER_REC.VENDOR_NUM,
+                 'PARSE_REIMB_INVOICE_HEADER');
+         BEGIN
+            SELECT PV.VENDOR_ID
+              INTO X_HEADER_REC.VENDOR_ID
+              FROM PO_VENDORS PV
+             WHERE PV.SEGMENT1 = X_HEADER_REC.VENDOR_NUM
+               AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+
+            LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_NUM=' ||
+                    X_HEADER_REC.VENDOR_NUM || ', VENDOR_ID=' ||
+                    X_HEADER_REC.VENDOR_ID,
+                    'PARSE_REIMB_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按供应商编码未找到有效供应商，保留 VENDOR_ID 为空，VENDOR_NUM=' ||
+                       X_HEADER_REC.VENDOR_NUM,
+                       'PARSE_REIMB_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按供应商编码找到多个有效供应商，保留 VENDOR_ID 为空，VENDOR_NUM=' ||
+                       X_HEADER_REC.VENDOR_NUM,
+                       'PARSE_REIMB_INVOICE_HEADER');
+         END;
+      END IF;
       X_HEADER_REC.VENDOR_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NAME');
       X_HEADER_REC.VENDOR_SITE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_HEADER_REC.VENDOR_SITE_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_SITE_CODE');
@@ -852,7 +885,8 @@ END CUX_DOC_HEC_PCK;
       LOG_MSG('开始解析应付发票来源字段 SOURCE_ID 和 PROXY_USER', 'PARSE_REIMB_INVOICE_HEADER');
       -- 1.1 解析应付发票来源头 ID 和代办人，作为幂等校验和必填校验依据。
       X_HEADER_REC.SOURCE_ID                := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
-      X_HEADER_REC.PROXY_USER               := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
+      -- 1.5 未传 PROXY_USER 时默认按 HEC 来源处理，保持员工供应商和付款计划分支与 HEC 报销业务一致。
+      X_HEADER_REC.PROXY_USER               := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER'), 'HEC');
       -- 1.2 内部接口 ID 不接收外部入参，避免调用方覆盖系统内部标识。
       X_HEADER_REC.INTERFACE_ID             := NULL;
       X_HEADER_REC.GROUP_ID                 := JSON_EXT.GET_STRING(P_JSON_DATA, 'GROUP_ID');
@@ -4728,4 +4762,3 @@ END CUX_DOC_HEC_PCK;
 
 END CUX_DOC_HEC_PCK;
 /
-
