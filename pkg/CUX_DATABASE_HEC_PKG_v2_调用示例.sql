@@ -59,6 +59,110 @@ END;
 */
 
 /*===============================================================
+  1. GET_DETAIL_SUBJECT_INFO 使用例子
+===============================================================*/
+DECLARE
+   RESULT         CUX_REQUEST_RES_TBL;
+   P_REQUEST_DATA CLOB;
+BEGIN
+   P_REQUEST_DATA := TO_CLOB(q'~
+{
+  "P_OPERATE_DATE": "2020-10-16 11:47:06"
+}
+~');
+
+   RESULT := CUX_DATABASE_HEC_PKG_V2.GET_DETAIL_SUBJECT_INFO(P_REQUEST_DATA => P_REQUEST_DATA);
+END;
+/
+
+/*===============================================================
+  2. GET_DETAIL_SUBJECT_INFO 返回结果报文 JSON 格式
+===============================================================*/
+/* 成功时 RETURN_DATA JSON 格式 */
+/*
+[
+  {
+    "costCenterCode": "detail",
+    "name": "-",
+    "code": "100_0",
+    "parentCostCenterItemCode": null,
+    "sequenceNumber": null,
+    "managerEmployeeId": null,
+    "setOfBooksCode": "100",
+    "enabled": true,
+    "publicV2": true,
+    "allTenant": false,
+    "companyCodes": ["100"],
+    "primaryDepartment": null,
+    "secondaryDepartment": null,
+    "relevance": null,
+    "customFormValues": [
+      {
+        "fieldCode": "IFPARENTFLAG",
+        "value": "N"
+      }
+    ],
+    "isQuerySubdivision": null,
+    "costCenterItemPositionList": null,
+    "commonChild": null,
+    "primaryCompanyCode": null,
+    "coverMode": null,
+    "remark": null
+  }
+]
+*/
+
+/*===============================================================
+  1. GET_CUSTOMER_INFO 使用例子
+===============================================================*/
+DECLARE
+   RESULT         CUX_REQUEST_RES_TBL;
+   P_REQUEST_DATA CLOB;
+BEGIN
+   P_REQUEST_DATA := TO_CLOB(q'~
+{
+  "P_OPERATE_DATE": "2020-10-16 11:47:06",
+  "P_CUSTOMER_CODE": "GD00057"
+}
+~');
+
+   RESULT := CUX_DATABASE_HEC_PKG_V2.GET_CUSTOMER_INFO(P_REQUEST_DATA => P_REQUEST_DATA);
+END;
+/
+
+/*===============================================================
+  2. GET_CUSTOMER_INFO 返回结果报文 JSON 格式
+===============================================================*/
+/* 成功时 RETURN_DATA JSON 格式 */
+/*
+[
+  {
+    "costCenterCode": "customer",
+    "name": "奥飞娱乐股份有限公司(国内)",
+    "code": "GD00057",
+    "parentCostCenterItemCode": null,
+    "sequenceNumber": null,
+    "managerEmployeeId": null,
+    "setOfBooksCode": null,
+    "enabled": true,
+    "publicV2": true,
+    "allTenant": false,
+    "companyCodes": ["102","192","101","630","104","214","128"],
+    "primaryDepartment": null,
+    "secondaryDepartment": null,
+    "relevance": null,
+    "customFormValues": [],
+    "isQuerySubdivision": null,
+    "costCenterItemPositionList": null,
+    "commonChild": null,
+    "primaryCompanyCode": null,
+    "coverMode": null,
+    "remark": null
+  }
+]
+*/
+
+/*===============================================================
   1. GET_COMPANY_INFO 使用例子
 ===============================================================*/
 DECLARE
@@ -266,7 +370,7 @@ END;
     "setOfBooksCode": null,
     "enabled": true,
     "publicV2": null,
-    "allTenant": true,
+    "allTenant": false,
     "companyCodes": null,
     "primaryDepartment": null,
     "secondaryDepartment": null,
@@ -321,7 +425,7 @@ END;
     "enabled": true,
     "publicV2": null,
     "allTenant": false,
-    "companyCodes": null,
+    "companyCodes": ["102","192","101","630","104","214","128"],
     "primaryDepartment": null,
     "secondaryDepartment": null,
     "relevance": null,

@@ -88,6 +88,30 @@
    FUNCTION GET_COST_CENTER(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
    /*===============================================================
+     Program Name:   GET_CUSTOMER_INFO
+     Author      :   echizen_hua
+     Created     :   2026-05-25
+     Purpose     :   获取客户信息
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
+                                              - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
+                                                                默认为1990-01-01 00:00:00
+                                              - P_CUSTOMER_CODE: 客户编码，如 GD00057（可选）
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
+                                            - RETURN_STATUS: 返回状态
+                                            - RETURN_DATA: JSON格式的客户数据
+                                              JSON数组元素字段结构与 GET_COST_CENTER 保持一致
+     Description:
+                   根据客户账号、客户地点用途和经营组织查询客户信息，
+                   返回字段结构与 GET_COST_CENTER 一致，便于费控侧复用同一接收模型。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-25   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_CUSTOMER_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+
+   /*===============================================================
      Program Name:   GET_COST_CENTER_BY_CODE
      Author      :   vinsion
      Created     :   2026-05-14
@@ -138,6 +162,29 @@
      V1.0      2026-04-19    ECHIZEN          Creation
    ===============================================================*/
    FUNCTION GET_BACKUP_SEGMENT(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+
+   /*===============================================================
+     Program Name:   GET_DETAIL_SUBJECT_INFO
+     Author      :   echizen_hua
+     Created     :   2026-05-25
+     Purpose     :   获取明细科目信息
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
+                                              - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
+                                                                默认为1990-01-01 00:00:00
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
+                                            - RETURN_STATUS: 返回状态
+                                            - RETURN_DATA: JSON格式的明细科目数据
+                                              JSON数组元素字段结构参考 GET_BACKUP_SEGMENT
+     Description:
+                   从档案库表 FND_FLEX_VALUES 查询 ALPHA_GL_SUB 明细科目信息，
+                   仅返回非父级明细值，分批组装 JSON 返回。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-25   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_DETAIL_SUBJECT_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
    /*===============================================================
      Program Name:   GET_PRODUCT_LINE
@@ -1115,6 +1162,203 @@ END CUX_DATABASE_HEC_PKG_V2;
    END GET_COST_CENTER;
 
    /*===============================================================
+     Program Name:   GET_CUSTOMER_INFO
+     Author      :   echizen_hua
+     Created     :   2026-05-25
+     Purpose     :   获取客户信息
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 请求报文
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+     Description:
+                   按客户编码查询客户信息，返回字段结构与 GET_COST_CENTER 保持一致。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-25   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_CUSTOMER_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      L_API_NAME            VARCHAR2(30) := 'GET_CUSTOMER_INFO';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(2000);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+      L_RETURN_INFO_CLOB    CLOB;
+      L_JSON_BUFFER         VARCHAR2(32767);
+      L_OPERATE_DATE        DATE;
+      L_CUSTOMER_CODE       VARCHAR2(50);
+      L_TOTAL_COUNT         PLS_INTEGER := 0;
+      L_IS_FIRST_RECORD     BOOLEAN := TRUE;
+
+      CURSOR CUR_CUSTOMER_INFO(I_CUSTOMER_CODE IN VARCHAR2) IS
+         SELECT 'customer' ITEM_TYPE,
+                BASE_DATA.CODE,
+                BASE_DATA.NAME,
+                NULL PARENT_CODE,
+                NULL START_DATE_ACTIVE,
+                NULL END_DATE_ACTIVE,
+                NULL IFPARENTFLAG,
+                NULL EXPENSEPROPERTY,
+                CASE
+                   WHEN BASE_DATA.STATUS = 'A' THEN
+                    'true'
+                   ELSE
+                    'false'
+                END ENABLED_JSON,
+                NVL('[' ||
+                    LISTAGG('"' || BASE_DATA.COMPANY_CODE || '"', ',')
+                    WITHIN GROUP(ORDER BY BASE_DATA.COMPANY_CODE) || ']',
+                    '[]') COMPANY_CODES_JSON
+           FROM (SELECT DISTINCT HCA.ACCOUNT_NUMBER CODE,
+                                 HP.PARTY_NAME NAME,
+                                 HOU.SHORT_CODE COMPANY_CODE,
+                                 HCA.STATUS STATUS
+                   FROM HZ_CUST_ACCOUNTS       HCA,
+                        HZ_PARTIES             HP,
+                        HZ_PARTY_SITES         HPS,
+                        HZ_CUST_SITE_USES_ALL  HCSU,
+                        HZ_CUST_ACCT_SITES_ALL HCAS,
+                        HR_OPERATING_UNITS     HOU
+                  WHERE HCA.PARTY_ID = HP.PARTY_ID
+                    AND HP.PARTY_ID = HPS.PARTY_ID
+                    AND HPS.PARTY_SITE_ID = HCAS.PARTY_SITE_ID
+                    AND HCAS.CUST_ACCT_SITE_ID = HCSU.CUST_ACCT_SITE_ID
+                    AND HCSU.ORG_ID = HOU.ORGANIZATION_ID
+                    AND (I_CUSTOMER_CODE IS NULL OR HCA.ACCOUNT_NUMBER = I_CUSTOMER_CODE)) BASE_DATA
+          GROUP BY BASE_DATA.CODE,
+                   BASE_DATA.NAME,
+                   BASE_DATA.STATUS
+          ORDER BY BASE_DATA.CODE;
+
+      TYPE T_CUSTOMER_INFO_TAB IS TABLE OF CUR_CUSTOMER_INFO%ROWTYPE INDEX BY PLS_INTEGER;
+      L_CUSTOMER_INFO_TAB T_CUSTOMER_INFO_TAB;
+
+      -- 1 开始主流程
+   BEGIN
+      L_CUX_REQUEST_RES_TBL.EXTEND;
+
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
+
+      -- 3 初始化接口调用日志
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'GET_CUSTOMER_INFO',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      -- 4 校验请求报文为空
+      IF P_REQUEST_DATA IS NULL THEN
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         L_RETURN_MESG   := '数据为空!';
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      -- 5 解析增量同步时间
+      L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 6 解析客户编码过滤条件
+      BEGIN
+         L_CUSTOMER_CODE := JSON_EXT.GET_STRING(JSON(P_REQUEST_DATA), 'P_CUSTOMER_CODE');
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_CUSTOMER_CODE := NULL;
+      END;
+
+      -- 7 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
+                                TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS') ||
+                                '，客户编码=' || NVL(L_CUSTOMER_CODE, 'ALL'));
+
+      -- 8 创建返回数据临时CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 9 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      OPEN CUR_CUSTOMER_INFO(L_CUSTOMER_CODE);
+
+      -- 10 循环处理业务数据
+      LOOP
+         FETCH CUR_CUSTOMER_INFO BULK COLLECT
+            INTO L_CUSTOMER_INFO_TAB LIMIT G_FETCH_LIMIT;
+         EXIT WHEN L_CUSTOMER_INFO_TAB.COUNT = 0;
+
+         FOR I IN 1 .. L_CUSTOMER_INFO_TAB.COUNT
+         LOOP
+            L_JSON_BUFFER := NULL;
+
+            IF L_IS_FIRST_RECORD THEN
+               L_IS_FIRST_RECORD := FALSE;
+            ELSE
+               L_JSON_BUFFER := L_JSON_BUFFER || ',';
+            END IF;
+
+            L_JSON_BUFFER := L_JSON_BUFFER || '{' || '"costCenterCode":' ||
+                             JSON_STRING_OR_NULL(L_CUSTOMER_INFO_TAB(I).ITEM_TYPE) || ',"name":' ||
+                             JSON_STRING_OR_NULL(L_CUSTOMER_INFO_TAB(I).NAME) || ',"code":' ||
+                             JSON_STRING_OR_NULL(L_CUSTOMER_INFO_TAB(I).CODE) ||
+                             ',"parentCostCenterItemCode":' ||
+                             JSON_STRING_OR_NULL(L_CUSTOMER_INFO_TAB(I).PARENT_CODE) ||
+                             ',"sequenceNumber":null' || ',"managerEmployeeId":null' ||
+                             ',"setOfBooksCode":null' || ',"enabled":' || L_CUSTOMER_INFO_TAB(I).ENABLED_JSON ||
+                             ',"publicV2":true' || ',"allTenant":false' || ',"companyCodes":' ||
+                             L_CUSTOMER_INFO_TAB(I).COMPANY_CODES_JSON ||
+                             ',"primaryDepartment":null' || ',"secondaryDepartment":null' ||
+                             ',"relevance":null' || ',"customFormValues":[]' ||
+                             ',"isQuerySubdivision":null' || ',"costCenterItemPositionList":null' ||
+                             ',"commonChild":null' || ',"primaryCompanyCode":null' || ',"coverMode":null' ||
+                             ',"remark":null' || '}';
+
+            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
+
+            IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
+                                         L_TOTAL_COUNT || ' 条客户记录');
+            END IF;
+         END LOOP;
+      END LOOP;
+
+      CLOSE CUR_CUSTOMER_INFO;
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
+
+      HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                     P_RETURN_DATA => L_RETURN_INFO_CLOB,
+                     P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
+
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+      RETURN L_CUX_REQUEST_RES_TBL;
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+         IF CUR_CUSTOMER_INFO%ISOPEN THEN
+            CLOSE CUR_CUSTOMER_INFO;
+         END IF;
+
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         RETURN L_CUX_REQUEST_RES_TBL;
+      WHEN OTHERS THEN
+         IF CUR_CUSTOMER_INFO%ISOPEN THEN
+            CLOSE CUR_CUSTOMER_INFO;
+         END IF;
+
+         L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
+         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
+                                   REPLACE_LINE_FEED(L_RETURN_MESG));
+
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END GET_CUSTOMER_INFO;
+
+   /*===============================================================
      Program Name:   GET_COST_CENTER_BY_CODE
      Author      :   vinsion
      Created     :   2026-05-14
@@ -1656,6 +1900,245 @@ END CUX_DATABASE_HEC_PKG_V2;
          -- 46 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_BACKUP_SEGMENT;
+
+   /*===============================================================
+     Program Name:   GET_DETAIL_SUBJECT_INFO
+     Author      :   echizen_hua
+     Created     :   2026-05-25
+     Purpose     :   获取明细科目信息
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 请求报文
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+     Description:
+                   参考备用段接口实现明细科目查询，
+                   主要区别是值集过滤条件改为 ALPHA_GL_SUB%，
+                   返回 JSON 中 COSTCENTERCODE 固定传 detail。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-25   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_DETAIL_SUBJECT_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      L_API_NAME            VARCHAR2(30) := 'GET_DETAIL_SUBJECT_INFO';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(2000);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+      L_RETURN_INFO_CLOB    CLOB;
+      L_JSON_BUFFER         VARCHAR2(32767);
+      L_DETAIL_CFV_JSON     VARCHAR2(32767);
+      L_OPERATE_DATE        DATE;
+      L_TOTAL_COUNT         PLS_INTEGER := 0;
+      L_IS_FIRST_RECORD     BOOLEAN := TRUE;
+
+      CURSOR CUR_DETAIL_SUBJECT(I_OPERATE_DATE IN DATE) IS
+         SELECT 'detail' ITEM_TYPE,
+                SUBSTR(FVS.FLEX_VALUE_SET_NAME, -3, 3) || '_' || B.FLEX_VALUE CODE,
+                B.FLEX_VALUE,
+                T.DESCRIPTION NAME,
+                --PC.PARENT_FLEX_VALUE PARENT_CODE,
+                NULL PARENT_CODE,
+                B.START_DATE_ACTIVE,
+                B.END_DATE_ACTIVE,
+                SUBSTR(FVS.FLEX_VALUE_SET_NAME, -3, 3) SETOFBOOKSCODE,
+                B.SUMMARY_FLAG IFPARENTFLAG
+           FROM FND_FLEX_VALUES B
+           JOIN FND_FLEX_VALUES_TL T
+             ON T.FLEX_VALUE_ID = B.FLEX_VALUE_ID
+           JOIN APPS.FND_FLEX_VALUE_SETS FVS
+             ON FVS.FLEX_VALUE_SET_ID = B.FLEX_VALUE_SET_ID
+           LEFT JOIN (SELECT FLEX_VALUE,
+                             MIN(PARENT_FLEX_VALUE) PARENT_FLEX_VALUE
+                        FROM FND_FLEX_VALUE_CHILDREN_V
+                       GROUP BY FLEX_VALUE) PC
+             ON PC.FLEX_VALUE = B.FLEX_VALUE
+          WHERE FVS.FLEX_VALUE_SET_NAME LIKE 'ALPHA_GL_SUB%'
+            --AND B.FLEX_VALUE <> '0'
+            AND NVL(B.SUMMARY_FLAG, 'N') = 'N'
+            AND T.LANGUAGE = 'ZHS'
+            --AND T.DESCRIPTION NOT LIKE '%失效%'
+            --AND T.DESCRIPTION IS NOT NULL
+            --AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
+            --AND ROWNUM <= 10
+          ORDER BY B.FLEX_VALUE;
+      TYPE T_DETAIL_SUBJECT_TAB IS TABLE OF CUR_DETAIL_SUBJECT%ROWTYPE INDEX BY PLS_INTEGER;
+      L_DETAIL_SUBJECT_TAB T_DETAIL_SUBJECT_TAB;
+
+      -- 1 开始主流程
+   BEGIN
+      L_CUX_REQUEST_RES_TBL.EXTEND;
+
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
+
+      -- 3 初始化接口调用日志
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'GET_DETAIL_SUBJECT_INFO',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      -- 4 校验请求报文为空
+      IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      -- 9 解析请求操作时间，当前 SQL 保持用户提供口径，未启用增量过滤
+      L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
+                                TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+
+      -- 11 创建返回数据临时CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      OPEN CUR_DETAIL_SUBJECT(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
+      LOOP
+
+         -- 14 批量读取游标数据
+         FETCH CUR_DETAIL_SUBJECT BULK COLLECT
+            INTO L_DETAIL_SUBJECT_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
+         EXIT WHEN L_DETAIL_SUBJECT_TAB.COUNT = 0;
+
+         -- 16 逐条处理当前批次记录
+         FOR I IN 1 .. L_DETAIL_SUBJECT_TAB.COUNT
+         LOOP
+
+            -- 17 清空当前JSON缓冲
+            L_JSON_BUFFER := NULL;
+
+            -- 18 控制JSON数组分隔符
+            IF L_IS_FIRST_RECORD THEN
+               L_IS_FIRST_RECORD := FALSE;
+            ELSE
+
+               -- 19 设置JSON输出缓冲
+               L_JSON_BUFFER := L_JSON_BUFFER || ',';
+            END IF;
+
+            -- 20 拼装扩展字段JSON数组，保留明细科目父级标识便于费控侧识别
+            L_DETAIL_CFV_JSON := '[' || '{"fieldCode":"IFPARENTFLAG","value":' ||
+                                 JSON_STRING_OR_NULL(L_DETAIL_SUBJECT_TAB(I).IFPARENTFLAG) || '}' || ']';
+
+            -- 21 设置JSON输出缓冲
+            L_JSON_BUFFER := L_JSON_BUFFER || '{' || '"costCenterCode":' ||
+                             JSON_STRING_OR_NULL(L_DETAIL_SUBJECT_TAB(I).ITEM_TYPE) || ',"name":' ||
+                             JSON_STRING_OR_NULL(L_DETAIL_SUBJECT_TAB(I).NAME) || ',"code":' ||
+                             JSON_STRING_OR_NULL(L_DETAIL_SUBJECT_TAB(I).CODE) ||
+                             ',"parentCostCenterItemCode":' ||
+                             JSON_STRING_OR_NULL(L_DETAIL_SUBJECT_TAB(I).PARENT_CODE) ||
+                             ',"sequenceNumber":null' || ',"managerEmployeeId":null' || ',"setOfBooksCode":' ||
+                             JSON_STRING_OR_NULL(L_DETAIL_SUBJECT_TAB(I).SETOFBOOKSCODE) || ',"enabled":' || CASE
+                                WHEN GET_ENABLED_FLAG(P_START_DATE => L_DETAIL_SUBJECT_TAB(I).START_DATE_ACTIVE,
+                                                      P_END_DATE   => L_DETAIL_SUBJECT_TAB(I).END_DATE_ACTIVE) = 'Y' THEN
+                                 'true'
+                                ELSE
+                                 'false'
+                             END || ',"publicV2":true' || ',"allTenant":false' || ',"companyCodes":[' ||
+                             JSON_STRING_OR_NULL(L_DETAIL_SUBJECT_TAB(I).SETOFBOOKSCODE) ||
+                             '],"primaryDepartment":null' || ',"secondaryDepartment":null' ||
+                             ',"relevance":null' || ',"customFormValues":' || L_DETAIL_CFV_JSON ||
+                             ',"isQuerySubdivision":null' || ',"costCenterItemPositionList":null' ||
+                             ',"commonChild":null' || ',"primaryCompanyCode":null' || ',"coverMode":null' ||
+                             ',"remark":null' || '}';
+
+            -- 22 累计处理记录数量
+            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 23 写入JSON缓冲内容
+            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
+
+            -- 24 按间隔输出处理进度
+            IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 25 记录处理节点日志
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
+                                         L_TOTAL_COUNT || ' 条明细科目记录');
+            END IF;
+         END LOOP;
+      END LOOP;
+
+      -- 26 关闭业务数据游标
+      CLOSE CUR_DETAIL_SUBJECT;
+
+      -- 27 写入JSON数组结束标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
+
+      -- 28 统一回写成功结果
+      HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                     P_RETURN_DATA => L_RETURN_INFO_CLOB,
+                     P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
+
+      -- 29 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 30 返回处理结果
+      RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 31 进入异常处理流程
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 32 异常时检查游标状态
+         IF CUR_DETAIL_SUBJECT%ISOPEN THEN
+
+            -- 33 关闭业务数据游标
+            CLOSE CUR_DETAIL_SUBJECT;
+         END IF;
+
+         -- 34 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 35 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+      WHEN OTHERS THEN
+
+         -- 36 异常时检查游标状态
+         IF CUR_DETAIL_SUBJECT%ISOPEN THEN
+
+            -- 37 关闭业务数据游标
+            CLOSE CUR_DETAIL_SUBJECT;
+         END IF;
+
+         -- 38 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
+
+         -- 39 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 40 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
+                                   REPLACE_LINE_FEED(L_RETURN_MESG));
+
+         -- 41 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 42 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END GET_DETAIL_SUBJECT_INFO;
 
    /*===============================================================
      Program Name:   GET_VENDOR_INFO
