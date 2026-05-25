@@ -1,4 +1,4 @@
-CREATE OR REPLACE EDITIONABLE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
+CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
                             AllRights Reserved
@@ -128,10 +128,26 @@ CREATE OR REPLACE EDITIONABLE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
                                           P_USER        IN VARCHAR2 DEFAULT NULL);
 
+   /*===============================================================
+   *    Program Name:   SYNC_PAYMENT_CONFIRM
+   *    Author      :   vinsion
+   *    Date        :   2026-05-21
+   *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-21   vinsion     Creation
+     ===============================================================*/
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
+                                  RETCODE OUT NOCOPY VARCHAR2);
+
 END CUX_PROCESS_DOC_HEC_PCK;
 /
 
-CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
+CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
                             AllRights Reserved
@@ -148,6 +164,8 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *===============================================================*/
 
    G_PKG_NAME         CONSTANT VARCHAR2(30) := 'CUX_PROCESS_DOC_HEC_PCK';
+   -- vinsion@2026-05-22 新增：REQUEST_ID 常量，用于接口日志记录
+   G_REQUEST_ID       CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    G_DOC_SOURCE       CONSTANT VARCHAR2(30) := 'N_HEC';
    G_AP_IMPORT_SOURCE CONSTANT VARCHAR2(80) := 'CUX_EMS_INVOICE';
 
@@ -2702,6 +2720,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_UNIT_PRICE_OUT     NUMBER;            -- 写入接口行的 UNIT_PRICE（AMOUNT 分支为 NULL）
       L_AMOUNT_OUT         NUMBER;            -- 写入接口行的 AMOUNT
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
+      L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -2844,6 +2863,81 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
             P_PACKAGE_NAME => G_PKG_NAME);
       END REFRESH_AP_INV_HEAD_AMOUNT;
+
+      /*===============================================================
+        Program Name:   CLEAR_LINE_VARIANCE_HOLD
+        Author      :   echizen_hua
+        Created     :   2026-05-20
+        Purpose     :   清理自动税行生成后已经过期的 LINE VARIANCE 挂起
+        Parameters  :
+                     in     P_INVOICE_ID     -- AP 发票 ID
+                     in     P_ACTION_DESC    -- 调用场景描述
+        Return      :   无
+        Description :   仅当当前包来源发票头金额已经等于 AP 行金额合计时，
+                        删除未释放的 LINE VARIANCE 挂起，避免过期挂起影响后续 AP 验证。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-05-20   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID    IN NUMBER,
+                                         P_ACTION_DESC   IN VARCHAR2,
+                                         X_CLEAR_COUNT   OUT NOCOPY NUMBER) IS
+         L_SOURCE          AP_INVOICES_ALL.SOURCE%TYPE;
+         L_HEAD_AMOUNT     NUMBER;
+         L_LINE_AMOUNT_SUM NUMBER;
+      BEGIN
+         X_CLEAR_COUNT := 0;
+
+         -- 1. 读取当前 AP 发票来源、头金额和正式行金额合计，作为清理挂起的前置校验。
+         SELECT AIA.SOURCE,
+                NVL(AIA.INVOICE_AMOUNT, 0),
+                (SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
+                   FROM AP_INVOICE_LINES_ALL AIL
+                  WHERE AIL.INVOICE_ID = AIA.INVOICE_ID)
+           INTO L_SOURCE,
+                L_HEAD_AMOUNT,
+                L_LINE_AMOUNT_SUM
+           FROM AP_INVOICES_ALL AIA
+          WHERE AIA.INVOICE_ID = P_INVOICE_ID;
+
+         -- 2. 只允许处理当前 HEC 导入来源发票，避免误清其它业务来源的标准 AP 挂起。
+         IF NVL(L_SOURCE, '#NULL#') <> G_AP_IMPORT_SOURCE THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => P_ACTION_DESC || '，跳过 LINE VARIANCE 挂起清理，非 HEC 导入来源，INVOICE_ID=' ||
+                        P_INVOICE_ID || '，SOURCE=' || NVL(L_SOURCE, 'NULL'),
+               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+               P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+         END IF;
+
+         -- 3. 只有头金额已经等于行金额合计时才清理 LINE VARIANCE，避免掩盖真实金额不平。
+         IF NVL(L_HEAD_AMOUNT, 0) <> NVL(L_LINE_AMOUNT_SUM, 0) THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => P_ACTION_DESC || '，跳过 LINE VARIANCE 挂起清理，头行金额仍不一致，INVOICE_ID=' ||
+                        P_INVOICE_ID || '，头金额=' || L_HEAD_AMOUNT ||
+                        '，行合计=' || L_LINE_AMOUNT_SUM,
+               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+               P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+         END IF;
+
+         -- 4. 清理当前发票未释放的 LINE VARIANCE 挂起，其它挂起类型保持 AP 标准验证结果不变。
+         DELETE FROM AP_HOLDS_ALL AHA
+          WHERE AHA.INVOICE_ID = P_INVOICE_ID
+            AND AHA.HOLD_LOOKUP_CODE = 'LINE VARIANCE'
+            AND AHA.RELEASE_LOOKUP_CODE IS NULL;
+
+         X_CLEAR_COUNT := SQL%ROWCOUNT;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => P_ACTION_DESC || '，LINE VARIANCE 挂起清理完成，INVOICE_ID=' ||
+                     P_INVOICE_ID || '，头金额=' || L_HEAD_AMOUNT ||
+                     '，行合计=' || L_LINE_AMOUNT_SUM ||
+                     '，清理数量=' || X_CLEAR_COUNT,
+            P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+            P_PACKAGE_NAME => G_PKG_NAME);
+      END CLEAR_LINE_VARIANCE_HOLD;
    -- PROCESS_ONE_REIMB_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       RETCODE := '0';
@@ -2978,6 +3072,11 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             -- 4.1 已导入续跑时也刷新头金额，避免历史旧金额影响本次验证和后续处理。
             REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
                                        P_ACTION_DESC => '已导入应付发票续跑验证前');
+
+            -- 4.2 续跑验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
+            CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                     P_ACTION_DESC => '已导入应付发票续跑验证前',
+                                     X_CLEAR_COUNT => L_LINE_VARIANCE_CLEAR_COUNT);
 
             BEGIN
                SELECT NVL(VAL.ATTRIBUTE4, 'N')
@@ -3752,6 +3851,11 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
                                        P_ACTION_DESC => '应付发票导入回查成功后');
 
+            -- 14.2 验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
+            CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                     P_ACTION_DESC => '应付发票导入回查成功后',
+                                     X_CLEAR_COUNT => L_LINE_VARIANCE_CLEAR_COUNT);
+
             -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_IMPORT_SUCCESS,
@@ -3822,6 +3926,40 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          -- 16.1 发票验证后如税额再次调整，按 AP 行金额二次刷新头金额。
          REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
                                     P_ACTION_DESC => '应付发票验证后');
+
+         -- 16.2 AP 验证可能在头金额刷新前产生 LINE VARIANCE；清理过期挂起后重新验证一次。
+         IF NOT (V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED') THEN
+            CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                     P_ACTION_DESC => '应付发票验证后',
+                                     X_CLEAR_COUNT => L_LINE_VARIANCE_CLEAR_COUNT);
+
+            IF L_LINE_VARIANCE_CLEAR_COUNT > 0 THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '应付发票验证后已清理过期 LINE VARIANCE 挂起，重新执行 AP 验证，INVOICE_ID=' ||
+                           V_AP_INVOICE_ID || '，清理数量=' || L_LINE_VARIANCE_CLEAR_COUNT,
+                  P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
+
+               AP_APPROVAL_PKG.APPROVE(P_RUN_OPTION         => NULL,
+                                       P_INVOICE_BATCH_ID   => NULL,
+                                       P_BEGIN_INVOICE_DATE => NULL,
+                                       P_END_INVOICE_DATE   => NULL,
+                                       P_VENDOR_ID          => NULL,
+                                       P_PAY_GROUP          => NULL,
+                                       P_INVOICE_ID         => V_AP_INVOICE_ID,
+                                       P_ENTERED_BY         => NULL,
+                                       P_SET_OF_BOOKS_ID    => V_SET_OF_BOOKS_ID,
+                                       P_TRACE_OPTION       => 'N',
+                                       P_CONC_FLAG          => NULL,
+                                       P_HOLDS_COUNT        => V_HOLDS_COUNT,
+                                       P_APPROVAL_STATUS    => V_APPROVAL_STATUS,
+                                       P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
+                                       P_CALLING_SEQUENCE   => NULL);
+
+               REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+                                          P_ACTION_DESC => '应付发票二次验证后');
+            END IF;
+         END IF;
 
          IF V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED' THEN
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票验证成功.', P_PACKAGE_NAME => G_PKG_NAME);
@@ -7625,5 +7763,292 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
    END PROCESS_PAYMENT_SCHEDULE_CP;
+
+   /*===============================================================
+     Program Name:   INIT_LOG_REC
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   初始化接口日志
+     Parameters  :
+                   in   P_API_NAME          -- 接口名称
+                   in   P_REQ_MSG           -- 请求报文
+                   in   P_SOURCE_CODE       -- 来源编码
+                   out  P_LOG_REC           -- 日志记录
+     Return      :   无
+     Description :
+                   参考 CUX_DOC_HEC_PCK.INIT_LOG_REC 实现，
+                   统一初始化日志记录并插入 CUX_ERP_2_HEC_LOG 表。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE INIT_LOG_REC(P_API_NAME    IN VARCHAR2,
+                          P_REQ_MSG     IN CLOB,
+                          P_SOURCE_CODE IN VARCHAR2,
+                          P_LOG_REC     OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.PACKAGE_NAME  := G_PKG_NAME;
+      -- 2 填充接口日志字段
+      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
+      -- 3 填充接口日志字段
+      P_LOG_REC.REQ_MSG       := P_REQ_MSG;
+      -- 4 填充接口日志字段
+      P_LOG_REC.STATUS        := 'R';
+      -- 5 填充接口日志字段
+      P_LOG_REC.SOURCE_CODE   := P_SOURCE_CODE;
+      -- 6 填充接口日志字段
+      P_LOG_REC.REQUEST_ID    := G_REQUEST_ID;
+      -- 7 写入接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'INSERT');
+   END INIT_LOG_REC;
+
+   /*===============================================================
+     Program Name:   HANDLE_SUCCESS
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   成功结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_DATA     -- 返回数据
+     Return      :   无
+     Description :
+                   统一回写成功日志，更新 CUX_ERP_2_HEC_LOG 表状态为成功。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_SUCCESS(P_LOG_REC     IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                            P_RETURN_DATA IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := P_RETURN_DATA;
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS  := FND_API.G_RET_STS_SUCCESS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := NULL;
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_SUCCESS;
+
+   /*===============================================================
+     Program Name:   HANDLE_EXCEPTION
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   异常结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_STATUS   -- 返回状态
+                   in     P_RETURN_MESG     -- 返回消息
+     Return      :   无
+     Description :
+                   统一处理异常日志，更新 CUX_ERP_2_HEC_LOG 表状态和错误信息。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_EXCEPTION(P_LOG_REC       IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                              P_RETURN_STATUS IN VARCHAR2,
+                              P_RETURN_MESG   IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := '{"RETURN_STATUS":"' || REPLACE(REPLACE(P_RETURN_STATUS, CHR(10), ''), CHR(13), '') ||
+                           '","RETURN_DATA":"' || REPLACE(REPLACE(P_RETURN_MESG, CHR(10), ''), CHR(13), '') || '"}';
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS := P_RETURN_STATUS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := SUBSTR(P_RETURN_MESG, 1, 2000);
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_EXCEPTION;
+
+   /*===============================================================
+   *    Program Name:   SYNC_PAYMENT_CONFIRM
+   *    Author      :   vinsion
+   *    Date        :   2026-05-21
+   *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-21   vinsion     Creation
+   *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
+     ===============================================================*/
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
+                                  RETCODE OUT NOCOPY VARCHAR2) IS
+      -- vinsion@2026-05-21 新增：付款确认回传HEC主方法
+      L_API_NAME CONSTANT VARCHAR2(30) := 'SYNC_PAYMENT_CONFIRM';
+      -- vinsion@2026-05-22 协议改为 HTTP
+      L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm';
+
+      -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
+      -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
+      CURSOR CUR_PAYMENT_CONFIRM IS
+         SELECT BUSINESS_CODE, EMPLOYEE_ID, DOCUMENT_COMPANY_CODE, PAYMENT_TIME
+           FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
+                        PF.ATTRIBUTE2 EMPLOYEE_ID,
+                        HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
+                        TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
+                   FROM AP_INVOICES_ALL AI,
+                        AP_PAYMENT_SCHEDULES_ALL APS,
+                        AP_INVOICE_PAYMENTS_ALL AIP,
+                        AP_CHECKS_ALL AC,
+                        HR_OPERATING_UNITS HOU,
+                        FND_USER FU,
+                        PER_ALL_PEOPLE_F PF,
+                        CUX_PAYMENT_SCHEDULES CPS
+                  WHERE 1 = 1
+                    AND AI.INVOICE_ID = APS.INVOICE_ID
+                    AND AI.INVOICE_ID = AIP.INVOICE_ID
+                    AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
+                    AND AIP.CHECK_ID = AC.CHECK_ID
+                    AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
+                    AND AI.ORG_ID = HOU.ORGANIZATION_ID
+                    AND APS.CREATED_BY = FU.USER_ID
+                    AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
+                    AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
+                    AND APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)
+                    AND EXISTS (
+                        SELECT 1
+                          FROM CUX_PAYMENT_SCHEDULES CPS2
+                         WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
+                           AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
+                    )
+                  GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
+                           PF.ATTRIBUTE2,
+                           HOU.SHORT_CODE,
+                           AI.INVOICE_DATE
+                 HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
+                  ORDER BY MAX(AC.CHECK_DATE) DESC)
+          WHERE ROWNUM <= 5;
+
+      L_JSON_BODY     CLOB;
+      L_RETURN_STATUS VARCHAR2(10);
+      L_RETURN_MSG    VARCHAR2(32767);
+      L_RECORD_COUNT  NUMBER := 0;
+      -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG CUX_ERP_2_HEC_LOG%ROWTYPE;
+   BEGIN
+      -- 2. 初始化返回值
+      ERRBUF  := NULL;
+      RETCODE := '0';
+
+      -- 2.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => NULL,
+                   P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      -- 3. 拼接JSON数组请求体
+      L_JSON_BODY := '[';
+
+      FOR REC IN CUR_PAYMENT_CONFIRM LOOP
+         L_RECORD_COUNT := L_RECORD_COUNT + 1;
+
+         -- 3.1 多条记录之间添加逗号分隔
+         IF L_RECORD_COUNT > 1 THEN
+            L_JSON_BODY := L_JSON_BODY || ',';
+         END IF;
+
+         -- 3.2 拼接单条JSON对象，字段值中的双引号需转义避免破坏JSON结构
+         L_JSON_BODY := L_JSON_BODY || '{' ||
+            '"businessCode":"' || REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+            '"comment":"",' ||
+            '"corporateFlag":true,' ||
+            '"createPaymentJournal":true,' ||
+            '"documentCompanyCode":"' || REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+            '"employeeID":"' || REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+            '"orderType":0,' ||
+            '"payAccountNumber":"",' ||
+            '"payCompanyCode":"",' ||
+            '"paymentTime":"' || NVL(REC.PAYMENT_TIME, '') || '"' ||
+            '}';
+      END LOOP;
+
+      L_JSON_BODY := L_JSON_BODY || ']';
+
+      -- 4. 判断是否有数据需要推送
+      IF L_RECORD_COUNT = 0 THEN
+         ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
+         -- 4.1 无数据时更新日志为成功
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => ERRBUF);
+         RETURN;
+      END IF;
+
+      -- vinsion@2026-05-22 推送前将请求报文回写日志表
+      UPDATE CUX_ERP_2_HEC_LOG
+         SET REQ_MSG = L_JSON_BODY
+       WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
+
+      -- 5. 调用HTTP POST接口推送JSON数据
+      -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
+      -- 5.1 设置 HTTP 传输超时 60 秒，避免网络不通时无限挂起导致日志无法闭环
+      UTL_HTTP.SET_TRANSFER_TIMEOUT(60);
+
+      BEGIN
+         CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
+                                           P_JSON_PARAMS   => L_JSON_BODY,
+                                           X_RETURN_STATUS => L_RETURN_STATUS,
+                                           X_RETURN_MSG    => L_RETURN_MSG);
+      EXCEPTION
+         WHEN UTL_HTTP.REQUEST_FAILED THEN
+            L_RETURN_STATUS := 'E';
+            L_RETURN_MSG    := 'HTTP请求失败：' || SQLERRM;
+         WHEN UTL_HTTP.TOO_MANY_REQUESTS THEN
+            L_RETURN_STATUS := 'E';
+            L_RETURN_MSG    := 'HTTP请求过多：' || SQLERRM;
+         WHEN OTHERS THEN
+            L_RETURN_STATUS := 'E';
+            L_RETURN_MSG    := 'HTTP调用异常：' || SQLERRM;
+      END;
+
+      -- 6. 根据接口返回状态处理结果
+      IF L_RETURN_STATUS = 'S' THEN
+         ERRBUF  := L_API_NAME || ' 推送成功，记录数=' || L_RECORD_COUNT || '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+         RETCODE := '0';
+         -- 6.1 推送成功时更新日志
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => ERRBUF);
+      ELSE
+         -- vinsion@2026-05-22 推送失败时将请求报文和错误响应合并记录到 REQ_MSG（CLOB 不受长度限制）
+         UPDATE CUX_ERP_2_HEC_LOG
+            SET REQ_MSG = '【请求报文】' || CHR(10) || L_JSON_BODY || CHR(10) ||
+                          '【HTTP返回状态】' || L_RETURN_STATUS || CHR(10) ||
+                          '【错误响应】' || CHR(10) || NVL(L_RETURN_MSG, '<HTTP接口未返回错误详情>')
+          WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
+
+         ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT ||
+                    '，HTTP返回状态=' || L_RETURN_STATUS ||
+                    '，错误消息=' || NVL(SUBSTR(L_RETURN_MSG, 1, 1000), '<HTTP接口未返回错误详情>');
+         RETCODE := '2';
+         -- 6.2 推送失败时更新日志
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
+                          P_RETURN_MESG   => ERRBUF);
+      END IF;
+
+   -- 7. 异常分支统一记录错误并回写状态，避免失败原因丢失
+   EXCEPTION
+      WHEN OTHERS THEN
+         ERRBUF  := L_API_NAME || ' 异常：' || SQLCODE || '-' || SQLERRM;
+         RETCODE := '2';
+         -- 7.1 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
+                          P_RETURN_MESG   => ERRBUF);
+   END SYNC_PAYMENT_CONFIRM;
+
 END CUX_PROCESS_DOC_HEC_PCK;
 /

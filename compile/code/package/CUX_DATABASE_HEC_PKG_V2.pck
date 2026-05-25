@@ -1,5 +1,5 @@
-CREATE OR REPLACE
-PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
+
+  CREATE OR REPLACE PACKAGE "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
 
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
@@ -28,11 +28,9 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   去掉换行符
      Parameters  :
                    in   P_VARCHAR           -- 输入字符串
-
      Return     :   VARCHAR2               -- 去掉换行符后的字符串
      Description:
                    统一去掉回车和换行，避免日志和返回报文出现多行文本。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -48,11 +46,9 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
      Parameters  :
                    in   P_START_DATE        -- 启用开始日期
                    in   P_END_DATE          -- 启用结束日期
-
      Return     :   VARCHAR2               -- Y/N
      Description:
                    根据开始和结束日期统一判断当前记录是否启用。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -70,7 +66,6 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                               - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的成本中心数据
@@ -82,17 +77,37 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               CUSTOMFORMVALUES, ISQUERYSUBDIVISION,
                                               COSTCENTERITEMPOSITIONLIST, COMMONCHILD,
                                               PRIMARYCOMPANYCODE, COVERMODE, REMARK
-
      Description:
                    从档案库表 FND_FLEX_VALUES 查询成本中心信息，
                    根据 LAST_UPDATE_DATE 过滤，分批组装 JSON 返回。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    ECHIZEN          Creation
    ===============================================================*/
    FUNCTION GET_COST_CENTER(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+
+   /*===============================================================
+     Program Name:   GET_COST_CENTER_BY_CODE
+     Author      :   vinsion
+     Created     :   2026-05-14
+     Purpose     :   获取成本中心信息-根据成本中心编码
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 请求报文，包含以下字段：
+                                              - P_CENTER_CODE: 成本中心编码数组，例如 ["1000250","1000251"]
+                                                               传空数组或null时默认查全部数据
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+     Description:
+                   从档案库表 FND_FLEX_VALUES 查询成本中心信息，
+                   当 P_CENTER_CODE 数组有值时按编码过滤，未传或传空时返回全量数据。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-14    vinsion          Creation
+     V2.0      2026-05-15    vinsion          P_CENTER_CODE改为数组格式，传空默认查全部
+     V3.0      2026-05-15    echizen_hua      调整为静态游标结构并统一返回格式
+   ===============================================================*/
+   FUNCTION GET_COST_CENTER_BY_CODE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
    /*===============================================================
      Program Name:   GET_BACKUP_SEGMENT
@@ -103,7 +118,6 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                               - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的备用段数据
@@ -115,11 +129,9 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               CUSTOMFORMVALUES, ISQUERYSUBDIVISION,
                                               COSTCENTERITEMPOSITIONLIST, COMMONCHILD,
                                               PRIMARYCOMPANYCODE, COVERMODE, REMARK
-
      Description:
                    从档案库表 FND_FLEX_VALUES 查询备用段信息，
                    根据 LAST_UPDATE_DATE 过滤，分批组装 JSON 返回。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -136,7 +148,6 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                               - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的产品线数据
@@ -148,11 +159,9 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               CUSTOMFORMVALUES, ISQUERYSUBDIVISION,
                                               COSTCENTERITEMPOSITIONLIST, COMMONCHILD,
                                               PRIMARYCOMPANYCODE, COVERMODE, REMARK
-
      Description:
                    从档案库表 FND_FLEX_VALUES 查询产品线信息，
                    根据 LAST_UPDATE_DATE 过滤，分批组装 JSON 返回。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -167,9 +176,9 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取供应商及银行信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
-                                              - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
-                                                                默认为1990-01-01 00:00:00
-
+                                             - operateDate: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
+                                                            默认为1990-01-01 00:00:00
+                                             - vendorNumbers: 供应商编码数组，不传时查询全部增量供应商
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的供应商数据
@@ -181,15 +190,20 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               contact, contactPhone,
                                               contactMail, fax, address,
                                               notes, bankAccounts
-
      Description:
                    基于供应商主信息游标和银行信息游标拼装供应商报文，
-                   根据 P_OPERATE_DATE 做增量过滤并返回嵌套银行账户数组。
-
+                   根据 operateDate 做增量过滤，可按 vendorNumbers 限定供应商编码，
+                   并返回嵌套银行账户数组。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
+     V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
+     V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
+     V1.4      2026-05-21    echizen_hua      增加 vendorNumbers 数组过滤供应商编码。
+     V1.5      2026-05-21    echizen_hua      供应商银行记录仅保留有效付款工具分配。
+     V1.6      2026-05-21    echizen_hua      仅同步在系统上线日(2026-01-01)仍处于有效期内的供应商主信息。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -202,7 +216,6 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                               - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的供应商地点层数据
@@ -214,15 +227,14 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               status, payCodeComb,
                                               prepayCodeComb, apCodeComb,
                                               phone, emailAddress
-
      Description:
                    根据供应商、供应商地点、组织和科目组合信息查询供应商地点层数据，
                    并按 P_OPERATE_DATE 做增量过滤返回 JSON 数组。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
+     V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -235,7 +247,6 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                               - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的公司数据
@@ -247,15 +258,15 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               customFormValues,
                                               functionalCurrencyCode,
                                               language, remark
-
      Description:
                    根据公司编码值集、经营组织和账套币种信息拼装公司报文，
                    并按 P_OPERATE_DATE 做增量过滤返回 JSON 数组。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
+     V1.2      2026-05-21    echizen_hua      法人实体改用经营组织默认法人上下文关联。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -268,7 +279,6 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                               - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的汇率数据
@@ -276,11 +286,9 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               baseCurrencyCode,
                                               currencyCode, rate,
                                               applyDate, setOfBooksCode
-
      Description:
                    根据 GL_DAILY_RATES_V 查询有效企业汇率，
                    按 P_OPERATE_DATE 做增量过滤并返回 JSON 数组。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -297,7 +305,6 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                               - P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
                                             - RETURN_DATA: JSON格式的科目数据
@@ -312,11 +319,9 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
                                               auxiliaryAccount02,
                                               summaryFlag,
                                               enabled
-
      Description:
                    根据 ALPHA_GL_ACC 值集和科目类型值列表查询科目信息，
                    并按 P_OPERATE_DATE 做增量过滤返回 JSON 数组。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -324,11 +329,29 @@ PACKAGE CUX_DATABASE_HEC_PKG_V2 IS
    ===============================================================*/
    FUNCTION GET_ACCOUNT_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
+   /*===============================================================
+     Program Name:   GET_BAL_JE_LINES
+     Author      :   vinsion
+     Created     :   2026-05-19
+     Purpose     :   获取日记账分录明细行
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 格式请求数据
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含日记账分录明细数据
+     Description:
+                   查询 CUX_GL_BAL_JE_LINES_V 视图，关联科目组合及各段描述值集。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-19    vinsion          Creation
+   ===============================================================*/
+   FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
 /
 
-CREATE OR REPLACE
-PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
+
+
+  CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_DATABASE_HEC_PKG_V2" IS
+
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
                             AllRights Reserved
@@ -348,13 +371,11 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
    *     V4.0     2026-04-17    echizen           draft: join optimization,
    *                                               chunk fetch, JSON escape, common helpers
    *===============================================================*/
-
-   /* v4.0 2026-04-18 修改说明
-   包级常量集中管理默认日期、批量提取上限、缓冲区阈值和日志频率，
-   后续调优时只需要收敛修改这一处。 */
-   G_PKG_NAME CONSTANT VARCHAR2(30) := 'CUX_DATABASE_HEC_PKG';
+   G_PKG_NAME CONSTANT VARCHAR2(30) := 'CUX_DATABASE_HEC_PKG_V2';
    G_REQUEST_ID NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    G_DEFAULT_OPERATE_DATE CONSTANT DATE := DATE '1990-01-01';
+   -- 系统上线日：供应商主信息有效日期需覆盖该日期才同步到费控
+   G_GO_LIVE_DATE         CONSTANT DATE := DATE '2026-05-22';
    G_FETCH_LIMIT          CONSTANT PLS_INTEGER := 200;
    --G_BUFFER_LIMIT         CONSTANT PLS_INTEGER := 28000;
    G_LOG_INTERVAL CONSTANT PLS_INTEGER := 200;
@@ -366,21 +387,20 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   去掉换行符
      Parameters  :
                    in   P_VARCHAR           -- 输入字符串
-
      Return     :   VARCHAR2               -- 去掉换行符后的字符串
      Description:
                    统一去掉回车和换行，避免日志和返回报文出现多行文本。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    echizen          Creation
    ===============================================================*/
    FUNCTION REPLACE_LINE_FEED(P_VARCHAR IN VARCHAR2) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
    BEGIN
-      /* v4.0 2026-04-18 修改说明
-      日志表错误信息和返回报文都可能走单行展示，
-      这里统一清洗换行，避免下游展示错位。 */
+
+      -- 2 返回处理结果
       RETURN REPLACE(REPLACE(P_VARCHAR, CHR(10), ''), CHR(13), '');
    END REPLACE_LINE_FEED;
 
@@ -391,24 +411,23 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   JSON 特殊字符转义
      Parameters  :
                    in   P_TEXT              -- 原始文本
-
      Return     :   VARCHAR2               -- 可安全放入 JSON 字符串的文本
      Description:
                    统一处理反斜杠、双引号、TAB、回车换行，避免拼接出的 JSON 非法。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    echizen          Creation
    ===============================================================*/
    FUNCTION ESCAPE_JSON_TEXT(P_TEXT IN VARCHAR2) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
    BEGIN
-      /* v4.0 2026-04-17 修改说明
-      统一处理手工拼接 JSON 时最容易出问题的特殊字符，
-      避免双引号、反斜杠和制表符导致返回报文非法。 */
-      RETURN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(NVL(P_TEXT, ''), '\\', '\\\\'), '"', '\\"'),
+
+      -- 2 返回处理结果
+      RETURN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(NVL(P_TEXT, ''), '\', '\\'), '"', '\"'),
                                      CHR(9),
-                                     '\\t'),
+                                     '\t'),
                              CHR(10),
                              ''),
                      CHR(13),
@@ -422,26 +441,28 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   将文本转换为 JSON 字符串或 null
      Parameters  :
                    in   P_VALUE             -- 原始文本
-
      Return     :   VARCHAR2               -- JSON 字符串片段
      Description:
                    当输入为空时返回 JSON null，
                    否则返回完成转义并带双引号的 JSON 字符串。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    echizen          Creation
    ===============================================================*/
    FUNCTION JSON_STRING_OR_NULL(P_VALUE IN VARCHAR2) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
    BEGIN
-      /* v4.1 2026-04-21 修改说明
-      统一处理手工拼接 JSON 时的字符串/null 输出语义，
-      避免各业务接口重复判断空值和转义逻辑。 */
+
+      -- 2 判断当前业务条件
       IF P_VALUE IS NULL THEN
+
+         -- 3 返回处理结果
          RETURN 'null';
       END IF;
 
+      -- 4 返回处理结果
       RETURN '"' || ESCAPE_JSON_TEXT(P_VALUE) || '"';
    END JSON_STRING_OR_NULL;
 
@@ -452,35 +473,41 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   解析请求中的操作日期
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   DATE                   -- 解析后的操作日期
      Description:
-                   从请求 JSON 中读取 P_OPERATE_DATE，未传时使用默认日期。
-
+                   从请求 JSON 中读取 operateDate，兼容旧字段 P_OPERATE_DATE，未传时使用默认日期。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    echizen          Creation
+     V1.1      2026-05-21    echizen_hua      增加 operateDate 入参兼容。
    ===============================================================*/
    FUNCTION GET_OPERATE_DATE(P_REQUEST_DATA IN CLOB) RETURN DATE IS
       L_JSON_DATA         JSON;
       L_OPERATE_DATE_TEXT VARCHAR2(50);
+
+      -- 1 开始主流程
    BEGIN
       L_JSON_DATA         := JSON(P_REQUEST_DATA);
-      L_OPERATE_DATE_TEXT := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_OPERATE_DATE');
-
+      -- 1.1 优先解析新入参 operateDate，兼容旧字段 P_OPERATE_DATE
+      L_OPERATE_DATE_TEXT := JSON_EXT.GET_STRING(L_JSON_DATA, 'operateDate');
+      IF L_OPERATE_DATE_TEXT IS NULL THEN
+         L_OPERATE_DATE_TEXT := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_OPERATE_DATE');
+      END IF;
       IF L_OPERATE_DATE_TEXT IS NULL THEN
          RETURN G_DEFAULT_OPERATE_DATE;
       END IF;
-
       RETURN TO_DATE(L_OPERATE_DATE_TEXT, 'YYYY-MM-DD HH24:MI:SS');
+
+      -- 2 进入异常处理流程
    EXCEPTION
       WHEN OTHERS THEN
-         /* v4.0 2026-04-17 修改说明
-         日期格式错误时返回明确业务提示，其余异常继续抛出，
-         避免把 JSON 结构问题和日期格式问题混在一起。 */
+
+         -- 3 判断当前业务条件
          IF SQLCODE IN (-1841, -1843, -1858, -1861) THEN
-            RAISE_APPLICATION_ERROR(-20001, 'P_OPERATE_DATE格式错误，要求YYYY-MM-DD HH24:MI:SS');
+
+            -- 4 返回业务校验错误
+            RAISE_APPLICATION_ERROR(-20001, 'operateDate格式错误，要求YYYY-MM-DD HH24:MI:SS');
          END IF;
          RAISE;
    END GET_OPERATE_DATE;
@@ -493,11 +520,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Parameters  :
                    in   P_START_DATE        -- 启用开始日期
                    in   P_END_DATE          -- 启用结束日期
-
      Return     :   VARCHAR2               -- Y/N
      Description:
                    根据开始和结束日期统一判断当前记录是否启用。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -505,14 +530,17 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
    ===============================================================*/
    FUNCTION GET_ENABLED_FLAG(P_START_DATE IN DATE,
                              P_END_DATE   IN DATE) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
    BEGIN
-      /* v4.0 2026-04-18 修改说明
-      启用判断逻辑集中到公共函数，避免两个接口各自维护时间边界规则。 */
       IF NVL(P_START_DATE, TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
          NVL(P_END_DATE, TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
+
+         -- 2 返回处理结果
          RETURN 'Y';
       END IF;
 
+      -- 3 返回处理结果
       RETURN 'N';
    END GET_ENABLED_FLAG;
 
@@ -523,18 +551,20 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   统一构建异常信息
      Parameters  :
                    in   P_API_NAME          -- 接口名称
-
      Return     :   VARCHAR2               -- 统一异常文本
      Description:
                    拼接包名、接口名、SQLERRM 和错误堆栈，便于统一排查。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    echizen          Creation
    ===============================================================*/
    FUNCTION BUILD_ERROR_MSG(P_API_NAME IN VARCHAR2) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
    BEGIN
+
+      -- 2 返回处理结果
       RETURN G_PKG_NAME || '.' || P_API_NAME || ' ERP-ERROR SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
    END BUILD_ERROR_MSG;
 
@@ -548,11 +578,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_REQ_MSG           -- 请求报文
                    in   P_SOURCE_CODE       -- 来源编码
                    out  P_LOG_REC           -- 日志记录
-
      Return     :   无
      Description:
                    统一初始化日志记录并插入日志表，减少主流程重复代码。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -562,17 +590,29 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                           P_REQ_MSG     IN CLOB,
                           P_SOURCE_CODE IN VARCHAR2,
                           P_LOG_REC     OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE) IS
-   BEGIN
-      /* v4.0 2026-04-18 修改说明
-      每个接口进入主流程前先落一笔请求日志，
-      保证后面无论成功还是异常都能基于同一条日志做更新闭环。 */
-      P_LOG_REC.PACKAGE_NAME  := G_PKG_NAME;
-      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
-      P_LOG_REC.REQ_MSG       := P_REQ_MSG;
-      P_LOG_REC.STATUS        := 'R';
-      P_LOG_REC.SOURCE_CODE   := P_SOURCE_CODE;
-      P_LOG_REC.REQUEST_ID    := G_REQUEST_ID;
 
+      -- 1 开始主流程
+   BEGIN
+
+      -- 2 填充接口日志字段
+      P_LOG_REC.PACKAGE_NAME := G_PKG_NAME;
+
+      -- 3 填充接口日志字段
+      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
+
+      -- 4 填充接口日志字段
+      P_LOG_REC.REQ_MSG := P_REQ_MSG;
+
+      -- 5 填充接口日志字段
+      P_LOG_REC.STATUS := 'R';
+
+      -- 6 填充接口日志字段
+      P_LOG_REC.SOURCE_CODE := P_SOURCE_CODE;
+
+      -- 7 填充接口日志字段
+      P_LOG_REC.REQUEST_ID := G_REQUEST_ID;
+
+      -- 8 写入或更新接口日志
       CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
                                           P_OPERATE_CODE      => 'INSERT');
    END INIT_LOG_REC;
@@ -586,11 +626,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                    in out P_LOG_REC         -- 日志记录
                    in     P_RETURN_DATA     -- 返回数据
                    in out P_RESULT_TBL      -- 返回结果表
-
      Return     :   无
      Description:
                    统一回写成功日志和标准返回结构，保证成功路径闭环一致。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -599,17 +637,24 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
    PROCEDURE HANDLE_SUCCESS(P_LOG_REC     IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
                             P_RETURN_DATA IN CLOB,
                             P_RESULT_TBL  IN OUT NOCOPY CUX_REQUEST_RES_TBL) IS
+
+      -- 2 开始主流程
    BEGIN
-      /* v4.0 2026-04-18 修改说明
-      成功路径统一更新日志状态并组装标准返回结构，
-      避免每个业务函数单独维护成功收口逻辑。 */
+
+      -- 3 填充接口日志字段
       P_LOG_REC.RET_MSG := P_RETURN_DATA;
-      P_LOG_REC.STATUS  := FND_API.G_RET_STS_SUCCESS;
+
+      -- 4 填充接口日志字段
+      P_LOG_REC.STATUS := FND_API.G_RET_STS_SUCCESS;
+
+      -- 5 填充接口日志字段
       P_LOG_REC.ERR_MSG := NULL;
 
+      -- 6 写入或更新接口日志
       CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
                                           P_OPERATE_CODE      => 'UPDATE');
 
+      -- 7 组装标准返回结果
       P_RESULT_TBL(1) := CUX_REQUEST_RES_TYPE(RETURN_STATUS => FND_API.G_RET_STS_SUCCESS,
                                               RETURN_DATA   => P_RETURN_DATA);
    END HANDLE_SUCCESS;
@@ -624,11 +669,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                    in     P_RETURN_STATUS   -- 返回状态
                    in     P_RETURN_MESG     -- 返回消息
                    in out P_RESULT_TBL      -- 返回结果表
-
      Return     :   无
      Description:
                    统一处理异常日志和标准返回结构，保证异常路径闭环一致。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -638,18 +681,25 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                               P_RETURN_STATUS IN VARCHAR2,
                               P_RETURN_MESG   IN VARCHAR2,
                               P_RESULT_TBL    IN OUT NOCOPY CUX_REQUEST_RES_TBL) IS
+
+      -- 2 开始主流程
    BEGIN
-      /* v4.0 2026-04-18 修改说明
-      异常路径统一把返回状态、错误信息和日志更新收敛到这里，
-      保证所有异常出口返回格式一致。 */
+
+      -- 3 填充接口日志字段
       P_LOG_REC.RET_MSG := '{"RETURN_STATUS":"' || ESCAPE_JSON_TEXT(P_RETURN_STATUS) ||
                            '","RETURN_DATA":"' || ESCAPE_JSON_TEXT(P_RETURN_MESG) || '"}';
-      P_LOG_REC.STATUS  := P_RETURN_STATUS;
+
+      -- 4 填充接口日志字段
+      P_LOG_REC.STATUS := P_RETURN_STATUS;
+
+      -- 5 填充接口日志字段
       P_LOG_REC.ERR_MSG := SUBSTR(P_RETURN_MESG, 1, 2000);
 
+      -- 6 写入或更新接口日志
       CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
                                           P_OPERATE_CODE      => 'UPDATE');
 
+      -- 7 组装标准返回结果
       P_RESULT_TBL(1) := CUX_REQUEST_RES_TYPE(RETURN_STATUS => P_RETURN_STATUS,
                                               RETURN_DATA   => REPLACE_LINE_FEED(P_RETURN_MESG));
    END HANDLE_EXCEPTION;
@@ -662,11 +712,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Parameters  :
                    in out P_TARGET_CLOB     -- 目标 CLOB
                    in out P_BUFFER          -- 文本缓冲区
-
      Return     :   无
      Description:
                    将 VARCHAR2 缓冲区一次性刷入 CLOB，减少频繁 LOB APPEND 开销。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -674,10 +722,12 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
    ===============================================================*/
    PROCEDURE APPEND_BUFFER(P_TARGET_CLOB IN OUT NOCOPY CLOB,
                            P_BUFFER      IN OUT NOCOPY VARCHAR2) IS
+
+      -- 1 开始主流程
    BEGIN
+
+      -- 2 判断当前业务条件
       IF P_BUFFER IS NOT NULL THEN
-         /* v4.0 2026-04-17 修改说明
-         达到阈值后统一刷入 CLOB，减少高频 LOB 写入带来的性能损耗。 */
          DBMS_LOB.WRITEAPPEND(P_TARGET_CLOB, LENGTH(P_BUFFER), P_BUFFER);
          P_BUFFER := NULL;
       END IF;
@@ -720,13 +770,11 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                    in   P_VALUE_ATTRIBUTE14   -- 字段值14
                    in   P_KEY_ATTRIBUTE15     -- 字段名15
                    in   P_VALUE_ATTRIBUTE15   -- 字段值15
-
      Return     :   VARCHAR2                -- 单条 JSON 对象文本
      Description:
                    通过 15 对通用 key/value 参数拼装 JSON，
                    空 key 默认跳过，值只保留字符串和 null 两种颗粒度。
                    游标和程序无法直接获取的字段统一返回 null，不再填充默认值。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -768,18 +816,21 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                            P_VALUE_ATTRIBUTE15 IN VARCHAR2 DEFAULT NULL)
       RETURN VARCHAR2 IS
       L_JSON_TEXT VARCHAR2(32767);
-
       PROCEDURE APPEND_JSON_PAIR(P_KEY   IN VARCHAR2,
                                  P_VALUE IN VARCHAR2) IS
+
+         -- 1 开始主流程
       BEGIN
+
+         -- 2 判断当前业务条件
          IF P_KEY IS NOT NULL THEN
+
+            -- 3 判断当前业务条件
             IF L_JSON_TEXT <> '{' THEN
                L_JSON_TEXT := L_JSON_TEXT || ',';
             END IF;
 
-            /* v4.0 2026-04-19 修改说明
-            通用模版方法只保留字符串和 null 两种输出类型，
-            避免在这里继续承担布尔、数组、对象等多类型判断。 */
+            -- 4 判断当前业务条件
             IF P_VALUE IS NULL THEN
                L_JSON_TEXT := L_JSON_TEXT || '"' || ESCAPE_JSON_TEXT(P_KEY) || '":null';
             ELSE
@@ -788,11 +839,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
             END IF;
          END IF;
       END APPEND_JSON_PAIR;
+
+      -- 5 开始主流程
    BEGIN
-      /* v4.0 2026-04-19 修改说明
-      当前先保留 template code 这个抓手，后续如果整段 JSON 结构真的不同，
-      只需要在这里加新的模版分支；同一结构下直接传不同 key/value 即可。
-      当前 value 只按字符串或 null 处理。 */
       CASE P_TEMPLATE_CODE
          WHEN 'COMMON_ARCHIVE' THEN
             L_JSON_TEXT := '{';
@@ -812,8 +861,12 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
             APPEND_JSON_PAIR(P_KEY_ATTRIBUTE14, P_VALUE_ATTRIBUTE14);
             APPEND_JSON_PAIR(P_KEY_ATTRIBUTE15, P_VALUE_ATTRIBUTE15);
             L_JSON_TEXT := L_JSON_TEXT || '}';
+
+            -- 6 返回处理结果
             RETURN L_JSON_TEXT;
          ELSE
+
+            -- 7 返回业务校验错误
             RAISE_APPLICATION_ERROR(-20002, '不支持的模版编码:' || P_TEMPLATE_CODE);
       END CASE;
    END BUILD_ARCHIVE_JSON_BY_TEMPLATE;
@@ -825,12 +878,10 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取成本中心信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    使用 ANSI JOIN 消除逐行子查询，按批次提取并分段拼接 JSON，
                    兼顾性能、稳定性和可维护性。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -850,9 +901,257 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_IS_FIRST_RECORD      BOOLEAN := TRUE;
 
       CURSOR CUR_COST_CENTER(I_OPERATE_DATE IN DATE) IS
-      /* v4.2 2026-04-24 修改说明
-                                                                                    成本中心游标补充是否父级和费用属性两个扩展字段，
-                                                                                    customFormValues 后续按对象数组输出。 */
+         SELECT 'costCenter' ITEM_TYPE,
+                B.FLEX_VALUE CODE,
+                T.DESCRIPTION NAME,
+                --PC.PARENT_FLEX_VALUE PARENT_CODE,
+                NULL PARENT_CODE,
+                B.START_DATE_ACTIVE,
+                B.END_DATE_ACTIVE,
+                B.SUMMARY_FLAG IFPARENTFLAG,
+                FFV.FLEX_VALUE EXPENSEPROPERTY
+         --FFV.DESCRIPTION EXPENSEPROPERTY
+           FROM FND_FLEX_VALUES B
+           JOIN FND_FLEX_VALUES_TL T
+             ON T.FLEX_VALUE_ID = B.FLEX_VALUE_ID
+           JOIN APPS.FND_FLEX_VALUE_SETS FVS
+             ON FVS.FLEX_VALUE_SET_ID = B.FLEX_VALUE_SET_ID
+           LEFT JOIN (SELECT FLEX_VALUE,
+                             MIN(PARENT_FLEX_VALUE) PARENT_FLEX_VALUE
+                        FROM FND_FLEX_VALUE_CHILDREN_V
+                       GROUP BY FLEX_VALUE) PC
+             ON PC.FLEX_VALUE = B.FLEX_VALUE
+           LEFT JOIN FND_FLEX_VALUES_VL FFV
+             ON FFV.FLEX_VALUE_SET_ID = 1018700
+            AND FFV.FLEX_VALUE = B.ATTRIBUTE3
+          WHERE FVS.FLEX_VALUE_SET_NAME = 'ALPHA_GL_DIV'
+            AND NVL(B.SUMMARY_FLAG,'N') = 'N'
+            AND T.LANGUAGE = 'ZHS'
+               --AND B.FLEX_VALUE IN ('100101', '570102', '200245')
+            --AND T.DESCRIPTION NOT LIKE '%失效%'
+            --AND T.DESCRIPTION IS NOT NULL
+            AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
+         --AND ROWNUM <= 10
+          ORDER BY B.FLEX_VALUE;
+
+      TYPE T_COST_CENTER_TAB IS TABLE OF CUR_COST_CENTER%ROWTYPE INDEX BY PLS_INTEGER;
+      L_COST_CENTER_TAB T_COST_CENTER_TAB;
+
+      -- 1 开始主流程
+   BEGIN
+      L_CUX_REQUEST_RES_TBL.EXTEND;
+
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
+
+      -- 3 初始化接口调用日志
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'GET_COST_CENTER',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      -- 4 校验请求报文为空
+      IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      -- 9 解析增量同步时间
+      L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
+                                TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+
+      -- 11 创建返回数据临时CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      OPEN CUR_COST_CENTER(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
+      LOOP
+
+         -- 14 批量读取游标数据
+         FETCH CUR_COST_CENTER BULK COLLECT
+            INTO L_COST_CENTER_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
+         EXIT WHEN L_COST_CENTER_TAB.COUNT = 0;
+
+         -- 16 逐条处理当前批次记录
+         FOR I IN 1 .. L_COST_CENTER_TAB.COUNT
+         LOOP
+
+            -- 18 清空当前JSON缓冲
+            L_JSON_BUFFER := NULL;
+
+            -- 19 控制JSON数组分隔符
+            IF L_IS_FIRST_RECORD THEN
+               L_IS_FIRST_RECORD := FALSE;
+            ELSE
+
+               -- 20 设置JSON输出缓冲
+               L_JSON_BUFFER := L_JSON_BUFFER || ',';
+            END IF;
+
+            -- 21 拼装扩展字段JSON数组
+            L_COST_CENTER_CFV_JSON := '[' || '{"fieldCode":"IFPARENTFLAG","value":' ||
+                                      JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).IFPARENTFLAG) || '},' ||
+                                      '{"fieldCode":"EXPENSEPROPERTY","value":' ||
+                                      JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).EXPENSEPROPERTY) || '}' || ']';
+
+            -- 22 设置JSON输出缓冲
+            L_JSON_BUFFER := L_JSON_BUFFER || '{' || '"costCenterCode":' ||
+                             JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).ITEM_TYPE) || ',"name":' ||
+                             JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).NAME) || ',"code":' ||
+                             JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).CODE) ||
+                             ',"parentCostCenterItemCode":' ||
+                             JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).PARENT_CODE) ||
+                             ',"sequenceNumber":null' || ',"managerEmployeeId":null' ||
+                             ',"setOfBooksCode":null' || ',"enabled":' || CASE
+                                WHEN GET_ENABLED_FLAG(P_START_DATE => L_COST_CENTER_TAB(I).START_DATE_ACTIVE,
+                                                      P_END_DATE   => L_COST_CENTER_TAB(I).END_DATE_ACTIVE) = 'Y' THEN
+                                 'true'
+                                ELSE
+                                 'false'
+                             END || ',"publicV2":true' || ',"allTenant":true' || ',"companyCodes":null' ||
+                             ',"primaryDepartment":null' || ',"secondaryDepartment":null' ||
+                             ',"relevance":null' || ',"customFormValues":' || L_COST_CENTER_CFV_JSON ||
+                             ',"isQuerySubdivision":null' || ',"costCenterItemPositionList":null' ||
+                             ',"commonChild":null' || ',"primaryCompanyCode":null' || ',"coverMode":null' ||
+                             ',"remark":null' || '}';
+
+            -- 23 累计处理记录数量
+            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 24 写入JSON缓冲内容
+            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
+
+            -- 25 按间隔输出处理进度
+            IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 26 记录处理节点日志
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
+                                         L_TOTAL_COUNT || ' 条成本中心记录');
+            END IF;
+         END LOOP;
+      END LOOP;
+
+      -- 27 关闭业务数据游标
+      CLOSE CUR_COST_CENTER;
+
+      -- 28 写入JSON数组结束标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
+
+      -- 29 统一回写成功结果
+      HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                     P_RETURN_DATA => L_RETURN_INFO_CLOB,
+                     P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
+
+      -- 31 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 32 返回处理结果
+      RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 33 进入异常处理流程
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 34 异常时检查游标状态
+         IF CUR_COST_CENTER%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
+            CLOSE CUR_COST_CENTER;
+         END IF;
+
+         -- 36 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 38 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+      WHEN OTHERS THEN
+
+         -- 39 异常时检查游标状态
+         IF CUR_COST_CENTER%ISOPEN THEN
+
+            -- 40 关闭业务数据游标
+            CLOSE CUR_COST_CENTER;
+         END IF;
+
+         -- 41 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
+
+         -- 42 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 43 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
+                                   REPLACE_LINE_FEED(L_RETURN_MESG));
+
+         -- 44 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 46 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END GET_COST_CENTER;
+
+   /*===============================================================
+     Program Name:   GET_COST_CENTER_BY_CODE
+     Author      :   vinsion
+     Created     :   2026-05-14
+     Purpose     :   获取成本中心信息-根据成本中心编码
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 请求报文，包含以下字段：
+                                              - P_CENTER_CODE: 成本中心编码数组，例如 ["1000250","1000251"]
+                                                               传空数组或null时默认查全部数据
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+     Description:
+                   从档案库表 FND_FLEX_VALUES 查询成本中心信息，
+                   当 P_CENTER_CODE 数组有值时按编码过滤，未传或传空时返回全量数据。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-14    vinsion          Creation
+     V2.0      2026-05-15    vinsion          P_CENTER_CODE改为数组格式，传空默认查全部
+     V3.0      2026-05-15    echizen_hua      调整为静态游标结构并统一返回格式
+   ===============================================================*/
+   FUNCTION GET_COST_CENTER_BY_CODE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      L_API_NAME             VARCHAR2(30) := 'GET_COST_CENTER_BY_CODE';
+      L_RETURN_STATUS        VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG          VARCHAR2(2000);
+      L_CUX_REQUEST_RES_TBL  CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      L_CUX_ERP_2_HEC_LOG    CUX_ERP_2_HEC_LOG%ROWTYPE;
+      L_RETURN_INFO_CLOB     CLOB;
+      L_JSON_BUFFER          VARCHAR2(32767);
+      L_COST_CENTER_CFV_JSON VARCHAR2(32767);
+      L_JSON_DATA            JSON;
+      L_JSON_LIST            JSON_LIST;
+      L_CENTER_CODE          VARCHAR2(150);
+      L_CENTER_CODE_STR      VARCHAR2(32767);
+      L_CODE_COUNT           PLS_INTEGER := 0;
+      L_TOTAL_COUNT          PLS_INTEGER := 0;
+      L_IS_FIRST_RECORD      BOOLEAN := TRUE;
+
+      CURSOR CUR_COST_CENTER_BY_CODE(I_CENTER_CODE_STR IN VARCHAR2) IS
          SELECT 'costCenter' ITEM_TYPE,
                 B.FLEX_VALUE CODE,
                 T.DESCRIPTION NAME,
@@ -860,7 +1159,8 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                 B.START_DATE_ACTIVE,
                 B.END_DATE_ACTIVE,
                 B.SUMMARY_FLAG IFPARENTFLAG,
-                FFV.DESCRIPTION EXPENSEPROPERTY
+                FFV.DESCRIPTION EXPENSEPROPERTY,
+                B.ATTRIBUTE12 DEVCOSTCENTER
            FROM FND_FLEX_VALUES B
            JOIN FND_FLEX_VALUES_TL T
              ON T.FLEX_VALUE_ID = B.FLEX_VALUE_ID
@@ -876,78 +1176,148 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
             AND FFV.FLEX_VALUE = B.ATTRIBUTE3
           WHERE FVS.FLEX_VALUE_SET_NAME = 'ALPHA_GL_DIV'
             AND T.LANGUAGE = 'ZHS'
-            AND B.FLEX_VALUE IN ('100101', '570102', '200245')
             --AND T.DESCRIPTION NOT LIKE '%失效%'
-            AND T.DESCRIPTION IS NOT NULL
-            AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
-            AND ROWNUM <= 10
+            --AND T.DESCRIPTION IS NOT NULL
+            AND (I_CENTER_CODE_STR IS NULL OR
+                INSTR(I_CENTER_CODE_STR, ',' || B.FLEX_VALUE || ',') > 0)
           ORDER BY B.FLEX_VALUE;
-
-      TYPE T_COST_CENTER_TAB IS TABLE OF CUR_COST_CENTER%ROWTYPE INDEX BY PLS_INTEGER;
+      TYPE T_COST_CENTER_TAB IS TABLE OF CUR_COST_CENTER_BY_CODE%ROWTYPE INDEX BY PLS_INTEGER;
       L_COST_CENTER_TAB T_COST_CENTER_TAB;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.0 2026-04-18 修改说明
-      先扩展返回集合，确保后续成功和异常分支都能直接写入第一个返回对象。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_COST_CENTER',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.0 2026-04-18 修改说明
-      入参校验通过后再解析操作时间，避免无意义的 JSON 解析开销。 */
-      L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
-      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
-                                TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
+      -- 9 解析成本中心编码数组条件
+      L_JSON_DATA := JSON(P_REQUEST_DATA);
 
-      /* v4.0 2026-04-18 修改说明
-      返回数据使用临时 CLOB 承载，避免大结果集时 VARCHAR2 长度不够。 */
+      -- 10 解析成本中心编码数组
+      BEGIN
+         L_JSON_LIST := JSON_EXT.GET_JSON_LIST(L_JSON_DATA, 'P_CENTER_CODE');
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_JSON_LIST := NULL;
+      END;
+
+      IF L_JSON_LIST IS NOT NULL AND L_JSON_LIST.COUNT > 0 THEN
+
+         -- 11 循环解析成本中心编码数组
+         FOR I IN 1 .. L_JSON_LIST.COUNT
+         LOOP
+            L_CENTER_CODE := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_CENTER_CODE[' || I || ']');
+            IF L_CENTER_CODE IS NOT NULL THEN
+               L_CENTER_CODE := TRIM(L_CENTER_CODE);
+               IF L_CENTER_CODE IS NOT NULL THEN
+
+                  -- 12 累计成本中心编码数量
+                  L_CODE_COUNT := L_CODE_COUNT + 1;
+                  IF L_CENTER_CODE_STR IS NULL THEN
+
+                     -- 13 初始化成本中心过滤串
+                     L_CENTER_CODE_STR := ',' || REPLACE(L_CENTER_CODE, ',', '') || ',';
+                  ELSE
+
+                     -- 14 追加成本中心过滤串
+                     L_CENTER_CODE_STR := L_CENTER_CODE_STR || REPLACE(L_CENTER_CODE, ',', '') || ',';
+                  END IF;
+               END IF;
+            END IF;
+         END LOOP;
+      ELSE
+
+         -- 15 兼容旧格式单值字符串
+         BEGIN
+            L_CENTER_CODE := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_CENTER_CODE');
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_CENTER_CODE := NULL;
+         END;
+
+         IF L_CENTER_CODE IS NOT NULL THEN
+            L_CENTER_CODE := TRIM(L_CENTER_CODE);
+            IF L_CENTER_CODE IS NOT NULL THEN
+
+               -- 16 初始化单值成本中心过滤串
+               L_CODE_COUNT      := 1;
+               L_CENTER_CODE_STR := ',' || REPLACE(L_CENTER_CODE, ',', '') || ',';
+            END IF;
+         END IF;
+      END IF;
+
+      -- 17 记录处理节点日志
+      IF L_CODE_COUNT > 0 THEN
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 成本中心编码数量=' || L_CODE_COUNT);
+      ELSE
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 成本中心编码为空，查询全部数据');
+      END IF;
+
+      -- 18 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
 
-      OPEN CUR_COST_CENTER(L_OPERATE_DATE);
+      -- 19 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      OPEN CUR_COST_CENTER_BY_CODE(L_CENTER_CODE_STR);
+
+      -- 20 循环处理业务数据
       LOOP
-         /* v4.0 2026-04-17 修改说明
-         分批提取档案数据，避免一次性 BULK COLLECT 全量数据导致 PGA 抖动。 */
-         FETCH CUR_COST_CENTER BULK COLLECT
+
+         -- 21 批量读取游标数据
+         FETCH CUR_COST_CENTER_BY_CODE BULK COLLECT
             INTO L_COST_CENTER_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 22 无数据时退出循环
          EXIT WHEN L_COST_CENTER_TAB.COUNT = 0;
 
+         -- 23 逐条处理当前批次记录
          FOR I IN 1 .. L_COST_CENTER_TAB.COUNT
          LOOP
-            /* v4.1 2026-04-22 修改说明
-            L_JSON_BUFFER 改成单条成本中心级别的临时缓冲，
-            避免跨记录累计导致 VARCHAR2 长度超限。 */
+
+            -- 24 清空当前JSON缓冲
             L_JSON_BUFFER := NULL;
 
-            /* v4.0 2026-04-18 修改说明
-            首条记录不补逗号，后续记录统一补逗号，确保拼接出的 JSON 数组格式正确。 */
+            -- 25 控制JSON数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
+
+               -- 26 设置JSON输出缓冲
                L_JSON_BUFFER := L_JSON_BUFFER || ',';
             END IF;
 
-            /* v4.2 2026-04-24 修改说明
-            当前仓库没有提供真实 fieldCode 映射，
-            先用字段名本身作为稳定占位值输出。 */
+            -- 27 拼装扩展字段JSON数组
             L_COST_CENTER_CFV_JSON := '[' || '{"fieldCode":"IFPARENTFLAG","value":' ||
                                       JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).IFPARENTFLAG) || '},' ||
                                       '{"fieldCode":"EXPENSEPROPERTY","value":' ||
-                                      JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).EXPENSEPROPERTY) || '}' || ']';
+                                      JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).EXPENSEPROPERTY) || '},' ||
+                                      '{"fieldCode":"DEVCOSTCENTER","value":' ||
+                                      JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).DEVCOSTCENTER) || '}' || ']';
 
-            /* v4.3 2026-04-24 修改说明
-            成本中心接口存在 boolean 和数组两种原生 JSON 类型，
-            这里改为手工拼装，避免公共模版把数组当字符串输出。 */
+            -- 28 设置JSON输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || '{' || '"costCenterCode":' ||
                              JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).ITEM_TYPE) || ',"name":' ||
                              JSON_STRING_OR_NULL(L_COST_CENTER_TAB(I).NAME) || ',"code":' ||
@@ -961,68 +1331,93 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                  'true'
                                 ELSE
                                  'false'
-                             END || ',"publicV2":null' || ',"allTenant":true' || ',"companyCodes":null' ||
+                             END || ',"publicV2":true' || ',"allTenant":true' || ',"companyCodes":null' ||
                              ',"primaryDepartment":null' || ',"secondaryDepartment":null' ||
                              ',"relevance":null' || ',"customFormValues":' || L_COST_CENTER_CFV_JSON ||
                              ',"isQuerySubdivision":null' || ',"costCenterItemPositionList":null' ||
                              ',"commonChild":null' || ',"primaryCompanyCode":null' || ',"coverMode":null' ||
                              ',"remark":null' || '}';
 
-            /* v4.1 2026-04-22 修改说明
-            每完成一条成本中心记录就立即刷入 CLOB，
-            不再等整批记录都拼完后再统一写入。 */
+            -- 29 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 30 写入JSON缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
+            -- 31 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 32 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条成本中心记录');
             END IF;
          END LOOP;
       END LOOP;
-      CLOSE CUR_COST_CENTER;
 
+      -- 33 关闭业务数据游标
+      CLOSE CUR_COST_CENTER_BY_CODE;
+
+      -- 34 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
-      /* v4.0 2026-04-18 修改说明
-      主流程正常结束后统一走成功收口，日志表和返回结构同步完成闭环。 */
+      -- 35 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 36 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 37 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 38 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
-         /* v4.0 2026-04-18 修改说明
-         业务可预期异常走标准异常收口，不再重复拼接返回结构。 */
-         IF CUR_COST_CENTER%ISOPEN THEN
-            CLOSE CUR_COST_CENTER;
+
+         -- 39 异常时检查游标状态
+         IF CUR_COST_CENTER_BY_CODE%ISOPEN THEN
+
+            -- 40 关闭业务数据游标
+            CLOSE CUR_COST_CENTER_BY_CODE;
          END IF;
 
+         -- 41 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 42 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
-         IF CUR_COST_CENTER%ISOPEN THEN
-            CLOSE CUR_COST_CENTER;
+
+         -- 43 异常时检查游标状态
+         IF CUR_COST_CENTER_BY_CODE%ISOPEN THEN
+
+            -- 44 关闭业务数据游标
+            CLOSE CUR_COST_CENTER_BY_CODE;
          END IF;
 
-         /* v4.0 2026-04-17 修改说明
-         未知异常统一收口到标准返回结构，并保留完整 backtrace 便于定位。 */
+         -- 45 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 46 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 47 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 48 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 49 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
-   END GET_COST_CENTER;
+   END GET_COST_CENTER_BY_CODE;
 
    /*===============================================================
      Program Name:   GET_BACKUP_SEGMENT
@@ -1031,13 +1426,11 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取备用段信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    参考成本中心接口实现备用段查询，
                    主要区别是值集过滤条件改为 ALPHA_GL_MEM%，
                    返回 JSON 中 COSTCENTERCODE 固定传 backup。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -1057,13 +1450,11 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
 
       CURSOR CUR_BACKUP_SEGMENT(I_OPERATE_DATE IN DATE) IS
-      /* v4.2 2026-04-24 修改说明
-                                                                        备用段游标补充账套编码和是否父级字段，
-                                                                        值集范围改为 ALPHA_GL_MEM_100%。 */
          SELECT 'backup' ITEM_TYPE,
-                B.FLEX_VALUE CODE,
+                SUBSTR(FVS.FLEX_VALUE_SET_NAME, -3, 3) || '_' || B.FLEX_VALUE CODE,
                 T.DESCRIPTION NAME,
-                PC.PARENT_FLEX_VALUE PARENT_CODE,
+                --PC.PARENT_FLEX_VALUE PARENT_CODE,
+                NULL PARENT_CODE,
                 B.START_DATE_ACTIVE,
                 B.END_DATE_ACTIVE,
                 SUBSTR(FVS.FLEX_VALUE_SET_NAME, -3, 3) SETOFBOOKSCODE,
@@ -1079,77 +1470,91 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                        GROUP BY FLEX_VALUE) PC
              ON PC.FLEX_VALUE = B.FLEX_VALUE
           WHERE FVS.FLEX_VALUE_SET_NAME LIKE 'ALPHA_GL_MEM%'
-            AND B.FLEX_VALUE <> '0'
+            --AND B.FLEX_VALUE <> '0'
+            AND NVL(B.SUMMARY_FLAG,'N') = 'N'
             AND T.LANGUAGE = 'ZHS'
-            AND T.DESCRIPTION NOT LIKE '%失效%'
-            AND T.DESCRIPTION IS NOT NULL
+            --AND T.DESCRIPTION NOT LIKE '%失效%'
+            --AND T.DESCRIPTION IS NOT NULL
             AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
-            AND ROWNUM <= 10
+            --AND ROWNUM <= 10
           ORDER BY B.FLEX_VALUE;
-
       TYPE T_BACKUP_SEGMENT_TAB IS TABLE OF CUR_BACKUP_SEGMENT%ROWTYPE INDEX BY PLS_INTEGER;
       L_BACKUP_SEGMENT_TAB T_BACKUP_SEGMENT_TAB;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.0 2026-04-19 修改说明
-      先扩展返回集合，确保后续成功和异常分支都能直接写入第一个返回对象。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_BACKUP_SEGMENT',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.0 2026-04-19 修改说明
-      入参校验通过后再解析操作时间，避免无意义的 JSON 解析开销。 */
+      -- 9 解析增量同步时间
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
-      /* v4.0 2026-04-19 修改说明
-      返回数据使用临时 CLOB 承载，避免大结果集时 VARCHAR2 长度不够。 */
+      -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
 
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
       OPEN CUR_BACKUP_SEGMENT(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
       LOOP
-         /* v4.0 2026-04-19 修改说明
-         分批提取档案数据，避免一次性 BULK COLLECT 全量数据导致 PGA 抖动。 */
+
+         -- 14 批量读取游标数据
          FETCH CUR_BACKUP_SEGMENT BULK COLLECT
             INTO L_BACKUP_SEGMENT_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
          EXIT WHEN L_BACKUP_SEGMENT_TAB.COUNT = 0;
 
+         -- 16 逐条处理当前批次记录
          FOR I IN 1 .. L_BACKUP_SEGMENT_TAB.COUNT
          LOOP
-            /* v4.1 2026-04-22 修改说明
-            L_JSON_BUFFER 改成单条备用段级别的临时缓冲，
-            避免跨记录累计导致 VARCHAR2 长度超限。 */
+
+            -- 18 清空当前JSON缓冲
             L_JSON_BUFFER := NULL;
 
-            /* v4.0 2026-04-19 修改说明
-            首条记录不补逗号，后续记录统一补逗号，确保拼接出的 JSON 数组格式正确。 */
+            -- 19 控制JSON数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
+
+               -- 20 设置JSON输出缓冲
                L_JSON_BUFFER := L_JSON_BUFFER || ',';
             END IF;
 
-            /* v4.2 2026-04-24 修改说明
-            当前仓库没有提供真实 fieldCode 映射，
-            先用字段名本身作为稳定占位值输出。 */
+            -- 21 拼装扩展字段JSON数组
             L_BACKUP_CFV_JSON := '[' || '{"fieldCode":"IFPARENTFLAG","value":' ||
                                  JSON_STRING_OR_NULL(L_BACKUP_SEGMENT_TAB(I).IFPARENTFLAG) || '}' || ']';
 
-            /* v4.2 2026-04-24 修改说明
-            备用段接口存在 boolean 和数组两种原生 JSON 类型，
-            这里改为手工拼装，避免公共模版把数组当字符串输出。 */
+            -- 22 设置JSON输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || '{' || '"costCenterCode":' ||
                              JSON_STRING_OR_NULL(L_BACKUP_SEGMENT_TAB(I).ITEM_TYPE) || ',"name":' ||
                              JSON_STRING_OR_NULL(L_BACKUP_SEGMENT_TAB(I).NAME) || ',"code":' ||
@@ -1163,66 +1568,92 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                  'true'
                                 ELSE
                                  'false'
-                             END || ',"publicV2":null' || ',"allTenant":false' || ',"companyCodes":null' ||
-                             ',"primaryDepartment":null' || ',"secondaryDepartment":null' ||
+                             END || ',"publicV2":true' || ',"allTenant":false' || ',"companyCodes":[' ||
+                             JSON_STRING_OR_NULL(L_BACKUP_SEGMENT_TAB(I).SETOFBOOKSCODE) ||
+                             '],"primaryDepartment":null' || ',"secondaryDepartment":null' ||
                              ',"relevance":null' || ',"customFormValues":' || L_BACKUP_CFV_JSON ||
                              ',"isQuerySubdivision":null' || ',"costCenterItemPositionList":null' ||
                              ',"commonChild":null' || ',"primaryCompanyCode":null' || ',"coverMode":null' ||
                              ',"remark":null' || '}';
 
-            /* v4.1 2026-04-22 修改说明
-            每完成一条备用段记录就立即刷入 CLOB，
-            不再等整批记录都拼完后再统一写入。 */
+            -- 23 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 24 写入JSON缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
+            -- 25 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 26 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条备用段记录');
             END IF;
          END LOOP;
       END LOOP;
+
+      -- 27 关闭业务数据游标
       CLOSE CUR_BACKUP_SEGMENT;
 
+      -- 28 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
-      /* v4.0 2026-04-19 修改说明
-      主流程正常结束后统一走成功收口，日志表和返回结构同步完成闭环。 */
+      -- 29 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 31 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 32 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 33 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
-         /* v4.0 2026-04-19 修改说明
-         业务可预期异常走标准异常收口，不再重复拼接返回结构。 */
+
+         -- 34 异常时检查游标状态
          IF CUR_BACKUP_SEGMENT%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
             CLOSE CUR_BACKUP_SEGMENT;
          END IF;
 
+         -- 36 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 38 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+
+         -- 39 异常时检查游标状态
          IF CUR_BACKUP_SEGMENT%ISOPEN THEN
+
+            -- 40 关闭业务数据游标
             CLOSE CUR_BACKUP_SEGMENT;
          END IF;
 
-         /* v4.0 2026-04-19 修改说明
-         未知异常统一收口到标准返回结构，并保留完整 backtrace 便于定位。 */
+         -- 41 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 42 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 43 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 44 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 46 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_BACKUP_SEGMENT;
 
@@ -1233,16 +1664,21 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取供应商及银行信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    通过供应商主信息游标驱动报文主结构，
-                   再按供应商维度补充银行账户数组，最终返回供应商 JSON 数组。
-
+                   可按 vendorNumbers 限定供应商编码，再按供应商维度补充银行账户数组，
+                   最终返回供应商 JSON 数组。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-21    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      供应商类型编码输出前将空格替换为下划线。
+     V1.2      2026-05-21    echizen_hua      供应商接口排除公司编码20的数据。
+     V1.3      2026-05-21    echizen_hua      供应商银行户名直接取银行账户名称。
+     V1.4      2026-05-21    echizen_hua      增加 vendorNumbers 数组过滤供应商编码。
+     V1.5      2026-05-21    echizen_hua      供应商银行记录仅保留有效付款工具分配。
+     V1.6      2026-05-21    echizen_hua      仅同步在系统上线日(2026-01-01)仍处于有效期内的供应商主信息。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_INFO';
@@ -1256,15 +1692,18 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_BANK_JSON           CLOB;
       L_BANK_ITEM_JSON      VARCHAR2(32767);
       L_BANK_CUSTOM_JSON    VARCHAR2(32767);
+      L_JSON_DATA           JSON;
+      L_JSON_LIST           JSON_LIST;
+      L_VENDOR_NUMBER       VARCHAR2(150);
+      L_VENDOR_NUMBER_STR   VARCHAR2(32767);
+      L_VENDOR_NUMBER_COUNT PLS_INTEGER := 0;
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_TOTAL_BANK_COUNT    PLS_INTEGER := 0;
       L_BANK_COUNT          PLS_INTEGER;
 
-      CURSOR CUR_VENDOR_MAIN(I_OPERATE_DATE IN DATE) IS
-      /* v4.2 2026-04-21 修改说明
-                                                                                                                                    供应商主游标按完整头字段补齐公司编码、生效失效时间、供应商类型等可取字段，
-                                                                                                                                    对无直接来源的字段继续显式返回 null。 */
+      CURSOR CUR_VENDOR_MAIN(I_OPERATE_DATE      IN DATE,
+                             I_VENDOR_NUMBER_STR IN VARCHAR2) IS
          WITH CONTACT_INFO AS
           (SELECT OBJECT_ID PARTY_ID,
                   PERSON_LAST_NAME CONTACT,
@@ -1277,21 +1716,14 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
           (SELECT ASSA.VENDOR_ID,
                   RTRIM(NVL(ASSA.ADDRESS_LINE1, '') || NVL(ASSA.ADDRESS_LINE2, '') ||
                         NVL(ASSA.ADDRESS_LINE3, '') || NVL(ASSA.ADDRESS_LINE4, '')) ADDRESS,
-                  /*CASE
-                     WHEN ASSA.FAX IS NULL THEN
-                      NULL
-                     WHEN ASSA.FAX_AREA_CODE IS NULL THEN
-                      ASSA.FAX
-                     ELSE
-                      ASSA.FAX_AREA_CODE || '-' || ASSA.FAX
-                  END FAX,*/
-                  --HOU.SHORT_CODE COMPANY_CODE,
                   NULL COMPANY_CODE,
                   ROW_NUMBER() OVER(PARTITION BY ASSA.VENDOR_ID ORDER BY ASSA.LAST_UPDATE_DATE DESC NULLS LAST, ASSA.VENDOR_SITE_ID DESC) RN
              FROM AP_SUPPLIER_SITES_ALL ASSA
              JOIN HR_OPERATING_UNITS HOU
                ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
-            WHERE HOU.DATE_TO IS NULL)
+            WHERE HOU.DATE_TO IS NULL
+              -- 1.1 供应商接口排除公司编码20，避免向HEC同步该公司口径的供应商数据
+              AND NVL(HOU.SHORT_CODE, '#') <> '20')
          SELECT PV.SEGMENT1 VENDOR_NUMBER,
                 NULL UPDATED_VENDOR_NUMBER,
                 PV.VENDOR_NAME VENDOR_NAME,
@@ -1310,18 +1742,13 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                 CI.CONTACT_PHONE,
                 CI.CONTACT_MAIL,
                 CI.FAX,
-                --SI.ADDRESS ADDRESS,
                 NULL ADDRESS,
                 NULL NOTES,
                 NULL CUSTOM_FORM_VALUES,
                 TO_CHAR(ASS.START_DATE_ACTIVE, 'YYYY-MM-DD HH24:MI:SS') EFFECTIVE_DATE,
                 TO_CHAR(ASS.END_DATE_ACTIVE, 'YYYY-MM-DD HH24:MI:SS') EXPIRED_DATE,
-                /*      (SELECT FLV.MEANING
-                 FROM FND_LOOKUP_VALUES_VL FLV
-                WHERE FLV.LOOKUP_TYPE = 'VENDOR TYPE'
-                  AND FLV.LOOKUP_CODE = PV.VENDOR_TYPE_LOOKUP_CODE
-                  AND ROWNUM = 1) VENDOR_TYPE_CODE,*/
-                PV.VENDOR_TYPE_LOOKUP_CODE VENDOR_TYPE_CODE,
+                -- 1.1 供应商类型编码输出前统一将空格替换为下划线，满足费控编码格式要求
+                REPLACE(PV.VENDOR_TYPE_LOOKUP_CODE, ' ', '_') VENDOR_TYPE_CODE,
                 NULL VENDOR_PAYMENT_LIST,
                 NULL OWNER_EMPLOYEE_ID,
                 NULL COUNTRY_CODE,
@@ -1352,14 +1779,21 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
              ON ZPT.PARTY_ID = HP.PARTY_ID
             AND ZPT.PARTY_TYPE_CODE = 'THIRD_PARTY'
           WHERE 1 = 1
-               --AND PV.SEGMENT1 = '100544'
+            -- 1.4 仅同步在系统上线日(G_GO_LIVE_DATE)仍处于有效期内的供应商主信息，
+            --     即 START_DATE_ACTIVE <= 上线日 <= END_DATE_ACTIVE
+            AND NVL(ASS.START_DATE_ACTIVE, G_GO_LIVE_DATE)     <= G_GO_LIVE_DATE
+            AND NVL(ASS.END_DATE_ACTIVE,   G_GO_LIVE_DATE + 1) >= G_GO_LIVE_DATE
+            AND (I_VENDOR_NUMBER_STR IS NULL OR
+                INSTR(I_VENDOR_NUMBER_STR, ',' || PV.SEGMENT1 || ',') > 0)
             AND EXISTS
           (SELECT 1
                    FROM AP_SUPPLIER_SITES_ALL ASSA
                    JOIN HR_OPERATING_UNITS HOU
                      ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
                   WHERE ASSA.VENDOR_ID = ASS.VENDOR_ID
-                    AND HOU.DATE_TO IS NULL)
+                    AND HOU.DATE_TO IS NULL
+                    -- 1.2 供应商存在性判断仅保留非20公司编码的有效地点
+                    AND NVL(HOU.SHORT_CODE, '#') <> '20')
             AND (PV.LAST_UPDATE_DATE > I_OPERATE_DATE OR ASS.LAST_UPDATE_DATE > I_OPERATE_DATE OR
                 NVL(ZPT.LAST_UPDATE_DATE, G_DEFAULT_OPERATE_DATE) > I_OPERATE_DATE OR EXISTS
                  (SELECT 1
@@ -1368,6 +1802,8 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                       ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
                    WHERE ASSA.VENDOR_ID = ASS.VENDOR_ID
                      AND HOU.DATE_TO IS NULL
+                     -- 1.3 供应商增量触发仅统计非20公司编码的地点变更
+                     AND NVL(HOU.SHORT_CODE, '#') <> '20'
                      AND ASSA.LAST_UPDATE_DATE > I_OPERATE_DATE) OR EXISTS
                  (SELECT 1
                     FROM IBY_ACCOUNT_OWNERS IAO
@@ -1376,7 +1812,7 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                    WHERE IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
                      AND (IAO.LAST_UPDATE_DATE > I_OPERATE_DATE OR
                          IEBA.LAST_UPDATE_DATE > I_OPERATE_DATE)))
-            AND ROWNUM <= 10
+         --AND ROWNUM <= 10
           ORDER BY PV.SEGMENT1;
 
       TYPE T_VENDOR_INFO_TAB IS TABLE OF CUR_VENDOR_MAIN%ROWTYPE INDEX BY PLS_INTEGER;
@@ -1384,9 +1820,6 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
 
       CURSOR CUR_VENDOR_BANK(I_VENDOR_ID IN NUMBER,
                              I_PARTY_ID  IN NUMBER) IS
-      /* v4.2 2026-04-21 修改说明
-                                                                                                                                    银行游标按完整银行字段补齐主账户标识、备注、银行地址、币种等可取字段，
-                                                                                                                                    对无直接来源的字段继续显式返回 null。 */
          SELECT DISTINCT IEBA.EXT_BANK_ACCOUNT_ID ACCOUNT_ID,
                          NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) BANK_ACCOUNT,
                          CASE
@@ -1397,15 +1830,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                              'ALIPAY_LOGON_ID'
                          END ACCOUNT_TYPE,
                          NULL PRIMARY_FLAG,
-                         --NVL(IEB.PRIMARY_ACCT_OWNER_NAME, IEBA.BANK_ACCOUNT_NAME) OWNER_NAME,
                          NULL OWNER_NAME,
-                         CASE
-                            WHEN IEBA.BANK_ID IS NOT NULL OR IEBA.BRANCH_ID IS NOT NULL OR
-                                 IEB.BRANCH_NUMBER IS NOT NULL THEN
-                             IEBA.BANK_ACCOUNT_NAME
-                            ELSE
-                             NULL
-                         END VEN_BANK_NUMBER_NAME,
+                         -- 1.1 供应商银行户名直接取银行账户名称，不再按银行/分行信息置空
+                         IEBA.BANK_ACCOUNT_NAME VEN_BANK_NUMBER_NAME,
                          CASE
                             WHEN IEBA.BANK_ID IS NOT NULL OR IEBA.BRANCH_ID IS NOT NULL OR
                                  IEB.BRANCH_NUMBER IS NOT NULL THEN
@@ -1413,7 +1840,6 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                             ELSE
                              NULL
                          END BANK_OPERATOR_NUMBER,
-                         --NULL ACCOUNT_MARK,
                          CASE
                             WHEN GET_ENABLED_FLAG(P_START_DATE => IEBA.START_DATE,
                                                   P_END_DATE   => IEBA.END_DATE) = 'Y' THEN
@@ -1423,7 +1849,6 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                          END STATUS,
                          NULL CUSTOM_FORM_VALUES,
                          NVL(IEBA.DESCRIPTION, IEB.DESCRIPTION) REMARK,
-                         --TRIM(NVL(IEB.BANK_NAME, '') || ' ' || NVL(IEB.BANK_BRANCH_NAME, '')) BANK_ADDRESS,
                          NULL BANK_ADDRESS,
                          IEB.BANK_NAME,
                          IEB.BANK_BRANCH_NAME,
@@ -1431,7 +1856,6 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                          NULL COMPANY_LIST,
                          NULL COMPANY_GROUP_LIST,
                          NVL(IEBA.CURRENCY_CODE, IEB.CURRENCY_CODE) CURRENCY_LIST,
-                         --NVL(IEBA.ACCOUNT_CLASSIFICATION, IEB.ACCOUNT_CLASSIFICATION) ACCOUNT_BUSINESS_TYPE,
                          NULL ACCOUNT_BUSINESS_TYPE,
                          NULL PAYMENT_METHOD_CODE,
                          DECODE(IEBA.ATTRIBUTE1, '1', '02', '0', '01', NULL) ACCOUNT_MARK
@@ -1444,98 +1868,170 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
              ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
           WHERE ASS.VENDOR_ID = I_VENDOR_ID
             AND ASS.PARTY_ID = I_PARTY_ID
-          ORDER BY ACCOUNT_ID;
+            -- 1.2 仅输出已分配给供应商付款用途的有效银行账户，过滤界面不可见的历史账户
+            AND EXISTS
+           (SELECT 1
+                   FROM IBY_PMT_INSTR_USES_ALL PIU
+                   JOIN IBY_EXTERNAL_PAYEES_ALL EPA
+                     ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
+                  WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                    AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                    AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                    AND NVL(PIU.END_DATE, SYSDATE + 1) > SYSDATE
+                    AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                    AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE)
+           ORDER BY ACCOUNT_ID;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.1 2026-04-21 修改说明
-      供应商接口沿用统一日志入口和返回结构，
-      先落请求日志，再开始主流程处理。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_VENDOR_INFO',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.1 2026-04-21 修改说明
-      仍然复用公共操作时间解析逻辑，保证所有增量接口的入参规则一致。 */
+      -- 9 解析增量同步时间
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
-      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      -- 10.1 解析供应商编码数组过滤条件，未传 vendorNumbers 时保持全量增量口径
+      L_JSON_DATA := JSON(P_REQUEST_DATA);
+      BEGIN
+         L_JSON_LIST := JSON_EXT.GET_JSON_LIST(L_JSON_DATA, 'vendorNumbers');
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_JSON_LIST := NULL;
+      END;
 
-      OPEN CUR_VENDOR_MAIN(L_OPERATE_DATE);
+      IF L_JSON_LIST IS NOT NULL AND L_JSON_LIST.COUNT > 0 THEN
+         FOR I IN 1 .. L_JSON_LIST.COUNT
+         LOOP
+            L_VENDOR_NUMBER := JSON_EXT.GET_STRING(L_JSON_DATA, 'vendorNumbers[' || I || ']');
+            IF L_VENDOR_NUMBER IS NOT NULL THEN
+               L_VENDOR_NUMBER := TRIM(L_VENDOR_NUMBER);
+               IF L_VENDOR_NUMBER IS NOT NULL THEN
+                  L_VENDOR_NUMBER_COUNT := L_VENDOR_NUMBER_COUNT + 1;
+                  IF L_VENDOR_NUMBER_STR IS NULL THEN
+                     L_VENDOR_NUMBER_STR := ',' || REPLACE(L_VENDOR_NUMBER, ',', '') || ',';
+                  ELSE
+                     L_VENDOR_NUMBER_STR := L_VENDOR_NUMBER_STR || REPLACE(L_VENDOR_NUMBER, ',', '') || ',';
+                  END IF;
+               END IF;
+            END IF;
+         END LOOP;
+      END IF;
+
+      -- 10.2 记录公司编码过滤口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 公司编码过滤=排除20');
+
+      -- 10.3 记录供应商编码过滤数量
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 供应商编码过滤数量=' ||
+                                L_VENDOR_NUMBER_COUNT);
+
+      -- 11 创建返回数据临时CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      OPEN CUR_VENDOR_MAIN(I_OPERATE_DATE      => L_OPERATE_DATE,
+                           I_VENDOR_NUMBER_STR => L_VENDOR_NUMBER_STR);
+
+      -- 13 循环处理业务数据
       LOOP
-         /* v4.1 2026-04-21 修改说明
-         主游标仍按批次抓取供应商，保持与现有接口一致的 PGA 和日志表现。 */
+
+         -- 14 批量读取游标数据
          FETCH CUR_VENDOR_MAIN BULK COLLECT
             INTO L_VENDOR_INFO_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
          EXIT WHEN L_VENDOR_INFO_TAB.COUNT = 0;
 
+         -- 16 逐条处理当前批次记录
          FOR I IN 1 .. L_VENDOR_INFO_TAB.COUNT
          LOOP
-            /* v4.5 2026-05-20 修改说明
-            银行账户数组改用 CLOB 拼装，避免大供应商多银行账号时报 ORA-06502。 */
+
+            -- 21 拼装当前记录JSON对象（银行账户使用CLOB避免溢出）
             DBMS_LOB.CREATETEMPORARY(L_BANK_JSON, TRUE);
             DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, '[');
             L_BANK_COUNT := 0;
 
-            /* v4.2 2026-04-21 修改说明
-            每个供应商单独拼装完整银行字段数组，
-            字段顺序与接口报文定义保持一致。 */
+            -- 22 循环处理供应商银行账户
             FOR REC_BANK IN CUR_VENDOR_BANK(I_VENDOR_ID => L_VENDOR_INFO_TAB(I).VENDOR_ID,
                                             I_PARTY_ID  => L_VENDOR_INFO_TAB(I).PARTY_ID)
+
+            -- 23 循环处理业务数据
             LOOP
+
+               -- 24 判断当前业务条件
                IF L_BANK_COUNT > 0 THEN
+
+                  -- 25 拼装当前记录JSON对象
                   DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, ',');
                END IF;
 
-               /* v4.4 2026-04-22 修改说明
-               银行名称和支行名称按 customFormValues 数组输出，
-               当前默认使用字段名本身作为 fieldCode。 */
+               -- 26 拼装扩展字段JSON数组
                L_BANK_CUSTOM_JSON := '[' || '{"fieldCode":"BANK_NAME","value":' ||
                                      JSON_STRING_OR_NULL(REC_BANK.BANK_NAME) || '},' ||
                                      '{"fieldCode":"BANK_BRANCH_NAME","value":' ||
                                      JSON_STRING_OR_NULL(REC_BANK.BANK_BRANCH_NAME) || '}' || ']';
 
+               -- 27 拼装当前银行账户记录JSON
                L_BANK_ITEM_JSON := '{' || '"bankAccount":' ||
                                JSON_STRING_OR_NULL(REC_BANK.BANK_ACCOUNT) || ',"accountType":' ||
                                JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_TYPE) || ',"primaryFlag":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.PRIMARY_FLAG) || ',"ownerName":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.OWNER_NAME) || ',"venBankNumberName":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.VEN_BANK_NUMBER_NAME) ||
-                              ',"bankOperatorNumber":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.BANK_OPERATOR_NUMBER) ||
-                              ',"accountMark":' || JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_MARK) ||
-                              ',"status":' || TO_CHAR(REC_BANK.STATUS) || ',"customFormValues":' ||
-                              L_BANK_CUSTOM_JSON || ',"remark":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.REMARK) || ',"bankAddress":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.BANK_ADDRESS) || ',"companyRange":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.COMPANY_RANGE) || ',"companyList":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.COMPANY_LIST) || ',"companyGroupList":' ||
-                              JSON_STRING_OR_NULL(REC_BANK.COMPANY_GROUP_LIST) ||
-                              ',"currencyList":' || JSON_STRING_OR_NULL(REC_BANK.CURRENCY_LIST) ||
+                               JSON_STRING_OR_NULL(REC_BANK.PRIMARY_FLAG) || ',"ownerName":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.OWNER_NAME) || ',"venBankNumberName":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.VEN_BANK_NUMBER_NAME) ||
+                               ',"bankOperatorNumber":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.BANK_OPERATOR_NUMBER) ||
+                               ',"accountMark":' || JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_MARK) ||
+                               ',"status":' || TO_CHAR(REC_BANK.STATUS) || ',"customFormValues":' ||
+                               L_BANK_CUSTOM_JSON || ',"remark":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.REMARK) || ',"bankAddress":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.BANK_ADDRESS) || ',"companyRange":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.COMPANY_RANGE) || ',"companyList":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.COMPANY_LIST) || ',"companyGroupList":' ||
+                               JSON_STRING_OR_NULL(REC_BANK.COMPANY_GROUP_LIST) ||
+                               ',"currencyList":' || JSON_STRING_OR_NULL(REC_BANK.CURRENCY_LIST) ||
                                ',"accountBusinessType":' ||
                                JSON_STRING_OR_NULL(REC_BANK.ACCOUNT_BUSINESS_TYPE) ||
                                ',"paymentMethodCode":' ||
                                JSON_STRING_OR_NULL(REC_BANK.PAYMENT_METHOD_CODE) || '}';
                DBMS_LOB.WRITEAPPEND(L_BANK_JSON, LENGTH(L_BANK_ITEM_JSON), L_BANK_ITEM_JSON);
+               L_BANK_COUNT := L_BANK_COUNT + 1;
 
-               L_BANK_COUNT       := L_BANK_COUNT + 1;
+               -- 28 累计银行账户数量
                L_TOTAL_BANK_COUNT := L_TOTAL_BANK_COUNT + 1;
             END LOOP;
 
+            -- 29 拼装当前记录JSON对象（闭合银行账户数组）
             DBMS_LOB.WRITEAPPEND(L_BANK_JSON, 1, ']');
 
+            -- 30 拼装当前供应商JSON对象（分段写入CLOB，避免VARCHAR2溢出）
             L_JSON_BUFFER := '{' || '"vendorNumber":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).VENDOR_NUMBER) ||
                              ',"updatedVendorNumber":' ||
@@ -1559,18 +2055,22 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).ADDRESS) || ',"notes":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).NOTES) || ',"bankAccounts":';
 
+            -- 30.1 写入供应商JSON前半段（含逗号分隔符）
             IF L_TOTAL_COUNT > 0 THEN
                DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ',');
             END IF;
             DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, LENGTH(L_JSON_BUFFER), L_JSON_BUFFER);
 
+            -- 30.2 写入银行账户CLOB数据
             IF DBMS_LOB.GETLENGTH(L_BANK_JSON) > 0 THEN
                DBMS_LOB.APPEND(L_RETURN_INFO_CLOB, L_BANK_JSON);
             END IF;
 
+            -- 30.3 释放银行账户临时CLOB
             DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
             L_BANK_JSON := NULL;
 
+            -- 30.4 写入供应商JSON后半段
             L_VENDOR_JSON_AFTER := ',"customFormValues":null' || ',"effectiveDate":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).EFFECTIVE_DATE) ||
                              ',"expiredDate":' ||
@@ -1603,61 +2103,92 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UNRELEVANCE_COMPANY_GROUP_LIST) || '}';
             DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, LENGTH(L_VENDOR_JSON_AFTER), L_VENDOR_JSON_AFTER);
 
-            /* v4.3 2026-04-21 修改说明
-            每完成一个供应商对象就立即刷入 CLOB，
-            不再等整批供应商都拼完后再统一写入。 */
+            -- 31 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
+            -- 32 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 35 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理供应商=' ||
                                          L_TOTAL_COUNT || ' 条, 银行账户=' || L_TOTAL_BANK_COUNT || ' 条');
             END IF;
          END LOOP;
       END LOOP;
+
+      -- 36 关闭业务数据游标
       CLOSE CUR_VENDOR_MAIN;
 
+      -- 37 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
+      -- 38 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 40 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，供应商总数=' || L_TOTAL_COUNT ||
                                 ', 银行账户总数=' || L_TOTAL_BANK_COUNT);
+
+      -- 41 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 42 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 43 异常时检查游标状态
          IF CUR_VENDOR_MAIN%ISOPEN THEN
+
+            -- 44 关闭业务数据游标
             CLOSE CUR_VENDOR_MAIN;
          END IF;
 
+         -- 44.1 释放银行账户临时CLOB
          IF L_BANK_JSON IS NOT NULL AND DBMS_LOB.ISTEMPORARY(L_BANK_JSON) = 1 THEN
             DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
          END IF;
 
+         -- 45 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 47 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+
+         -- 48 异常时检查游标状态
          IF CUR_VENDOR_MAIN%ISOPEN THEN
+
+            -- 49 关闭业务数据游标
             CLOSE CUR_VENDOR_MAIN;
          END IF;
 
+         -- 49.1 释放银行账户临时CLOB
          IF L_BANK_JSON IS NOT NULL AND DBMS_LOB.ISTEMPORARY(L_BANK_JSON) = 1 THEN
             DBMS_LOB.FREETEMPORARY(L_BANK_JSON);
          END IF;
 
+         -- 50 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 51 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 52 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 53 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 55 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_VENDOR_INFO;
 
@@ -1668,16 +2199,15 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取供应商地点层信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    通过供应商、供应商地点、经营组织和科目组合组装供应商地点层 JSON 数组，
                    布尔字段按 JSON 原生布尔输出。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
+     V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_SITE_INFO';
@@ -1691,11 +2221,7 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
-
       CURSOR CUR_VENDOR_SITE_INFO(I_OPERATE_DATE IN DATE) IS
-      /* v4.0 2026-04-24 修改说明
-                                                                                                                  供应商地点接口按供应商、地点、组织和科目组合一次性关联取数，
-                                                                                                                  增量过滤基于供应商和地点的 LAST_UPDATE_DATE 实现。 */
          SELECT NULL ID,
                 APS.VENDOR_SITE_ID VENDOR_SITE_ID,
                 APS.VENDOR_SITE_CODE VENDOR_SITE_CODE,
@@ -1729,63 +2255,90 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
              ON APS.FUTURE_DATED_PAYMENT_CCID = GCC2.CODE_COMBINATION_ID
           WHERE TRUNC(SYSDATE) BETWEEN NVL(HOU.DATE_FROM, TRUNC(SYSDATE)) AND
                 NVL(HOU.DATE_TO, SYSDATE + 1)
+            -- 1.1 供应商地点接口排除公司编码20，避免向HEC同步该公司地点层数据
+            AND NVL(HOU.SHORT_CODE, '#') <> '20'
             AND (APL.LAST_UPDATE_DATE >= I_OPERATE_DATE OR APS.LAST_UPDATE_DATE >= I_OPERATE_DATE)
-            AND HOU.SHORT_CODE = '100'
-               --AND APL.SEGMENT1 = '100544'
-            AND ROWNUM <= 20
+         --AND HOU.SHORT_CODE = '100'
+         --AND APL.SEGMENT1 = '100544'
+         --AND ROWNUM <= 20
           ORDER BY APL.SEGMENT1,
                    APS.VENDOR_SITE_CODE;
-
       TYPE T_VENDOR_SITE_INFO_TAB IS TABLE OF CUR_VENDOR_SITE_INFO%ROWTYPE INDEX BY PLS_INTEGER;
       L_VENDOR_SITE_INFO_TAB T_VENDOR_SITE_INFO_TAB;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.0 2026-04-24 修改说明
-      沿用统一日志入口和返回结构，
-      先记录请求日志，再进入主流程处理。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_VENDOR_SITE_INFO',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.0 2026-04-24 修改说明
-      入参校验通过后再解析操作时间，保持和其他增量接口一致。 */
+      -- 9 解析增量同步时间
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
-      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      -- 10.1 记录公司编码过滤口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 公司编码过滤=排除20');
 
+      -- 11 创建返回数据临时CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
       OPEN CUR_VENDOR_SITE_INFO(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
       LOOP
-         /* v4.0 2026-04-24 修改说明
-         按批次抓取供应商地点数据，避免一次性全量加载。 */
+
+         -- 14 批量读取游标数据
          FETCH CUR_VENDOR_SITE_INFO BULK COLLECT
             INTO L_VENDOR_SITE_INFO_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
          EXIT WHEN L_VENDOR_SITE_INFO_TAB.COUNT = 0;
 
+         -- 16 逐条处理当前批次记录
          FOR I IN 1 .. L_VENDOR_SITE_INFO_TAB.COUNT
          LOOP
-            /* v4.0 2026-04-24 修改说明
-            L_JSON_BUFFER 只承载当前供应商地点对象，避免跨记录累计超出上限。 */
+
+            -- 18 清空当前JSON缓冲
             L_JSON_BUFFER := NULL;
 
+            -- 19 控制JSON数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
+
+               -- 20 设置JSON输出缓冲
                L_JSON_BUFFER := ',';
             END IF;
 
+            -- 21 拼装当前记录JSON对象
             L_VENDOR_SITE_JSON := '{' || '"id":' ||
                                   JSON_STRING_OR_NULL(L_VENDOR_SITE_INFO_TAB(I).ID) ||
                                   ',"vendorSiteId":' ||
@@ -1814,52 +2367,87 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                   ',"emailAddress":' ||
                                   JSON_STRING_OR_NULL(L_VENDOR_SITE_INFO_TAB(I).EMAIL_ADDRESS) || '}';
 
+            -- 22 设置JSON输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || L_VENDOR_SITE_JSON;
+
+            -- 23 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
+            -- 24 写入JSON缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
+            -- 25 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 26 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条供应商地点记录');
             END IF;
          END LOOP;
       END LOOP;
+
+      -- 27 关闭业务数据游标
       CLOSE CUR_VENDOR_SITE_INFO;
 
+      -- 28 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
+      -- 29 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 31 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 32 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 33 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 34 异常时检查游标状态
          IF CUR_VENDOR_SITE_INFO%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
             CLOSE CUR_VENDOR_SITE_INFO;
          END IF;
 
+         -- 36 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 38 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+
+         -- 39 异常时检查游标状态
          IF CUR_VENDOR_SITE_INFO%ISOPEN THEN
+
+            -- 40 关闭业务数据游标
             CLOSE CUR_VENDOR_SITE_INFO;
          END IF;
 
+         -- 41 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 42 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 43 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 44 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 46 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_VENDOR_SITE_INFO;
 
@@ -1870,16 +2458,16 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取公司信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    通过经营组织、公司名称值集和账套信息组装公司 JSON 数组，
                    布尔字段按 JSON 原生布尔输出，日期按 yyyy-MM-dd 输出。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-23    ECHIZEN          Creation
+     V1.1      2026-05-20    echizen_hua      公司名称固定取中文值集说明，避免会话语言为 US 时返回英文名称。
+     V1.2      2026-05-21    echizen_hua      法人实体改用经营组织默认法人上下文关联。
    ===============================================================*/
    FUNCTION GET_COMPANY_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_COMPANY_INFO';
@@ -1894,13 +2482,9 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
-
       CURSOR CUR_COMPANY_INFO(I_OPERATE_DATE IN DATE) IS
-      /* v4.1 2026-04-24 修改说明
-                                                            公司接口补充法人实体名称和纳税人识别号两个扩展字段，
-                                                            customFormValues 后续按对象数组输出。 */
          SELECT HOU.SHORT_CODE COMPANY_CODE,
-                FFV.DESCRIPTION NAME,
+                FFT.DESCRIPTION NAME,
                 TO_CHAR(HOU.SET_OF_BOOKS_ID) LEGAL_ENTITY_OID,
                 'CN' COUNTRY_CODE,
                 NULL PARENT_COMPANY_CODE,
@@ -1920,79 +2504,108 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                 NULL REMARK,
                 XEP.NAME ENTITYNAME,
                 XR.REGISTRATION_NUMBER TAXPAYERNUMBER
-           FROM HR_OPERATING_UNITS HOU
-           JOIN FND_FLEX_VALUES_VL FFV
+          FROM HR_OPERATING_UNITS HOU
+          JOIN FND_FLEX_VALUES FFV
              ON HOU.SHORT_CODE = FFV.FLEX_VALUE
-           JOIN GL_LEDGERS GL
+          JOIN FND_FLEX_VALUES_TL FFT
+            ON FFT.FLEX_VALUE_ID = FFV.FLEX_VALUE_ID
+           AND FFT.LANGUAGE = 'ZHS'
+          JOIN GL_LEDGERS GL
              ON HOU.SET_OF_BOOKS_ID = GL.LEDGER_ID
            JOIN XLE_ENTITY_PROFILES XEP
-             ON XEP.LEGAL_ENTITY_IDENTIFIER = HOU.SHORT_CODE
+             -- 1.1 法人实体按经营组织默认法人上下文关联，保证税务登记取默认法人数据
+             ON XEP.LEGAL_ENTITY_ID = HOU.DEFAULT_LEGAL_CONTEXT_ID
            LEFT JOIN XLE_REGISTRATIONS XR
              ON XR.SOURCE_ID = XEP.LEGAL_ENTITY_ID
             AND XR.SOURCE_TABLE = 'XLE_ENTITY_PROFILES'
-          WHERE FFV.FLEX_VALUE_SET_ID = 1015871
-            AND (FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE OR GL.LAST_UPDATE_DATE >= I_OPERATE_DATE)
-            AND ROWNUM <= 10
+         WHERE FFV.FLEX_VALUE_SET_ID = 1015871
+            AND (FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE OR FFT.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                GL.LAST_UPDATE_DATE >= I_OPERATE_DATE)
+         --AND ROWNUM <= 10
           ORDER BY HOU.SHORT_CODE;
-
       TYPE T_COMPANY_INFO_TAB IS TABLE OF CUR_COMPANY_INFO%ROWTYPE INDEX BY PLS_INTEGER;
       L_COMPANY_INFO_TAB T_COMPANY_INFO_TAB;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.0 2026-04-23 修改说明
-      沿用统一日志入口和返回结构，
-      先记录请求日志，再进入主流程处理。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_COMPANY_INFO',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.0 2026-04-23 修改说明
-      入参校验通过后再解析操作时间，保持和其他增量接口一致。 */
+      -- 9 解析增量同步时间
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
-      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      -- 10.1 记录法人实体关联口径
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME ||
+                                ' 法人实体关联=DEFAULT_LEGAL_CONTEXT_ID');
 
+      -- 11 创建返回数据临时CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
       OPEN CUR_COMPANY_INFO(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
       LOOP
-         /* v4.0 2026-04-23 修改说明
-         按批次抓取公司数据，避免一次性全量加载。 */
+
+         -- 14 批量读取游标数据
          FETCH CUR_COMPANY_INFO BULK COLLECT
             INTO L_COMPANY_INFO_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
          EXIT WHEN L_COMPANY_INFO_TAB.COUNT = 0;
 
+         -- 16 逐条处理当前批次记录
          FOR I IN 1 .. L_COMPANY_INFO_TAB.COUNT
          LOOP
-            /* v4.0 2026-04-23 修改说明
-            L_JSON_BUFFER 只承载当前公司对象，避免跨记录累计超出上限。 */
+
+            -- 18 清空当前JSON缓冲
             L_JSON_BUFFER := NULL;
 
+            -- 19 控制JSON数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
+
+               -- 20 设置JSON输出缓冲
                L_JSON_BUFFER := ',';
             END IF;
 
-            /* v4.1 2026-04-24 修改说明
-            当前仓库没有提供真实 fieldCode 映射，
-            先用字段名本身作为稳定占位值输出。 */
+            -- 21 拼装扩展字段JSON数组
             L_COMPANY_CFV_JSON := '[' || '{"fieldCode":"ENTITYNAME","value":' ||
                                   JSON_STRING_OR_NULL(L_COMPANY_INFO_TAB(I).ENTITYNAME) || '},' ||
                                   '{"fieldCode":"taxpayerNumber","value":' ||
                                   JSON_STRING_OR_NULL(L_COMPANY_INFO_TAB(I).TAXPAYERNUMBER) || '}' || ']';
 
+            -- 22 拼装当前记录JSON对象
             L_COMPANY_JSON := '{' || '"companyCode":' ||
                               JSON_STRING_OR_NULL(L_COMPANY_INFO_TAB(I).COMPANY_CODE) || ',"name":' ||
                               JSON_STRING_OR_NULL(L_COMPANY_INFO_TAB(I).NAME) ||
@@ -2014,54 +2627,90 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                               ',"language":' || JSON_STRING_OR_NULL(L_COMPANY_INFO_TAB(I).LANGUAGE) ||
                               ',"remark":' || JSON_STRING_OR_NULL(L_COMPANY_INFO_TAB(I).REMARK) || '}';
 
+            -- 23 设置JSON输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || L_COMPANY_JSON;
+
+            -- 24 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
+            -- 25 写入JSON缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
+            -- 26 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 27 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条公司记录');
             END IF;
          END LOOP;
       END LOOP;
+
+      -- 28 关闭业务数据游标
       CLOSE CUR_COMPANY_INFO;
 
+      -- 29 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
+      -- 30 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 32 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 33 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 34 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 35 异常时检查游标状态
          IF CUR_COMPANY_INFO%ISOPEN THEN
+
+            -- 36 关闭业务数据游标
             CLOSE CUR_COMPANY_INFO;
          END IF;
 
+         -- 37 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 39 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+
+         -- 40 异常时检查游标状态
          IF CUR_COMPANY_INFO%ISOPEN THEN
+
+            -- 41 关闭业务数据游标
             CLOSE CUR_COMPANY_INFO;
          END IF;
 
+         -- 42 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 43 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 44 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 45 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 47 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_COMPANY_INFO;
+
    /*===============================================================
      Program Name:   GET_RATE_INFO
      Author      :   ECHIZEN
@@ -2069,12 +2718,10 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取汇率信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    通过 GL_DAILY_RATES_V 组装汇率 JSON 数组，
                    汇率输出为 JSON 数值，日期按 yyyy-MM-dd 输出。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -2092,11 +2739,7 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
-
       CURSOR CUR_RATE_INFO(I_OPERATE_DATE IN DATE) IS
-      /* v4.1 2026-04-23 修改说明
-                                                                                                                              汇率接口直接复用 GL_DAILY_RATES_V 的业务筛选条件，
-                                                                                                                              增量过滤基于 LAST_UPDATE_DATE 实现，且只传当年生效的汇率。 */
          SELECT TO_CURRENCY BASE_CURRENCY_CODE,
                 FROM_CURRENCY CURRENCY_CODE,
                 TO_CHAR(CONVERSION_RATE,
@@ -2113,62 +2756,84 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
           '2025-01-01' --测试环境数据问题，先固定一个日期，后续再评估是否调整回当年初
             AND CONVERSION_DATE < ADD_MONTHS(TRUNC(SYSDATE, 'YYYY'), 12)
             AND LAST_UPDATE_DATE >= I_OPERATE_DATE
-            AND ROWNUM <= 10
+         --AND ROWNUM <= 10
           ORDER BY FROM_CURRENCY,
                    TO_CURRENCY,
                    CONVERSION_DATE DESC,
                    USER_CONVERSION_TYPE;
-
       TYPE T_RATE_INFO_TAB IS TABLE OF CUR_RATE_INFO%ROWTYPE INDEX BY PLS_INTEGER;
       L_RATE_INFO_TAB T_RATE_INFO_TAB;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.0 2026-04-23 修改说明
-      沿用统一日志入口和返回结构，
-      先记录请求日志，再进入主流程处理。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_RATE_INFO',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.0 2026-04-23 修改说明
-      入参校验通过后再解析操作时间，保持和其他增量接口一致。 */
+      -- 9 解析增量同步时间
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
+      -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
 
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
       OPEN CUR_RATE_INFO(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
       LOOP
-         /* v4.0 2026-04-23 修改说明
-         按批次抓取汇率数据，避免一次性全量加载。 */
+
+         -- 14 批量读取游标数据
          FETCH CUR_RATE_INFO BULK COLLECT
             INTO L_RATE_INFO_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
          EXIT WHEN L_RATE_INFO_TAB.COUNT = 0;
 
+         -- 16 逐条处理当前批次记录
          FOR I IN 1 .. L_RATE_INFO_TAB.COUNT
          LOOP
-            /* v4.0 2026-04-23 修改说明
-            L_JSON_BUFFER 只承载当前汇率对象，避免跨记录累计超出上限。 */
+
+            -- 18 清空当前JSON缓冲
             L_JSON_BUFFER := NULL;
 
+            -- 19 控制JSON数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
+
+               -- 20 设置JSON输出缓冲
                L_JSON_BUFFER := ',';
             END IF;
 
+            -- 21 拼装当前记录JSON对象
             L_RATE_JSON := '{' || '"baseCurrencyCode":' ||
                            JSON_STRING_OR_NULL(L_RATE_INFO_TAB(I).BASE_CURRENCY_CODE) ||
                            ',"currencyCode":' ||
@@ -2178,52 +2843,87 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                            ',"setOfBooksCode":' ||
                            JSON_STRING_OR_NULL(L_RATE_INFO_TAB(I).SET_OF_BOOKS_CODE) || '}';
 
+            -- 22 设置JSON输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || L_RATE_JSON;
+
+            -- 23 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
+            -- 24 写入JSON缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
+            -- 25 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 26 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条汇率记录');
             END IF;
          END LOOP;
       END LOOP;
+
+      -- 27 关闭业务数据游标
       CLOSE CUR_RATE_INFO;
 
+      -- 28 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
+      -- 29 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 31 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 32 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 33 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 34 异常时检查游标状态
          IF CUR_RATE_INFO%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
             CLOSE CUR_RATE_INFO;
          END IF;
 
+         -- 36 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 38 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+
+         -- 39 异常时检查游标状态
          IF CUR_RATE_INFO%ISOPEN THEN
+
+            -- 40 关闭业务数据游标
             CLOSE CUR_RATE_INFO;
          END IF;
 
+         -- 41 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 42 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 43 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 44 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 46 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_RATE_INFO;
 
@@ -2234,12 +2934,10 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取产品线信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    使用 ANSI JOIN 消除逐行子查询，按批次提取并分段拼接 JSON，
                    兼顾性能、稳定性和可维护性。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -2259,16 +2957,16 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_IS_FIRST_RECORD       BOOLEAN := TRUE;
 
       CURSOR CUR_PRODUCT_LINE(I_OPERATE_DATE IN DATE) IS
-      /* v4.0 2026-04-17 修改说明
-                                                                              用聚合后的父级映射替代逐行相关子查询，降低 SQL 重复访问成本，
-                                                                              同时保留原先“取一个父级值”的业务语义。 */
          SELECT 'product' ITEM_TYPE,
                 B.FLEX_VALUE CODE,
                 T.DESCRIPTION NAME,
-                PC.PARENT_FLEX_VALUE PARENT_CODE,
+                --PC.PARENT_FLEX_VALUE PARENT_CODE,
+                NULL PARENT_CODE,
                 B.START_DATE_ACTIVE,
                 B.END_DATE_ACTIVE,
-                B.SUMMARY_FLAG IFPARENTFLAG
+                B.SUMMARY_FLAG IFPARENTFLAG,
+                B.ATTRIBUTE12 PRODUCTLINE,
+                B.ATTRIBUTE13 MPRODUCTLINE
            FROM FND_FLEX_VALUES B
            JOIN FND_FLEX_VALUES_TL T
              ON T.FLEX_VALUE_ID = B.FLEX_VALUE_ID
@@ -2281,75 +2979,95 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
              ON PC.FLEX_VALUE = B.FLEX_VALUE
           WHERE FVS.FLEX_VALUE_SET_NAME = 'ALPHA_GL_PROJ'
             AND T.LANGUAGE = 'ZHS'
-            AND T.DESCRIPTION NOT LIKE '%失效%'
-            AND T.DESCRIPTION IS NOT NULL
+            AND NVL(B.SUMMARY_FLAG,'N') = 'N'
+            --AND T.DESCRIPTION NOT LIKE '%失效%'
+            --AND T.DESCRIPTION IS NOT NULL
             AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
-            AND ROWNUM <= 10
+            --AND B.FLEX_VALUE = '100101'
+         --AND ROWNUM <= 10
           ORDER BY B.FLEX_VALUE;
 
       TYPE T_PRODUCT_LINE_TAB IS TABLE OF CUR_PRODUCT_LINE%ROWTYPE INDEX BY PLS_INTEGER;
       L_PRODUCT_LINE_TAB T_PRODUCT_LINE_TAB;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.0 2026-04-18 修改说明
-      先扩展返回集合，确保后续成功和异常分支都能直接写入第一个返回对象。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_PRODUCT_LINE',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.0 2026-04-18 修改说明
-      入参校验通过后再解析操作时间，避免无意义的 JSON 解析开销。 */
+      -- 9 解析增量同步时间
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
-      /* v4.0 2026-04-18 修改说明
-      返回数据使用临时 CLOB 承载，避免大结果集时 VARCHAR2 长度不够。 */
+      -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
 
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
       OPEN CUR_PRODUCT_LINE(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
       LOOP
-         /* v4.0 2026-04-17 修改说明
-         分批提取档案数据，避免一次性 BULK COLLECT 全量数据导致 PGA 抖动。 */
+
+         -- 14 批量读取游标数据
          FETCH CUR_PRODUCT_LINE BULK COLLECT
             INTO L_PRODUCT_LINE_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
          EXIT WHEN L_PRODUCT_LINE_TAB.COUNT = 0;
 
+         -- 16 逐条处理当前批次记录
          FOR I IN 1 .. L_PRODUCT_LINE_TAB.COUNT
          LOOP
-            /* v4.1 2026-04-22 修改说明
-            L_JSON_BUFFER 改成单条产品线级别的临时缓冲，
-            避免跨记录累计导致 VARCHAR2 长度超限。 */
+
+            -- 18 清空当前JSON缓冲
             L_JSON_BUFFER := NULL;
 
-            /* v4.0 2026-04-18 修改说明
-            首条记录不补逗号，后续记录统一补逗号，确保拼接出的 JSON 数组格式正确。 */
+            -- 19 控制JSON数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
+
+               -- 20 设置JSON输出缓冲
                L_JSON_BUFFER := L_JSON_BUFFER || ',';
             END IF;
 
-            /* v4.2 2026-04-24 修改说明
-            当前仓库没有提供真实 fieldCode 映射，
-            先用字段名本身作为稳定占位值输出。 */
+            -- 21 拼装扩展字段JSON数组
             L_PRODUCT_LINE_CFV_JSON := '[' || '{"fieldCode":"IFPARENTFLAG","value":' ||
-                                       JSON_STRING_OR_NULL(L_PRODUCT_LINE_TAB(I).IFPARENTFLAG) || '}' || ']';
+                                       JSON_STRING_OR_NULL(L_PRODUCT_LINE_TAB(I).IFPARENTFLAG) || '}' ||
+                                       ',{"fieldCode":"PRODUCTLINE","value":' ||
+                                       JSON_STRING_OR_NULL(L_PRODUCT_LINE_TAB(I).PRODUCTLINE) || '}' ||
+                                       ',{"fieldCode":"MPRODUCTLINE","value":' ||
+                                       JSON_STRING_OR_NULL(L_PRODUCT_LINE_TAB(I).MPRODUCTLINE) || '}' || ']';
 
-            /* v4.2 2026-04-24 修改说明
-            产品线接口存在 boolean 和数组两种原生 JSON 类型，
-            这里改为手工拼装，避免公共模版把数组当字符串输出。 */
+            -- 22 设置JSON输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || '{' || '"costCenterCode":' ||
                              JSON_STRING_OR_NULL(L_PRODUCT_LINE_TAB(I).ITEM_TYPE) || ',"name":' ||
                              JSON_STRING_OR_NULL(L_PRODUCT_LINE_TAB(I).NAME) || ',"code":' ||
@@ -2363,68 +3081,94 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                                  'true'
                                 ELSE
                                  'false'
-                             END || ',"publicV2":null' || ',"allTenant":true' || ',"companyCodes":null' ||
+                             END || ',"publicV2":true' || ',"allTenant":true' || ',"companyCodes":null' ||
                              ',"primaryDepartment":null' || ',"secondaryDepartment":null' ||
                              ',"relevance":null' || ',"customFormValues":' || L_PRODUCT_LINE_CFV_JSON ||
                              ',"isQuerySubdivision":null' || ',"costCenterItemPositionList":null' ||
                              ',"commonChild":null' || ',"primaryCompanyCode":null' || ',"coverMode":null' ||
                              ',"remark":null' || '}';
 
-            /* v4.1 2026-04-22 修改说明
-            每完成一条产品线记录就立即刷入 CLOB，
-            不再等整批记录都拼完后再统一写入。 */
+            -- 23 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 24 写入JSON缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
+            -- 25 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 26 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条产品线记录');
             END IF;
          END LOOP;
       END LOOP;
+
+      -- 27 关闭业务数据游标
       CLOSE CUR_PRODUCT_LINE;
 
+      -- 28 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
-      /* v4.0 2026-04-18 修改说明
-      主流程正常结束后统一走成功收口，日志表和返回结构同步完成闭环。 */
+      -- 29 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 31 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 32 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 33 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
-         /* v4.0 2026-04-18 修改说明
-         业务可预期异常走标准异常收口，不再重复拼接返回结构。 */
+
+         -- 34 异常时检查游标状态
          IF CUR_PRODUCT_LINE%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
             CLOSE CUR_PRODUCT_LINE;
          END IF;
 
+         -- 36 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 38 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+
+         -- 39 异常时检查游标状态
          IF CUR_PRODUCT_LINE%ISOPEN THEN
+
+            -- 40 关闭业务数据游标
             CLOSE CUR_PRODUCT_LINE;
          END IF;
 
-         /* v4.0 2026-04-17 修改说明
-         未知异常统一收口到标准返回结构，并保留完整 backtrace 便于定位。 */
+         -- 41 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 42 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 43 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 44 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 46 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_PRODUCT_LINE;
+
    /*===============================================================
      Program Name:   GET_ACCOUNT_INFO
      Author      :   ECHIZEN
@@ -2432,12 +3176,10 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
      Purpose     :   获取科目信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 请求报文
-
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    通过 ALPHA_GL_ACC 值集和科目类型值列表组装科目 JSON 数组，
                    布尔字段按 JSON 原生布尔输出。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -2455,11 +3197,7 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
       L_OPERATE_DATE        DATE;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
-
       CURSOR CUR_ACCOUNT_INFO(I_OPERATE_DATE IN DATE) IS
-      /* v4.0 2026-04-23 修改说明
-                                                                                                                        科目接口按值集、科目名称和科目类型一次性关联取数，
-                                                                                                                        增量过滤基于 FND_FLEX_VALUES.LAST_UPDATE_DATE 实现。 */
          SELECT 'ALPHA_GL_ACC' ACCOUNT_SET_CODE,
                 B.FLEX_VALUE ACCOUNT_CODE,
                 T.DESCRIPTION ACCOUNT_NAME,
@@ -2488,62 +3226,86 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
           WHERE FVS.FLEX_VALUE_SET_NAME = 'ALPHA_GL_ACC'
             AND B.FLEX_VALUE <> '0'
             AND T.LANGUAGE = 'ZHS'
+            AND NVL(B.SUMMARY_FLAG, 'N') = 'N'
             AND T.DESCRIPTION NOT LIKE '%失效%'
             AND T.DESCRIPTION IS NOT NULL
-            AND ROWNUM <= 10
+               --AND ROWNUM <= 10
             AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
           ORDER BY B.FLEX_VALUE;
 
       TYPE T_ACCOUNT_INFO_TAB IS TABLE OF CUR_ACCOUNT_INFO%ROWTYPE INDEX BY PLS_INTEGER;
       L_ACCOUNT_INFO_TAB T_ACCOUNT_INFO_TAB;
+
+      -- 1 开始主流程
    BEGIN
       L_CUX_REQUEST_RES_TBL.EXTEND;
-      /* v4.0 2026-04-23 修改说明
-      沿用统一日志入口和返回结构，
-      先记录请求日志，再进入主流程处理。 */
+
+      -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
 
+      -- 3 初始化接口调用日志
       INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                    P_REQ_MSG     => P_REQUEST_DATA,
                    P_SOURCE_CODE => 'GET_ACCOUNT_INFO',
                    P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
+      -- 4 校验请求报文为空
       IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         L_RETURN_MESG   := '数据为空!';
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      /* v4.0 2026-04-23 修改说明
-      入参校验通过后再解析操作时间，保持和其他增量接口一致。 */
+      -- 9 解析增量同步时间
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS'));
 
+      -- 11 创建返回数据临时CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
-      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
 
+      -- 12 写入JSON数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
       OPEN CUR_ACCOUNT_INFO(L_OPERATE_DATE);
+
+      -- 13 循环处理业务数据
       LOOP
-         /* v4.0 2026-04-23 修改说明
-         按批次抓取科目数据，避免一次性全量加载。 */
+
+         -- 14 批量读取游标数据
          FETCH CUR_ACCOUNT_INFO BULK COLLECT
             INTO L_ACCOUNT_INFO_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 15 无数据时退出循环
          EXIT WHEN L_ACCOUNT_INFO_TAB.COUNT = 0;
 
+         -- 16 逐条处理当前批次记录
          FOR I IN 1 .. L_ACCOUNT_INFO_TAB.COUNT
          LOOP
-            /* v4.0 2026-04-23 修改说明
-            L_JSON_BUFFER 只承载当前科目对象，避免跨记录累计超出上限。 */
+
+            -- 18 清空当前JSON缓冲
             L_JSON_BUFFER := NULL;
 
+            -- 19 控制JSON数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
+
+               -- 20 设置JSON输出缓冲
                L_JSON_BUFFER := ',';
             END IF;
 
+            -- 21 拼装当前记录JSON对象
             L_ACCOUNT_JSON := '{' || '"accountSetCode":' ||
                               JSON_STRING_OR_NULL(L_ACCOUNT_INFO_TAB(I).ACCOUNT_SET_CODE) ||
                               ',"accountCode":' ||
@@ -2563,53 +3325,437 @@ PACKAGE BODY CUX_DATABASE_HEC_PKG_V2 IS
                               ',"summaryFlag":null' || ',"enabled":' || L_ACCOUNT_INFO_TAB(I)
                              .ENABLED || '}';
 
+            -- 22 设置JSON输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || L_ACCOUNT_JSON;
+
+            -- 23 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
+            -- 24 写入JSON缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
+            -- 25 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 26 记录处理节点日志
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条科目记录');
             END IF;
          END LOOP;
       END LOOP;
+
+      -- 27 关闭业务数据游标
       CLOSE CUR_ACCOUNT_INFO;
 
+      -- 28 写入JSON数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
+      -- 29 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
+      -- 31 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 32 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 33 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 34 异常时检查游标状态
          IF CUR_ACCOUNT_INFO%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
             CLOSE CUR_ACCOUNT_INFO;
          END IF;
 
+         -- 36 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 38 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+
+         -- 39 异常时检查游标状态
          IF CUR_ACCOUNT_INFO%ISOPEN THEN
+
+            -- 40 关闭业务数据游标
             CLOSE CUR_ACCOUNT_INFO;
          END IF;
 
+         -- 41 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
-         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 42 设置返回消息
+         L_RETURN_MESG := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 43 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
+         -- 44 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 46 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_ACCOUNT_INFO;
+
+   /*===============================================================
+     Program Name:   GET_BAL_JE_LINES
+     Author      :   vinsion
+     Created     :   2026-05-19
+     Purpose     :   获取日记账分录明细行
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 格式请求数据
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+     Description:
+                   查询 CUX_GL_BAL_JE_LINES_V 视图，
+                   关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-19    vinsion          Creation
+   ===============================================================*/
+   FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(2000);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+      L_RETURN_INFO_CLOB    CLOB;
+      L_JSON_BUFFER         VARCHAR2(32767);
+      L_LINE_JSON           VARCHAR2(32767);
+      L_TOTAL_COUNT         PLS_INTEGER := 0;
+      L_IS_FIRST_RECORD     BOOLEAN := TRUE;
+			L_JSON_DATA           JSON;
+			L_PERIOD_NAME         VARCHAR2(100);
+      CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME VARCHAR2) IS
+         SELECT GCC.CONCATENATED_SEGMENTS,
+                S1.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：公司描述
+                S2.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：事业部描述
+                S3.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：会计科目描述
+                S4.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：明细科目描述
+                S5.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：项目编号描述
+                S6.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：内部往来描述
+                S7.DESCRIPTION AS CONCATENATED_SEGMENTS_DESC, -- vinsion@2026-05-19 新增：备用段描述
+                L.CREATED_BY_NAME,
+                L.DEFAULT_EFFECTIVE_DATE,
+                L.BATCH_NAME,
+                L.HEADER_NAME,
+                L.HEADER_DESC, -- vinsion@2026-05-19 补全：日记账标题描述
+                L.USER_JE_SOURCE_NAME,
+                L.STATUS_DESC,
+                L.STATUS, -- vinsion@2026-05-19 补全：日记账状态码
+                L.JE_LINE_NUM,
+                L.CURRENCY_CODE,
+                L.VOUCHER_NUMBER,
+                L.USER_JE_CATEGORY_NAME,
+                L.LINE_DESC,
+                L.ENTERED_DR,
+                L.ENTERED_CR,
+                L.ACCOUNTED_DR,
+                L.ACCOUNTED_CR,
+                L.JE_HEADER_ID,
+                L.JE_BATCH_ID,
+                L.AE_HEADER_ID,
+                L.CODE_COMBINATION_ID, -- vinsion@2026-05-19 补全：科目组合ID
+                L.CHART_OF_ACCOUNTS_ID,
+                L.PERIOD_START_DATE,
+                L.PERIOD_YEAR, -- vinsion@2026-05-19 补全：会计年度
+                L.PERIOD_NUM, -- vinsion@2026-05-19 补全：会计期号
+                L.LEDGER_ID,
+                L.SUBLEGER_FLAG,
+                L.PERIOD_NAME,
+                L.JE_SOURCE,
+                L.JE_CATEGORY,
+                L.SOURCE_ID,
+                L.ENTITY_CODE,
+                L.ATTRIBUTE4,
+                L.CONTEXT,
+                L.ATTRIBUTE11,
+                L.ATTRIBUTE12,
+                L.XLAT.XX_NUMBER AS XLAT_XX_NUMBER, -- vinsion@2026-05-19 补全：XLAT对象属性
+                L.XLAT.ACCOUNT_NUMBER AS XLAT_ACCOUNT_NUMBER,
+                L.XLAT.PARTY_NAME AS XLAT_PARTY_NAME,
+                L.XLAT.CREATED_BY_NAME AS XLAT_CREATED_BY_NAME,
+                L.XLAT.TXN_DESC AS XLAT_TXN_DESC
+           FROM CUX_GL_BAL_JE_LINES_V    L,
+                GL_CODE_COMBINATIONS_KFV GCC,
+                FND_FLEX_VALUES_VL       S1, -- vinsion@2026-05-19 新增：关联各段描述
+                FND_FLEX_VALUES_VL       S2,
+                FND_FLEX_VALUES_VL       S3,
+                FND_FLEX_VALUES_VL       S4,
+                FND_FLEX_VALUES_VL       S5,
+                FND_FLEX_VALUES_VL       S6,
+                FND_FLEX_VALUES_VL       S7
+          WHERE 1 = 1
+            AND L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+               -- vinsion@2026-05-19 新增：各段与值集描述关联
+            AND S1.FLEX_VALUE_SET_ID(+) = 1015871
+            AND S1.FLEX_VALUE(+) = GCC.SEGMENT1
+            AND S2.FLEX_VALUE_SET_ID(+) = 1015872
+            AND S2.FLEX_VALUE(+) = GCC.SEGMENT2
+            AND S3.FLEX_VALUE_SET_ID(+) = 1015873
+            AND S3.FLEX_VALUE(+) = GCC.SEGMENT3
+            AND S4.FLEX_VALUE_SET_ID(+) = 1016139
+            AND S4.FLEX_VALUE(+) = GCC.SEGMENT4
+            AND S5.FLEX_VALUE_SET_ID(+) = 1015877
+            AND S5.FLEX_VALUE(+) = GCC.SEGMENT5
+            AND S6.FLEX_VALUE_SET_ID(+) = 1015878
+            AND S6.FLEX_VALUE(+) = GCC.SEGMENT6
+            AND S7.FLEX_VALUE_SET_ID(+) = 1016141
+            AND S7.FLEX_VALUE(+) = GCC.SEGMENT7
+						AND L.period_name >= I_PERIOD_NAME
+						AND rownum <= 10;
+      TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
+      L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
+
+   -- 1 开始主流程
+   BEGIN
+      L_CUX_REQUEST_RES_TBL.EXTEND;
+
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
+
+      -- 3 初始化接口调用日志
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'GET_BAL_JE_LINES',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      -- 4 校验请求报文为空
+      IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+
+         -- 6 设置返回消息
+         L_RETURN_MESG   := '数据为空!';
+
+         -- 7 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+			
+			-- 9 解析增量同步时间
+      L_JSON_DATA         := JSON(P_REQUEST_DATA);
+      L_PERIOD_NAME       := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_PERIOD_NAME');
+
+      -- 9 创建返回数据临时 CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+
+      -- 10 写入 JSON 数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+      OPEN CUR_BAL_JE_LINES(L_PERIOD_NAME);
+
+      -- 11 循环处理业务数据
+      LOOP
+
+         -- 12 批量读取游标数据
+         FETCH CUR_BAL_JE_LINES BULK COLLECT
+            INTO L_BAL_JE_LINES_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 13 无数据时退出循环
+         EXIT WHEN L_BAL_JE_LINES_TAB.COUNT = 0;
+
+         -- 14 逐条处理当前批次记录
+         FOR I IN 1 .. L_BAL_JE_LINES_TAB.COUNT
+         LOOP
+
+            -- 15 清空当前 JSON 缓冲
+            L_JSON_BUFFER := NULL;
+
+            -- 16 控制 JSON 数组分隔符
+            IF L_IS_FIRST_RECORD THEN
+               L_IS_FIRST_RECORD := FALSE;
+            ELSE
+
+               -- 17 设置 JSON 输出缓冲
+               L_JSON_BUFFER := ',';
+            END IF;
+
+            -- 18 拼装当前记录 JSON 对象
+            L_LINE_JSON := '{' || '"concatenatedSegments":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS) ||
+                           ',"concatenatedSegmentsDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC) ||
+                           ',"createdByName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CREATED_BY_NAME) ||
+                           ',"defaultEffectiveDate":' ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).DEFAULT_EFFECTIVE_DATE, 'YYYY-MM-DD')) ||
+                           ',"batchName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).BATCH_NAME) ||
+                           ',"headerName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_NAME) ||
+                           ',"headerDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_DESC) || -- vinsion@2026-05-19 补全：日记账标题描述
+                           ',"userJeSourceName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_SOURCE_NAME) ||
+                           ',"statusDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS_DESC) ||
+                           ',"status":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS) || -- vinsion@2026-05-19 补全：日记账状态码
+                           ',"jeLineNum":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_LINE_NUM), 'null') ||
+                           ',"currencyCode":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CURRENCY_CODE) ||
+                           ',"voucherNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).VOUCHER_NUMBER) ||
+                           ',"userJeCategoryName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_CATEGORY_NAME) ||
+                           ',"lineDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).LINE_DESC) ||
+                           ',"enteredDr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ENTERED_DR), 'null') ||
+                           ',"enteredCr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ENTERED_CR), 'null') ||
+                           ',"accountedDr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ACCOUNTED_DR), 'null') ||
+                           ',"accountedCr":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ACCOUNTED_CR), 'null') ||
+                           ',"jeHeaderId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_HEADER_ID), 'null') ||
+                           ',"jeBatchId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_BATCH_ID), 'null') ||
+                           ',"aeHeaderId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).AE_HEADER_ID), 'null') ||
+                           ',"codeCombinationId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CODE_COMBINATION_ID), 'null') || -- vinsion@2026-05-19 补全：科目组合ID
+                           ',"chartOfAccountsId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CHART_OF_ACCOUNTS_ID), 'null') ||
+                           ',"periodStartDate":' ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_START_DATE, 'YYYY-MM-DD')) ||
+                           ',"periodYear":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_YEAR), 'null') || -- vinsion@2026-05-19 补全：会计年度
+                           ',"periodNum":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_NUM), 'null') || -- vinsion@2026-05-19 补全：会计期号
+                           ',"ledgerId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).LEDGER_ID), 'null') ||
+                           ',"sublegerFlag":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SUBLEGER_FLAG) ||
+                           ',"periodName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).PERIOD_NAME) ||
+                           ',"jeSource":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_SOURCE) ||
+                           ',"jeCategory":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_CATEGORY) ||
+                           ',"sourceId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).SOURCE_ID), 'null') ||
+                           ',"entityCode":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTITY_CODE) ||
+                           ',"attribute4":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE4) ||
+                           ',"context":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONTEXT) ||
+                           ',"attribute11":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE11) ||
+                           ',"attribute12":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE12) ||
+                           ',"xlatXxNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_XX_NUMBER) || -- vinsion@2026-05-19 补全：XLAT-XX编号
+                           ',"xlatAccountNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_ACCOUNT_NUMBER) || -- vinsion@2026-05-19 补全：XLAT-账户编号
+                           ',"xlatPartyName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_PARTY_NAME) || -- vinsion@2026-05-19 补全：XLAT-往来方名称
+                           ',"xlatCreatedByName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_CREATED_BY_NAME) || -- vinsion@2026-05-19 补全：XLAT-创建人名称
+                           ',"xlatTxnDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_TXN_DESC) || '}'; -- vinsion@2026-05-19 补全：XLAT-事务描述
+
+
+            -- 19 设置 JSON 输出缓冲
+            L_JSON_BUFFER := L_JSON_BUFFER || L_LINE_JSON;
+
+            -- 20 累计处理记录数量
+            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 21 写入 JSON 缓冲内容
+            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
+
+            -- 22 按间隔输出处理进度
+            IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 23 记录处理节点日志
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
+                                         L_TOTAL_COUNT || ' 条分录明细记录');
+            END IF;
+         END LOOP;
+      END LOOP;
+
+      -- 24 关闭业务数据游标
+      CLOSE CUR_BAL_JE_LINES;
+
+      -- 25 写入 JSON 数组结束标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
+
+      -- 26 统一回写成功结果
+      HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                     P_RETURN_DATA => L_RETURN_INFO_CLOB,
+                     P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
+
+      -- 27 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- 28 返回处理结果
+      RETURN L_CUX_REQUEST_RES_TBL;
+
+   -- 29 进入异常处理流程
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+
+         -- 30 异常时检查游标状态
+         IF CUR_BAL_JE_LINES%ISOPEN THEN
+
+            -- 31 关闭业务数据游标
+            CLOSE CUR_BAL_JE_LINES;
+         END IF;
+
+         -- 32 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 33 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+      WHEN OTHERS THEN
+
+         -- 34 异常时检查游标状态
+         IF CUR_BAL_JE_LINES%ISOPEN THEN
+
+            -- 35 关闭业务数据游标
+            CLOSE CUR_BAL_JE_LINES;
+         END IF;
+
+         -- 36 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
+
+         -- 37 设置返回消息
+         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+
+         -- 38 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
+                                   REPLACE_LINE_FEED(L_RETURN_MESG));
+
+         -- 39 统一回写异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+
+         -- 40 返回处理结果
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END GET_BAL_JE_LINES;
 END CUX_DATABASE_HEC_PKG_V2;
 /

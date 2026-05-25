@@ -1,4 +1,5 @@
-CREATE OR REPLACE EDITIONABLE PACKAGE "APPS"."CUX_DOC_HEC_PCK" IS
+
+  CREATE OR REPLACE PACKAGE "APPS"."CUX_DOC_HEC_PCK" IS
    /*===============================================================
      Program Name:   CUX_DOC_HEC_PCK
      Author      :   echizen_hua
@@ -98,11 +99,53 @@ CREATE OR REPLACE EDITIONABLE PACKAGE "APPS"."CUX_DOC_HEC_PCK" IS
      V1.1      2026-05-06   echizen_hua       Support DATA array batch receive
    ===============================================================*/
    FUNCTION RECEIVE_PAYMENT_SCHEDULES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+	
+	 /*===============================================================
+     Program Name:   RECEIVE_PREPAY_NUM_UPAPPLY
+     Author      :   vinsion
+     Created     :   2026-05-19
+     Purpose     :   HEC 取消核销信息接收入口
+     Parameters  :
+                  in   P_REQUEST_DATA      -- 取消核销信息 JSON 请求报文
+
+     Return      :   CUX_REQUEST_RES_TBL   -- 返回处理状态和处理说明
+     Description :
+                  独立接收取消核销信息，写入 CUX_ERP_PREPAY_NUM_UPAPPLY；
+                  支持 DATA 数组多行接收，并兼容原单对象格式。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-19   vinsion           Creation
+   ===============================================================*/
+   FUNCTION RECEIVE_PREPAY_NUM_UPAPPLY(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+
+   /*===============================================================
+     Program Name:   RECEIVE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   HEC 总账日记账接口数据接收入口
+     Parameters  :
+                  in   P_REQUEST_DATA      -- 日记账 JSON 数组请求报文
+
+     Return      :   CUX_REQUEST_RES_TBL   -- 返回处理状态和处理说明
+     Description :
+                  独立接收总账日记账数据，写入 CUX_HEC_GL_INTERFACE；
+                  支持 JSON 数组多行接收，并兼容原单对象格式。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           新增 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段
+   ===============================================================*/
+   FUNCTION RECEIVE_GL_INTERFACE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
 END CUX_DOC_HEC_PCK;
 /
 
-CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
+
+  CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
    /*===============================================================
      Program Name:   CUX_DOC_HEC_PCK
      Author      :   echizen_hua
@@ -124,13 +167,18 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
    G_SOURCE     CONSTANT VARCHAR2(30) := 'N_HEC';
    G_NEW_STATUS CONSTANT VARCHAR2(50) := 'NEW';
    G_MAX_RETURN_MSG_LEN CONSTANT PLS_INTEGER := 3500;
-   -- 1.1 日志 ID 按每次入口调用动态生成，避免包级状态在会话复用时串单。
-   G_LOG_ID   NUMBER;
+   -- vinsion@2026-05-21 重构：日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表，
+   --     移除 G_LOG_ID，接口级别日志统一通过 CUX_ERP_2_HEC_LOG 表记录。
+   G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
 
    TYPE T_REIMB_INVOICE_LINE_TBL IS TABLE OF CUX_REIMB_INVOICE_L%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_PREPAY_INVOICE_LINE_TBL IS TABLE OF CUX_CHECKS_REQUEST_L%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_PREPAY_NUM_APPLY_TBL IS TABLE OF CUX_ERP_PREPAY_NUM_APPLY%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_PAYMENT_SCHEDULES_TBL IS TABLE OF CUX_PAYMENT_SCHEDULES%ROWTYPE INDEX BY PLS_INTEGER;
+	 -- vinsion@2026-05-19 新增：取消核销记录表类型
+	 TYPE T_PREPAY_NUM_UPAPPLY_TBL IS TABLE OF CUX_ERP_PREPAY_NUM_UPAPPLY%ROWTYPE INDEX BY PLS_INTEGER;
+   -- vinsion@2026-05-22 新增：总账日记账接口记录表类型
+   TYPE T_GL_INTERFACE_TBL IS TABLE OF CUX_HEC_GL_INTERFACE%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_INDEX_MAP IS TABLE OF PLS_INTEGER INDEX BY PLS_INTEGER;
    TYPE T_VARCHAR_FLAG_MAP IS TABLE OF VARCHAR2(1) INDEX BY VARCHAR2(500);
 
@@ -297,26 +345,6 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
    END BUILD_EXCEPTION_RETURN_MSG;
 
    /*===============================================================
-     Program Name:   INIT_LOG_ID
-     Author      :   echizen_hua
-     Created     :   2026-04-28
-     Purpose     :   初始化本次接口调用日志 ID
-     Parameters  :   无
-     Return      :   无
-     Description :
-                  每次入口调用按序列生成独立日志 ID，便于串联单次调用日志。
-
-     Update History
-     Version    Date         Name             Description
-     --------  ----------   ---------------   --------------------
-     V1.0      2026-04-28   echizen_hua       Creation
-   ===============================================================*/
-   PROCEDURE INIT_LOG_ID IS
-   BEGIN
-      G_LOG_ID := CUX_TRACE_LOG_S.NEXTVAL;
-   END INIT_LOG_ID;
-
-   /*===============================================================
      Program Name:   FINALIZE_RETURN
      Author      :   echizen_hua
      Created     :   2026-04-28
@@ -397,26 +425,133 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
 
      Return      :   无
      Description :
-                  对 CUX_COMMON_UTL.LOG_MSG 做一层保护，避免日志异常影响主流程。
+                  改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG 输出调试日志，
+                  接口级结构化日志由 INIT_LOG_REC / HANDLE_SUCCESS / HANDLE_EXCEPTION 统一闭环。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     -- vinsion@2026-05-21 改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG
+     V1.1      2026-05-21   vinsion           改为调用 CUX_ERP_2_HEC_PUB.PUT_LOG
    ===============================================================*/
    PROCEDURE LOG_MSG(P_MSG           IN VARCHAR2,
                      P_FUNCTION_NAME IN VARCHAR2 DEFAULT NULL) IS
    BEGIN
-      CUX_COMMON_UTL.LOG_MSG(P_MSG           => P_MSG,
-                              P_PACKAGE_NAME  => G_PKG_NAME,
-                              P_FUNCTION_NAME => NVL(P_FUNCTION_NAME, 'UNKNOWN'),
-                              P_LOG_ID        => G_LOG_ID);
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || NVL(P_FUNCTION_NAME, 'UNKNOWN') || ': ' || P_MSG);
    EXCEPTION
       WHEN OTHERS THEN
          DBMS_OUTPUT.PUT_LINE('LOG_MSG失败: ' || G_PKG_NAME || '.' ||
                               NVL(P_FUNCTION_NAME, 'UNKNOWN') || ' - ' ||
                               P_MSG || ', ERR=' || SQLERRM);
    END LOG_MSG;
+
+   /*===============================================================
+     Program Name:   INIT_LOG_REC
+     Author      :   vinsion
+     Created     :   2026-05-21
+     Purpose     :   初始化接口日志
+     Parameters  :
+                   in   P_API_NAME          -- 接口名称
+                   in   P_REQ_MSG           -- 请求报文
+                   in   P_SOURCE_CODE       -- 来源编码
+                   out  P_LOG_REC           -- 日志记录
+     Return      :   无
+     Description :
+                   参考 CUX_DATABASE_HEC_PKG_V2.INIT_LOG_REC 实现，
+                   统一初始化日志记录并插入 CUX_ERP_2_HEC_LOG 表。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-21   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE INIT_LOG_REC(P_API_NAME    IN VARCHAR2,
+                          P_REQ_MSG     IN CLOB,
+                          P_SOURCE_CODE IN VARCHAR2,
+                          P_LOG_REC     OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.PACKAGE_NAME  := G_PKG_NAME;
+      -- 2 填充接口日志字段
+      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
+      -- 3 填充接口日志字段
+      P_LOG_REC.REQ_MSG       := P_REQ_MSG;
+      -- 4 填充接口日志字段
+      P_LOG_REC.STATUS        := 'R';
+      -- 5 填充接口日志字段
+      P_LOG_REC.SOURCE_CODE   := P_SOURCE_CODE;
+      -- 6 填充接口日志字段
+      P_LOG_REC.REQUEST_ID    := G_REQUEST_ID;
+      -- 7 写入接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'INSERT');
+   END INIT_LOG_REC;
+
+   /*===============================================================
+     Program Name:   HANDLE_SUCCESS
+     Author      :   vinsion
+     Created     :   2026-05-21
+     Purpose     :   成功结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_DATA     -- 返回数据
+     Return      :   无
+     Description :
+                   统一回写成功日志，更新 CUX_ERP_2_HEC_LOG 表状态为成功。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-21   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_SUCCESS(P_LOG_REC     IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                            P_RETURN_DATA IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := P_RETURN_DATA;
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS  := FND_API.G_RET_STS_SUCCESS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := NULL;
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_SUCCESS;
+
+   /*===============================================================
+     Program Name:   HANDLE_EXCEPTION
+     Author      :   vinsion
+     Created     :   2026-05-21
+     Purpose     :   异常结果统一收口
+     Parameters  :
+                   in out P_LOG_REC         -- 日志记录
+                   in     P_RETURN_STATUS   -- 返回状态
+                   in     P_RETURN_MESG     -- 返回消息
+     Return      :   无
+     Description :
+                   统一处理异常日志，更新 CUX_ERP_2_HEC_LOG 表状态和错误信息。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-21   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE HANDLE_EXCEPTION(P_LOG_REC       IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
+                              P_RETURN_STATUS IN VARCHAR2,
+                              P_RETURN_MESG   IN VARCHAR2) IS
+   BEGIN
+      -- 1 填充接口日志字段
+      P_LOG_REC.RET_MSG := '{"RETURN_STATUS":"' || REPLACE_LINE_FEED(P_RETURN_STATUS) ||
+                           '","RETURN_DATA":"' || REPLACE_LINE_FEED(P_RETURN_MESG) || '"}';
+      -- 2 填充接口日志字段
+      P_LOG_REC.STATUS := P_RETURN_STATUS;
+      -- 3 填充接口日志字段
+      P_LOG_REC.ERR_MSG := SUBSTR(P_RETURN_MESG, 1, 2000);
+      -- 4 更新接口日志
+      CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
+                                          P_OPERATE_CODE      => 'UPDATE');
+   END HANDLE_EXCEPTION;
 
    /*===============================================================
      Program Name:   REPLACE_LINE_FEED
@@ -866,6 +1001,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     V1.1      2026-05-19   echizen_hua       新增接收日期范围合理性校验：START <= END
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_HEADER(P_HEADER_REC    IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_STATUS OUT VARCHAR2,
@@ -890,6 +1026,19 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       ADD_REQUIRED_MSG(P_HEADER_REC.EMS_INVOICE_ID, 'EMS_INVOICE_ID', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_HEADER_REC.EMS_INVOICE_NUM, 'EMS_INVOICE_NUM', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_HEADER_REC.INT_STATUS, 'INT_STATUS', X_RETURN_MESG);
+
+      -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
+      -- 1.1 接收日期范围合理性：两端都填时必须 START <= END，
+      --     否则后续 PO 匹配 SQL 会以空集走错支，最终触发 1042 误导性报错。
+      IF P_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
+         AND P_HEADER_REC.RECEIVE_END_DATE IS NOT NULL
+         AND P_HEADER_REC.RECEIVE_START_DATE > P_HEADER_REC.RECEIVE_END_DATE THEN
+         APPEND_RETURN_MSG('接收开始日期不能晚于结束日期，RECEIVE_START_DATE=' ||
+                           TO_CHAR(P_HEADER_REC.RECEIVE_START_DATE, 'YYYY-MM-DD') ||
+                           '，RECEIVE_END_DATE=' ||
+                           TO_CHAR(P_HEADER_REC.RECEIVE_END_DATE, 'YYYY-MM-DD') || ';',
+                           X_RETURN_MESG);
+      END IF;
 
       IF X_RETURN_MESG IS NOT NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -918,6 +1067,8 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     V1.1      2026-05-19   echizen_hua       新增 PO_NUMBER/ITEM_CODE 组合校验：必须同时填或同时为空，
+                                              用于驱动处理包侧 PO 接收匹配路径
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
                                          P_LINE_INDEX    IN NUMBER,
@@ -938,6 +1089,20 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       ADD_REQUIRED_MSG(P_LINE_REC.SEGMENT5, L_PREFIX || '.SEGMENT5', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_LINE_REC.SEGMENT6, L_PREFIX || '.SEGMENT6', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_LINE_REC.SEGMENT7, L_PREFIX || '.SEGMENT7', X_RETURN_MESG);
+
+      -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
+      -- 1.1 PO_NUMBER 与 ITEM_CODE 必须同时填写或同时为空：
+      --     都填  → 处理包走 PO 接收匹配路径；
+      --     都不填 → 处理包走原费用报销路径；
+      --     只填一个 → 报错拦截，避免在处理包侧拿到不完整入参。
+      IF (P_LINE_REC.PO_NUMBER IS NULL) <> (P_LINE_REC.ITEM_CODE IS NULL) THEN
+         APPEND_RETURN_MSG(L_PREFIX ||
+                           '.PO_NUMBER 和 ITEM_CODE 必须同时填写或同时为空，当前 PO_NUMBER=' ||
+                           NVL(P_LINE_REC.PO_NUMBER, '<空>') ||
+                           '，ITEM_CODE=' ||
+                           NVL(P_LINE_REC.ITEM_CODE, '<空>') || ';',
+                           X_RETURN_MESG);
+      END IF;
 
       IF X_RETURN_MESG IS NOT NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -1244,7 +1409,8 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       L_LINE_MSG      VARCHAR2(4000);
       L_ALL_LINE_MSG  VARCHAR2(4000);
       L_EXISTS        NUMBER;
-      L_LINE_AMOUNT_TOTAL NUMBER := 0;
+      L_LINE_AMOUNT_TOTAL    NUMBER   := 0;
+      L_LINE_HAS_NULL_AMOUNT BOOLEAN  := FALSE;
       L_DUP_KEY       VARCHAR2(500);
       L_HAS_LINE_ERROR BOOLEAN;
       L_BULK_IDX      PLS_INTEGER;
@@ -1364,6 +1530,10 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
 
             IF NOT L_HAS_LINE_ERROR THEN
                L_LINE_COUNT := L_LINE_COUNT + 1;
+               -- 记录行金额是否存在 NULL，用于头行金额一致性校验前提判断
+               IF L_LINE_REC.ENTERED_AMOUNT IS NULL THEN
+                  L_LINE_HAS_NULL_AMOUNT := TRUE;
+               END IF;
                L_LINE_AMOUNT_TOTAL := L_LINE_AMOUNT_TOTAL + NVL(L_LINE_REC.ENTERED_AMOUNT, 0);
                L_LINE_TBL(L_LINE_COUNT) := L_LINE_REC;
                L_LINE_NO_MAP(L_LINE_COUNT) := I;
@@ -1377,14 +1547,75 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
+      -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
+      -- 3.0.1 同一张发票的所有行必须 PO 状态一致：
+      --       要么全部带 PO（PO_NUMBER 不为空），要么全部不带（PO_NUMBER 为空）。
+      --       业务上不接受"混合发票"（部分行带 PO、部分行不带 PO）。
+      DECLARE
+         L_HAS_PO_LINE     BOOLEAN := FALSE;
+         L_HAS_NON_PO_LINE BOOLEAN := FALSE;
+      BEGIN
+         FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+            IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
+               L_HAS_PO_LINE := TRUE;
+            ELSE
+               L_HAS_NON_PO_LINE := TRUE;
+            END IF;
+            IF L_HAS_PO_LINE AND L_HAS_NON_PO_LINE THEN
+               EXIT;
+            END IF;
+         END LOOP;
+
+         IF L_HAS_PO_LINE AND L_HAS_NON_PO_LINE THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '同一张发票的所有行必须 PO 状态一致，' ||
+                               '要么全部带 PO（PO_NUMBER 不为空），要么全部不带；' ||
+                               '不允许混合，请检查行级 PO_NUMBER;';
+            LOG_MSG(X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+         END IF;
+      END;
+
+      -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
+      -- 3.0 行存在 PO 匹配（PO_NUMBER 不为空）时，
+      --     头上 RECEIVE_START_DATE 与 RECEIVE_END_DATE 必须同时不为空，
+      --     否则处理包侧 PO 接收事务查询无法收敛。
+      DECLARE
+         L_HAS_PO_LINE BOOLEAN := FALSE;
+      BEGIN
+         FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+            IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
+               L_HAS_PO_LINE := TRUE;
+               EXIT;
+            END IF;
+         END LOOP;
+
+         IF L_HAS_PO_LINE
+            AND (L_HEADER_REC.RECEIVE_START_DATE IS NULL
+                 OR L_HEADER_REC.RECEIVE_END_DATE IS NULL) THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '存在 PO 接收匹配行（PO_NUMBER 不为空）时，' ||
+                               '头上 RECEIVE_START_DATE 和 RECEIVE_END_DATE 必填；当前 ' ||
+                               'RECEIVE_START_DATE=' ||
+                               NVL(TO_CHAR(L_HEADER_REC.RECEIVE_START_DATE, 'YYYY-MM-DD'), '<空>') ||
+                               '，RECEIVE_END_DATE=' ||
+                               NVL(TO_CHAR(L_HEADER_REC.RECEIVE_END_DATE, 'YYYY-MM-DD'), '<空>') || ';';
+            LOG_MSG(X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+         END IF;
+      END;
+
       -- 3.1 校验应付发票头行金额一致性，避免金额不一致单据进入中间表。
-      IF ROUND(NVL(L_HEADER_REC.ENTERED_AMOUNT, 0), 2) <> ROUND(NVL(L_LINE_AMOUNT_TOTAL, 0), 2) THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票头金额与行金额合计不一致，头金额=' ||
-                            TO_CHAR(L_HEADER_REC.ENTERED_AMOUNT) || '，行金额合计=' ||
-                            TO_CHAR(L_LINE_AMOUNT_TOTAL) || ';';
-         LOG_MSG(X_RETURN_MESG, L_API_NAME);
-         RAISE FND_API.G_EXC_ERROR;
+      --     前提：头金额和所有行金额均不为 NULL 时才做校验；任一为 NULL 则跳过。
+      IF L_HEADER_REC.ENTERED_AMOUNT IS NOT NULL AND NOT L_LINE_HAS_NULL_AMOUNT THEN
+         IF ROUND(L_HEADER_REC.ENTERED_AMOUNT, 2) <> ROUND(L_LINE_AMOUNT_TOTAL, 2) THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '发票头金额与行金额合计不一致，头金额=' ||
+                               TO_CHAR(L_HEADER_REC.ENTERED_AMOUNT) || '，行金额合计=' ||
+                               TO_CHAR(L_LINE_AMOUNT_TOTAL) || ';';
+            LOG_MSG(X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+         END IF;
       END IF;
 
       LOG_MSG('开始校验应付发票来源头ID幂等性，SOURCE=' ||
@@ -2665,6 +2896,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
+     V1.1      2026-05-21   vinsion           新增 CURRENT_PAY_AMOUNT 字段解析
    ===============================================================*/
    PROCEDURE PARSE_PAYMENT_SCHEDULES(P_JSON_DATA    IN JSON,
                                      X_SCHEDULE_REC IN OUT CUX_PAYMENT_SCHEDULES%ROWTYPE) IS
@@ -2680,6 +2912,8 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       X_SCHEDULE_REC.DUE_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'DUE_DATE');
       X_SCHEDULE_REC.GROSS_AMOUNT       := GET_NUMBER_VALUE(P_JSON_DATA, 'GROSS_AMOUNT');
       X_SCHEDULE_REC.PAYMENT_AMOUNT     := GET_NUMBER_VALUE(P_JSON_DATA, 'PAYMENT_AMOUNT');
+      -- vinsion@2026-05-21 新增：解析本次支付金额
+      X_SCHEDULE_REC.CURRENT_PAY_AMOUNT := GET_NUMBER_VALUE(P_JSON_DATA, 'CURRENT_PAY_AMOUNT');
       X_SCHEDULE_REC.FROZEN_FLAG        := JSON_EXT.GET_STRING(P_JSON_DATA, 'FROZEN_FLAG');
       X_SCHEDULE_REC.UPDATE_FLAG        := JSON_EXT.GET_STRING(P_JSON_DATA, 'UPDATE_FLAG');
       X_SCHEDULE_REC.INT_STATUS         := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_STATUS'), G_NEW_STATUS);
@@ -2763,6 +2997,535 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
    END VALIDATE_PAYMENT_SCHEDULES;
 
    /*===============================================================
+     Program Name:   PARSE_PREPAY_NUM_UPAPPLY
+     Author      :   vinsion
+     Created     :   2026-05-19
+     Purpose     :   解析取消核销信息 JSON 到接口表行记录
+     Parameters  :
+                  in     P_JSON_DATA       -- 请求 JSON 对象
+                  in out X_UPAPPLY_REC     -- 取消核销记录
+
+     Return      :   无
+     Description :
+                  字段直接按 CUX_ERP_PREPAY_NUM_UPAPPLY 表字段名读取；
+                  INTERFACE_ID 强制使用序列生成，不接收外部传入；
+                  OBJECT_VERSION_NUMBER 默认置 1，REQUEST_ID 保留为空。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-19   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE PARSE_PREPAY_NUM_UPAPPLY(P_JSON_DATA   IN JSON,
+                                      X_UPAPPLY_REC IN OUT CUX_ERP_PREPAY_NUM_UPAPPLY%ROWTYPE) IS
+   BEGIN
+      LOG_MSG('开始解析取消核销信息数据', 'PARSE_PREPAY_NUM_UPAPPLY');
+
+      X_UPAPPLY_REC.INTERFACE_ID         := CUX_ERP_PREPAY_NUM_UPAPPLY_S.NEXTVAL;
+      X_UPAPPLY_REC.SOURCE_ID            := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
+      X_UPAPPLY_REC.PROXY_USER           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
+      X_UPAPPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
+      X_UPAPPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
+      X_UPAPPLY_REC.VENDOR_ID            := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
+      X_UPAPPLY_REC.PREPAY_NUM           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PREPAY_NUM');
+      X_UPAPPLY_REC.AMOUNT               := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
+      X_UPAPPLY_REC.CURRENCY_CODE        := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
+      X_UPAPPLY_REC.APPLY_NUM            := JSON_EXT.GET_STRING(P_JSON_DATA, 'APPLY_NUM');
+      X_UPAPPLY_REC.INT_STATUS           := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_STATUS'),
+                                                G_NEW_STATUS);
+      X_UPAPPLY_REC.INT_MES              := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_MES');
+      X_UPAPPLY_REC.INT_CODE             := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_CODE');
+      X_UPAPPLY_REC.EMS_CHECK_ID         := GET_NUMBER_VALUE(P_JSON_DATA, 'EMS_CHECK_ID');
+      X_UPAPPLY_REC.EMS_CHECK_NUM        := JSON_EXT.GET_STRING(P_JSON_DATA, 'EMS_CHECK_NUM');
+      X_UPAPPLY_REC.EMS_INVOICE_ID       := GET_NUMBER_VALUE(P_JSON_DATA, 'EMS_INVOICE_ID');
+      X_UPAPPLY_REC.EMS_INVOICE_NUM      := JSON_EXT.GET_STRING(P_JSON_DATA, 'EMS_INVOICE_NUM');
+      X_UPAPPLY_REC.ATTRIBUTE1           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1');
+      X_UPAPPLY_REC.ATTRIBUTE2           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2');
+      X_UPAPPLY_REC.ATTRIBUTE3           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3');
+      X_UPAPPLY_REC.ATTRIBUTE4           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE4');
+      X_UPAPPLY_REC.ATTRIBUTE5           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE5');
+      X_UPAPPLY_REC.ATTRIBUTE6           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE6');
+      X_UPAPPLY_REC.ATTRIBUTE7           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE7');
+      X_UPAPPLY_REC.ATTRIBUTE8           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE8');
+      X_UPAPPLY_REC.ATTRIBUTE9           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9');
+      X_UPAPPLY_REC.ATTRIBUTE10          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10');
+      X_UPAPPLY_REC.ATTRIBUTE11          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11');
+      X_UPAPPLY_REC.ATTRIBUTE12          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12');
+      X_UPAPPLY_REC.ATTRIBUTE13          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13');
+      X_UPAPPLY_REC.ATTRIBUTE14          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14');
+      X_UPAPPLY_REC.ATTRIBUTE15          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15');
+      X_UPAPPLY_REC.ATTRIBUTE_CATEGORY   := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY');
+      X_UPAPPLY_REC.VENDOR_SITE_ID       := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
+      X_UPAPPLY_REC.CHECK_REQUEST_NUMBER := JSON_EXT.GET_STRING(P_JSON_DATA, 'CHECK_REQUEST_NUMBER');
+      X_UPAPPLY_REC.BILL_TYPE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'BILL_TYPE');
+      -- 1.1 内部关联 ID 不接收外部入参，保留为空由后续内部链路处理。
+      X_UPAPPLY_REC.CHECK_REQUEST_ID := NULL;
+      X_UPAPPLY_REC.FEE_LOAN_ID      := NULL;
+      X_UPAPPLY_REC.REPAY_INFO_L_ID  := NULL;
+      X_UPAPPLY_REC.MES_INTERFACE_ID := NULL;
+      -- 1.2 取消核销默认未锁定，版本号为 1，请求 ID 由并发程序回填。
+      X_UPAPPLY_REC.OBJECT_VERSION_NUMBER := 1;
+      X_UPAPPLY_REC.REQUEST_ID            := NULL;
+
+      X_UPAPPLY_REC.CREATION_DATE     := SYSDATE;
+      X_UPAPPLY_REC.CREATED_BY        := GET_USER_ID;
+      X_UPAPPLY_REC.LAST_UPDATE_DATE  := SYSDATE;
+      X_UPAPPLY_REC.LAST_UPDATED_BY   := GET_USER_ID;
+      X_UPAPPLY_REC.LAST_UPDATE_LOGIN := GET_LOGIN_ID;
+
+      LOG_MSG('取消核销信息解析完成，INTERFACE_ID=' || X_UPAPPLY_REC.INTERFACE_ID || ', SOURCE_ID=' ||
+              X_UPAPPLY_REC.SOURCE_ID || ', APPLY_NUM=' || X_UPAPPLY_REC.APPLY_NUM,
+              'PARSE_PREPAY_NUM_UPAPPLY');
+   END PARSE_PREPAY_NUM_UPAPPLY;
+
+   /*===============================================================
+        Program Name:   VALIDATE_PREPAY_NUM_UPAPPLY
+        Author      :   vinsion
+        Created     :   2026-05-19
+        Purpose     :   校验取消核销信息必填字段
+        Parameters  :
+                     in     P_UPAPPLY_REC     -- 取消核销记录
+                     out    X_RETURN_STATUS   -- 返回状态
+                     out    X_RETURN_MESG     -- 返回消息
+
+        Return      :   无
+        Description :
+                     按表约束和 SOURCE_ID 防重口径做最小必填校验。
+
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-05-19   vinsion           Creation
+      ===============================================================*/
+   PROCEDURE VALIDATE_PREPAY_NUM_UPAPPLY(P_UPAPPLY_REC   IN CUX_ERP_PREPAY_NUM_UPAPPLY%ROWTYPE,
+                                         X_RETURN_STATUS OUT VARCHAR2,
+                                         X_RETURN_MESG   OUT VARCHAR2) IS
+   BEGIN
+      LOG_MSG('开始校验取消核销信息，INTERFACE_ID=' || P_UPAPPLY_REC.INTERFACE_ID,
+              'VALIDATE_PREPAY_NUM_UPAPPLY');
+
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := NULL;
+
+      ADD_REQUIRED_MSG(P_UPAPPLY_REC.SOURCE_ID, 'SOURCE_ID', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_UPAPPLY_REC.PROXY_USER, 'PROXY_USER', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_UPAPPLY_REC.ORG_ID, 'ORG_ID', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_UPAPPLY_REC.INT_STATUS, 'INT_STATUS', X_RETURN_MESG);
+
+      IF X_RETURN_MESG IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         LOG_MSG('取消核销信息校验失败：' || X_RETURN_MESG, 'VALIDATE_PREPAY_NUM_UPAPPLY');
+      ELSE
+         LOG_MSG('取消核销信息校验通过', 'VALIDATE_PREPAY_NUM_UPAPPLY');
+      END IF;
+   END VALIDATE_PREPAY_NUM_UPAPPLY;
+
+   /*===============================================================
+        Program Name:   SAVE_PREPAY_NUM_UPAPPLY_DOC
+        Author      :   vinsion
+        Created     :   2026-05-19
+        Purpose     :   解析并插入 HEC 取消核销信息
+        Parameters  :
+                     in     P_REQUEST_DATA    -- JSON 请求报文
+                     out    X_SOURCE_NUM      -- 来源单号/来源ID
+                     out    X_RETURN_STATUS   -- 返回状态
+                     out    X_RETURN_MESG     -- 返回消息
+
+        Return      :   无
+        Description :
+                     接收取消核销信息，写入 CUX_ERP_PREPAY_NUM_UPAPPLY；
+                     支持 DATA 数组批量接收，兼容原单对象格式；
+                     按 SOURCE_ID 做幂等校验，并由唯一索引兜底并发重复写入。
+
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-05-19   vinsion           Creation
+      ===============================================================*/
+   PROCEDURE SAVE_PREPAY_NUM_UPAPPLY_DOC(P_REQUEST_DATA  IN CLOB,
+                                         X_SOURCE_NUM    OUT VARCHAR2,
+                                         X_RETURN_STATUS OUT VARCHAR2,
+                                         X_RETURN_MESG   OUT VARCHAR2) IS
+      L_API_NAME           VARCHAR2(50) := 'SAVE_PREPAY_NUM_UPAPPLY_DOC';
+      L_JSON_DATA          JSON;
+      L_JSON_LIST          JSON_LIST;
+      L_ROW_JSON           JSON;
+      L_UPAPPLY_REC        CUX_ERP_PREPAY_NUM_UPAPPLY%ROWTYPE;
+      L_UPAPPLY_TBL        T_PREPAY_NUM_UPAPPLY_TBL;
+      L_UPAPPLY_ROW_NO_MAP T_INDEX_MAP;
+      L_SEEN_SRC_MAP       T_VARCHAR_FLAG_MAP;
+      L_RECORD_COUNT       NUMBER := 0;
+      L_UPAPPLY_COUNT      NUMBER := 0;
+      L_EXISTS             NUMBER;
+      L_ROW_MESG           VARCHAR2(4000);
+      L_BATCH_MESG         VARCHAR2(4000);
+      L_DUP_KEY            VARCHAR2(500);
+      L_HAS_ROW_ERROR      BOOLEAN;
+      L_BULK_IDX           PLS_INTEGER;
+      L_BULK_ERR           PLS_INTEGER;
+      E_BULK_ERRORS EXCEPTION;
+      PRAGMA EXCEPTION_INIT(E_BULK_ERRORS, -24381);
+   BEGIN
+      LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := NULL;
+
+      BEGIN
+         L_JSON_DATA := JSON(P_REQUEST_DATA);
+      EXCEPTION
+         WHEN OTHERS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '请求报文不是合法的JSON对象，请检查报文格式;';
+            LOG_MSG(X_RETURN_MESG || ' SQLERRM=' || SQLERRM, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+      END;
+
+      -- 1.1 解析 DATA 数组批量接收取消核销记录，未传 DATA 时兼容原单对象格式。
+      BEGIN
+         L_JSON_LIST := JSON_EXT.GET_JSON_LIST(L_JSON_DATA, 'DATA');
+      EXCEPTION
+         WHEN OTHERS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '字段【DATA】解析异常：' || SQLERRM || '，请确保该字段为取消核销记录数组;';
+            LOG_MSG(X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+      END;
+
+      IF L_JSON_LIST IS NULL THEN
+         L_RECORD_COUNT := 1;
+         LOG_MSG('未传 DATA 数组，按兼容单对象格式处理取消核销记录', L_API_NAME);
+      ELSE
+         IF L_JSON_LIST.COUNT = 0 THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '字段【DATA】不能为空，至少需要一条取消核销记录;';
+            LOG_MSG(X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+         END IF;
+
+         L_RECORD_COUNT := L_JSON_LIST.COUNT;
+         LOG_MSG('DATA 数组解析完成，取消核销记录数=' || L_RECORD_COUNT, L_API_NAME);
+      END IF;
+
+      FOR I IN 1 .. L_RECORD_COUNT
+      LOOP
+         L_UPAPPLY_REC   := NULL;
+         L_ROW_MESG      := NULL;
+         L_HAS_ROW_ERROR := FALSE;
+
+         -- 2.1 捕获 DATA 行级解析异常，数字和日期格式错误按原始行号汇总返回。
+         BEGIN
+            IF L_JSON_LIST IS NULL THEN
+               L_ROW_JSON := L_JSON_DATA;
+            ELSE
+               L_ROW_JSON := JSON(L_JSON_LIST.GET(I));
+            END IF;
+
+            PARSE_PREPAY_NUM_UPAPPLY(P_JSON_DATA => L_ROW_JSON, X_UPAPPLY_REC => L_UPAPPLY_REC);
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_HAS_ROW_ERROR := TRUE;
+               X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+               L_ROW_MESG      := '第' || I || '行解析失败:' ||
+                                  REGEXP_REPLACE(REPLACE_LINE_FEED(SQLERRM), '^ORA-[0-9]+: ', '');
+               APPEND_RETURN_MSG(L_ROW_MESG || ';', L_BATCH_MESG);
+               LOG_MSG('取消核销第' || I || '行解析失败：' || SQLERRM, L_API_NAME);
+         END;
+
+         IF NOT L_HAS_ROW_ERROR THEN
+            VALIDATE_PREPAY_NUM_UPAPPLY(P_UPAPPLY_REC   => L_UPAPPLY_REC,
+                                        X_RETURN_STATUS => X_RETURN_STATUS,
+                                        X_RETURN_MESG   => L_ROW_MESG);
+
+            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               APPEND_RETURN_MSG('第' || I || '行:' || L_ROW_MESG || ';', L_BATCH_MESG);
+               LOG_MSG('取消核销第' || I || '行校验失败：' || L_ROW_MESG, L_API_NAME);
+            ELSE
+               L_DUP_KEY := L_UPAPPLY_REC.SOURCE_ID;
+               IF L_SEEN_SRC_MAP.EXISTS(L_DUP_KEY) THEN
+                  APPEND_RETURN_MSG('第' || I || '行.SOURCE_ID重复，值=' || L_DUP_KEY || ';',
+                                    L_BATCH_MESG);
+                  LOG_MSG('取消核销第' || I || '行报文内 SOURCE_ID 重复：' || L_DUP_KEY,
+                          L_API_NAME);
+               ELSE
+                  L_SEEN_SRC_MAP(L_DUP_KEY) := 'Y';
+
+                  LOG_MSG('开始校验取消核销来源ID幂等性，行序号=' || I || '，SOURCE_ID=' || L_UPAPPLY_REC.SOURCE_ID,
+                          L_API_NAME);
+                  SELECT COUNT(1)
+                    INTO L_EXISTS
+                    FROM DUAL
+                   WHERE EXISTS (SELECT 1
+                            FROM CUX_ERP_PREPAY_NUM_UPAPPLY
+                           WHERE SOURCE_ID = L_UPAPPLY_REC.SOURCE_ID);
+
+                  IF L_EXISTS > 0 THEN
+                     APPEND_RETURN_MSG('第' || I || '行取消核销来源ID已存在，SOURCE_ID=' ||
+                                       L_UPAPPLY_REC.SOURCE_ID || '，不允许重复接收;',
+                                       L_BATCH_MESG);
+                     LOG_MSG('取消核销第' || I || '行来源ID已存在：' || L_UPAPPLY_REC.SOURCE_ID,
+                             L_API_NAME);
+                  ELSE
+                     L_UPAPPLY_COUNT := L_UPAPPLY_COUNT + 1;
+                     L_UPAPPLY_TBL(L_UPAPPLY_COUNT) := L_UPAPPLY_REC;
+                     L_UPAPPLY_ROW_NO_MAP(L_UPAPPLY_COUNT) := I;
+
+                     IF X_SOURCE_NUM IS NULL THEN
+                        X_SOURCE_NUM := NVL(L_UPAPPLY_REC.APPLY_NUM, L_UPAPPLY_REC.SOURCE_ID);
+                     END IF;
+                  END IF;
+               END IF;
+            END IF;
+         END IF;
+      END LOOP;
+
+      IF L_BATCH_MESG IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := L_BATCH_MESG;
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      IF L_UPAPPLY_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '未解析到有效的取消核销记录;';
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      IF L_UPAPPLY_COUNT > 1 THEN
+         X_SOURCE_NUM := NVL(X_SOURCE_NUM, '取消核销批量') || '等' || L_UPAPPLY_COUNT || '条';
+      END IF;
+
+      -- 3.1 使用 FORALL 批量写入取消核销记录，批量异常按原始 DATA 行号返回。
+      LOG_MSG('开始批量写入取消核销记录，记录数=' || L_UPAPPLY_COUNT, L_API_NAME);
+      BEGIN
+         FORALL I IN 1 .. L_UPAPPLY_COUNT SAVE EXCEPTIONS
+            INSERT INTO CUX_ERP_PREPAY_NUM_UPAPPLY
+               (INTERFACE_ID,
+                SOURCE_ID,
+                PROXY_USER,
+                ORG_ID,
+                APPLY_DATE,
+                VENDOR_ID,
+                PREPAY_NUM,
+                AMOUNT,
+                CURRENCY_CODE,
+                APPLY_NUM,
+                INT_STATUS,
+                INT_MES,
+                INT_CODE,
+                EMS_CHECK_ID,
+                EMS_CHECK_NUM,
+                EMS_INVOICE_ID,
+                EMS_INVOICE_NUM,
+                LAST_UPDATE_DATE,
+                LAST_UPDATED_BY,
+                LAST_UPDATE_LOGIN,
+                CREATION_DATE,
+                CREATED_BY,
+                ATTRIBUTE1,
+                ATTRIBUTE2,
+                ATTRIBUTE3,
+                ATTRIBUTE4,
+                ATTRIBUTE5,
+                ATTRIBUTE6,
+                ATTRIBUTE7,
+                ATTRIBUTE8,
+                ATTRIBUTE9,
+                ATTRIBUTE10,
+                ATTRIBUTE11,
+                ATTRIBUTE12,
+                ATTRIBUTE13,
+                ATTRIBUTE14,
+                ATTRIBUTE15,
+                ATTRIBUTE_CATEGORY,
+                VENDOR_SITE_ID,
+                CHECK_REQUEST_ID,
+                CHECK_REQUEST_NUMBER,
+                FEE_LOAN_ID,
+                REPAY_INFO_L_ID,
+                BILL_TYPE,
+                MES_INTERFACE_ID,
+                OBJECT_VERSION_NUMBER,
+                REQUEST_ID)
+            VALUES
+               (L_UPAPPLY_TBL(I).INTERFACE_ID,
+                L_UPAPPLY_TBL(I).SOURCE_ID,
+                L_UPAPPLY_TBL(I).PROXY_USER,
+                L_UPAPPLY_TBL(I).ORG_ID,
+                L_UPAPPLY_TBL(I).APPLY_DATE,
+                L_UPAPPLY_TBL(I).VENDOR_ID,
+                L_UPAPPLY_TBL(I).PREPAY_NUM,
+                L_UPAPPLY_TBL(I).AMOUNT,
+                L_UPAPPLY_TBL(I).CURRENCY_CODE,
+                L_UPAPPLY_TBL(I).APPLY_NUM,
+                L_UPAPPLY_TBL(I).INT_STATUS,
+                L_UPAPPLY_TBL(I).INT_MES,
+                L_UPAPPLY_TBL(I).INT_CODE,
+                L_UPAPPLY_TBL(I).EMS_CHECK_ID,
+                L_UPAPPLY_TBL(I).EMS_CHECK_NUM,
+                L_UPAPPLY_TBL(I).EMS_INVOICE_ID,
+                L_UPAPPLY_TBL(I).EMS_INVOICE_NUM,
+                L_UPAPPLY_TBL(I).LAST_UPDATE_DATE,
+                L_UPAPPLY_TBL(I).LAST_UPDATED_BY,
+                L_UPAPPLY_TBL(I).LAST_UPDATE_LOGIN,
+                L_UPAPPLY_TBL(I).CREATION_DATE,
+                L_UPAPPLY_TBL(I).CREATED_BY,
+                L_UPAPPLY_TBL(I).ATTRIBUTE1,
+                L_UPAPPLY_TBL(I).ATTRIBUTE2,
+                L_UPAPPLY_TBL(I).ATTRIBUTE3,
+                L_UPAPPLY_TBL(I).ATTRIBUTE4,
+                L_UPAPPLY_TBL(I).ATTRIBUTE5,
+                L_UPAPPLY_TBL(I).ATTRIBUTE6,
+                L_UPAPPLY_TBL(I).ATTRIBUTE7,
+                L_UPAPPLY_TBL(I).ATTRIBUTE8,
+                L_UPAPPLY_TBL(I).ATTRIBUTE9,
+                L_UPAPPLY_TBL(I).ATTRIBUTE10,
+                L_UPAPPLY_TBL(I).ATTRIBUTE11,
+                L_UPAPPLY_TBL(I).ATTRIBUTE12,
+                L_UPAPPLY_TBL(I).ATTRIBUTE13,
+                L_UPAPPLY_TBL(I).ATTRIBUTE14,
+                L_UPAPPLY_TBL(I).ATTRIBUTE15,
+                L_UPAPPLY_TBL(I).ATTRIBUTE_CATEGORY,
+                L_UPAPPLY_TBL(I).VENDOR_SITE_ID,
+                L_UPAPPLY_TBL(I).CHECK_REQUEST_ID,
+                L_UPAPPLY_TBL(I).CHECK_REQUEST_NUMBER,
+                L_UPAPPLY_TBL(I).FEE_LOAN_ID,
+                L_UPAPPLY_TBL(I).REPAY_INFO_L_ID,
+                L_UPAPPLY_TBL(I).BILL_TYPE,
+                L_UPAPPLY_TBL(I).MES_INTERFACE_ID,
+                L_UPAPPLY_TBL(I).OBJECT_VERSION_NUMBER,
+                L_UPAPPLY_TBL(I).REQUEST_ID);
+      EXCEPTION
+         WHEN E_BULK_ERRORS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := NULL;
+
+            FOR J IN 1 .. SQL%BULK_EXCEPTIONS.COUNT
+            LOOP
+               L_BULK_IDX := SQL%BULK_EXCEPTIONS(J).ERROR_INDEX;
+               L_BULK_ERR := ABS(SQL%BULK_EXCEPTIONS(J).ERROR_CODE);
+
+               IF L_BULK_ERR = 1 THEN
+                  APPEND_RETURN_MSG('第' || L_UPAPPLY_ROW_NO_MAP(L_BULK_IDX) || '行.SOURCE_ID已存在，值=' || L_UPAPPLY_TBL(L_BULK_IDX)
+                                    .SOURCE_ID || ';',
+                                    X_RETURN_MESG);
+               ELSE
+                  APPEND_RETURN_MSG('第' || L_UPAPPLY_ROW_NO_MAP(L_BULK_IDX) || '行写入失败，ORA-' ||
+                                    L_BULK_ERR || '，SOURCE_ID=' || L_UPAPPLY_TBL(L_BULK_IDX)
+                                    .SOURCE_ID || ';',
+                                    X_RETURN_MESG);
+               END IF;
+            END LOOP;
+
+            LOG_MSG('取消核销批量写入失败：' || X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+      END;
+
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := '接收成功，取消核销记录数=' || L_UPAPPLY_COUNT || '，首条来源ID=' || L_UPAPPLY_TBL(1)
+                        .SOURCE_ID;
+
+      LOG_MSG(L_API_NAME || ' 处理完成：' || X_RETURN_MESG, L_API_NAME);
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         IF X_RETURN_MESG IS NULL THEN
+            X_RETURN_MESG := G_PKG_NAME || '.' || L_API_NAME || ':业务校验失败';
+         ELSE
+            X_RETURN_MESG := G_PKG_NAME || '.' || L_API_NAME || ':' || X_RETURN_MESG;
+         END IF;
+         LOG_MSG('业务异常：' || X_RETURN_MESG, L_API_NAME);
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
+         LOG_MSG('系统异常：' || L_API_NAME || '-SQLERRM:' || SQLERRM || '-' ||
+                 DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                 L_API_NAME);
+   END SAVE_PREPAY_NUM_UPAPPLY_DOC;
+
+   /*===============================================================
+        Program Name:   RECEIVE_PREPAY_NUM_UPAPPLY
+        Author      :   vinsion
+        Created     :   2026-05-19
+        Purpose     :   HEC 取消核销信息接收入口
+        Parameters  :
+                     in   P_REQUEST_DATA      -- 取消核销信息 JSON 请求报文
+
+        Return      :   CUX_REQUEST_RES_TBL   -- 返回处理状态和处理说明
+        Description :
+                     独立接收取消核销信息，写入 CUX_ERP_PREPAY_NUM_UPAPPLY。
+
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-05-19   vinsion           Creation
+      ===============================================================*/
+   FUNCTION RECEIVE_PREPAY_NUM_UPAPPLY(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      PRAGMA AUTONOMOUS_TRANSACTION;
+      L_API_NAME            VARCHAR2(50) := 'RECEIVE_PREPAY_NUM_UPAPPLY';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(4000);
+      L_SOURCE_NUM          VARCHAR2(200);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+   BEGIN
+      LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      IF P_REQUEST_DATA IS NULL THEN
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         L_RETURN_MESG   := '数据为空!';
+      ELSE
+         SAVE_PREPAY_NUM_UPAPPLY_DOC(P_REQUEST_DATA  => P_REQUEST_DATA,
+                                     X_SOURCE_NUM    => L_SOURCE_NUM,
+                                     X_RETURN_STATUS => L_RETURN_STATUS,
+                                     X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
+                     P_RETURN_STATUS => L_RETURN_STATUS,
+                     P_SOURCE_NUM    => L_SOURCE_NUM,
+                     P_RETURN_MESG   => L_RETURN_MESG,
+                     X_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+      RETURN L_CUX_REQUEST_RES_TBL;
+   EXCEPTION
+      WHEN OTHERS THEN
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
+         LOG_MSG('系统异常：' || L_API_NAME || '-SQLERRM:' || SQLERRM || '-' ||
+                 DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                 L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
+         FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
+                        P_RETURN_STATUS => L_RETURN_STATUS,
+                        P_SOURCE_NUM    => L_SOURCE_NUM,
+                        P_RETURN_MESG   => L_RETURN_MESG,
+                        X_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END RECEIVE_PREPAY_NUM_UPAPPLY;
+
+   /*===============================================================
      Program Name:   SAVE_PAYMENT_SCHEDULES_DOC
      Author      :   echizen_hua
      Created     :   2026-05-01
@@ -2784,6 +3547,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-05-06   echizen_hua       Support DATA array batch receive
+     V1.2      2026-05-21   vinsion           INSERT 增加 CURRENT_PAY_AMOUNT 字段
    ===============================================================*/
    PROCEDURE SAVE_PAYMENT_SCHEDULES_DOC(P_REQUEST_DATA  IN CLOB,
                                         X_SOURCE_NUM    OUT VARCHAR2,
@@ -2962,6 +3726,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
                 DUE_DATE,
                 GROSS_AMOUNT,
                 PAYMENT_AMOUNT,
+                CURRENT_PAY_AMOUNT,
                 FROZEN_FLAG,
                 UPDATE_FLAG,
                 INT_STATUS,
@@ -2998,6 +3763,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
                 L_SCHEDULE_TBL(I).DUE_DATE,
                 L_SCHEDULE_TBL(I).GROSS_AMOUNT,
                 L_SCHEDULE_TBL(I).PAYMENT_AMOUNT,
+                L_SCHEDULE_TBL(I).CURRENT_PAY_AMOUNT,
                 L_SCHEDULE_TBL(I).FROZEN_FLAG,
                 L_SCHEDULE_TBL(I).UPDATE_FLAG,
                 L_SCHEDULE_TBL(I).INT_STATUS,
@@ -3073,6 +3839,572 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
    END SAVE_PAYMENT_SCHEDULES_DOC;
 
    /*===============================================================
+     Program Name:   PARSE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   解析总账日记账 JSON 到接口表行记录
+     Parameters  :
+                  in     P_JSON_DATA       -- 请求 JSON 对象
+                  in out X_GL_REC           -- 日记账记录
+
+     Return      :   无
+     Description :
+                  字段直接按 CUX_HEC_GL_INTERFACE 表字段名读取；
+                  INTERFACE_ID 强制使用序列生成，不接收外部传入。
+                  日期格式兼容 YYYY/MM/DD 和 YYYY-MM-DD。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           新增 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段解析
+   ===============================================================*/
+   PROCEDURE PARSE_GL_INTERFACE(P_JSON_DATA IN JSON,
+                                X_GL_REC    IN OUT CUX_HEC_GL_INTERFACE%ROWTYPE) IS
+      L_DATE_TEXT VARCHAR2(50);
+   BEGIN
+      LOG_MSG('开始解析总账日记账数据', 'PARSE_GL_INTERFACE');
+
+      -- 1.1 使用序列生成接口表主键
+      X_GL_REC.INTERFACE_ID := CUX.CUX_HEC_GL_INTERFACE_S.NEXTVAL;
+
+      -- 1.2 解析截图中的业务字段
+      X_GL_REC.OU_CODE                  := GET_NUMBER_VALUE(P_JSON_DATA, 'OU_CODE');
+      X_GL_REC.CURRENCY_CODE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
+      X_GL_REC.USER_JE_CATEGORY_NAME    := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_CATEGORY_NAME');
+      X_GL_REC.USER_JE_SOURCE_NAME      := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_SOURCE_NAME');
+
+      -- 1.3 日期兼容 YYYY/MM/DD 和 YYYY-MM-DD 两种格式
+      L_DATE_TEXT := JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNTING_DATE');
+      IF L_DATE_TEXT IS NOT NULL THEN
+         L_DATE_TEXT := REPLACE(L_DATE_TEXT, '/', '-');
+         BEGIN
+            X_GL_REC.ACCOUNTING_DATE := TO_DATE(L_DATE_TEXT, 'YYYY-MM-DD');
+         EXCEPTION
+            WHEN OTHERS THEN
+               LOG_MSG('日期格式无法识别: KEY=ACCOUNTING_DATE, 原始值=' ||
+                       JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNTING_DATE'), 'PARSE_GL_INTERFACE');
+               RAISE_APPLICATION_ERROR(-20001,
+                                       '字段【ACCOUNTING_DATE】日期格式错误，当前值=' ||
+                                       JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNTING_DATE') ||
+                                       '，支持 YYYY/MM/DD 或 YYYY-MM-DD');
+         END;
+      END IF;
+
+      X_GL_REC.PERIOD_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'PERIOD_NAME');
+      X_GL_REC.CONCATENATED_SEGMENTS    := JSON_EXT.GET_STRING(P_JSON_DATA, 'CONCATENATED_SEGMENTS');
+      X_GL_REC.TRANSACTION_QUANTITY     := GET_NUMBER_VALUE(P_JSON_DATA, 'TRANSACTION_QUANTITY');
+      X_GL_REC.AMOUNT                   := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
+      X_GL_REC.REFERENCE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE1');
+      X_GL_REC.REFERENCE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE2');
+      X_GL_REC.REFERENCE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE4');
+      X_GL_REC.REFERENCE10              := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE10');
+      X_GL_REC.USER_CURRENCY_CONVERSION := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_CURRENCY_CONVERSION');
+      X_GL_REC.CURRENCY_CONVERSION_RATE := GET_NUMBER_VALUE(P_JSON_DATA, 'CURRENCY_CONVERSION_RATE');
+      X_GL_REC.DESCRIPTION              := JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION');
+      X_GL_REC.SOURCE_CODE              := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_CODE'), G_SOURCE);
+      X_GL_REC.SOURCE_LINE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'SOURCE_LINE_ID');
+      X_GL_REC.SOURCE_REFERENCE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_REFERENCE');
+
+      -- vinsion@2026-05-22 新增：ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段解析
+      X_GL_REC.ATTRIBUTE_CATEGORY       := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY');
+      X_GL_REC.ATTRIBUTE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1');
+      X_GL_REC.ATTRIBUTE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2');
+      X_GL_REC.ATTRIBUTE3               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3');
+      X_GL_REC.ATTRIBUTE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE4');
+      X_GL_REC.ATTRIBUTE5               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE5');
+      X_GL_REC.ATTRIBUTE6               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE6');
+      X_GL_REC.ATTRIBUTE7               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE7');
+      X_GL_REC.ATTRIBUTE8               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE8');
+      X_GL_REC.ATTRIBUTE9               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9');
+      X_GL_REC.ATTRIBUTE10              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10');
+      X_GL_REC.ATTRIBUTE11              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11');
+      X_GL_REC.ATTRIBUTE12              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12');
+      X_GL_REC.ATTRIBUTE13              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13');
+      X_GL_REC.ATTRIBUTE14              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14');
+      X_GL_REC.ATTRIBUTE15              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15');
+
+      -- 1.4 接口处理控制字段
+      X_GL_REC.PROCESS_STATUS := G_NEW_STATUS;
+      X_GL_REC.OBJECT_VERSION_NUMBER := 1;
+
+      -- 1.5 审计字段
+      X_GL_REC.CREATION_DATE     := SYSDATE;
+      X_GL_REC.CREATED_BY        := GET_USER_ID;
+      X_GL_REC.LAST_UPDATE_DATE  := SYSDATE;
+      X_GL_REC.LAST_UPDATED_BY   := GET_USER_ID;
+      X_GL_REC.LAST_UPDATE_LOGIN := GET_LOGIN_ID;
+
+      LOG_MSG('日记账解析完成，INTERFACE_ID=' || X_GL_REC.INTERFACE_ID ||
+              ', OU_CODE=' || X_GL_REC.OU_CODE ||
+              ', AMOUNT=' || X_GL_REC.AMOUNT, 'PARSE_GL_INTERFACE');
+   END PARSE_GL_INTERFACE;
+
+   /*===============================================================
+     Program Name:   VALIDATE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   校验总账日记账必填字段
+     Parameters  :
+                  in     P_GL_REC           -- 日记账记录
+                  in     P_ROW_INDEX        -- 当前行序号
+                  out    X_RETURN_STATUS    -- 返回状态
+                  out    X_RETURN_MESG      -- 返回消息
+
+     Return      :   无
+     Description :
+                  按 CUX_HEC_GL_INTERFACE 当前 NOT NULL 字段做最小必填校验。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+   ===============================================================*/
+   PROCEDURE VALIDATE_GL_INTERFACE(P_GL_REC        IN CUX_HEC_GL_INTERFACE%ROWTYPE,
+                                   P_ROW_INDEX     IN NUMBER,
+                                   X_RETURN_STATUS OUT VARCHAR2,
+                                   X_RETURN_MESG   OUT VARCHAR2) IS
+      L_PREFIX VARCHAR2(100);
+   BEGIN
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := NULL;
+      L_PREFIX        := '第' || P_ROW_INDEX || '行';
+
+      ADD_REQUIRED_MSG(P_GL_REC.OU_CODE, L_PREFIX || '.OU_CODE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.CURRENCY_CODE, L_PREFIX || '.CURRENCY_CODE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.USER_JE_CATEGORY_NAME, L_PREFIX || '.USER_JE_CATEGORY_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.USER_JE_SOURCE_NAME, L_PREFIX || '.USER_JE_SOURCE_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.ACCOUNTING_DATE, L_PREFIX || '.ACCOUNTING_DATE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.PERIOD_NAME, L_PREFIX || '.PERIOD_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.CONCATENATED_SEGMENTS, L_PREFIX || '.CONCATENATED_SEGMENTS', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.AMOUNT, L_PREFIX || '.AMOUNT', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_GL_REC.SOURCE_CODE, L_PREFIX || '.SOURCE_CODE', X_RETURN_MESG);
+
+      IF X_RETURN_MESG IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         LOG_MSG('日记账校验失败：' || X_RETURN_MESG, 'VALIDATE_GL_INTERFACE');
+      END IF;
+   END VALIDATE_GL_INTERFACE;
+
+   /*===============================================================
+     Program Name:   SAVE_GL_INTERFACE_DOC
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   解析并插入 HEC 总账日记账数据
+     Parameters  :
+                  in     P_REQUEST_DATA     -- JSON 请求报文
+                  out    X_SOURCE_NUM       -- 来源单号
+                  out    X_RETURN_STATUS    -- 返回状态
+                  out    X_RETURN_MESG      -- 返回消息
+
+     Return      :   无
+     Description :
+                  参考付款计划接收流程，支持 JSON 数组多行接收，
+                  按 SOURCE_CODE + SOURCE_LINE_ID 做幂等校验。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           INSERT 增加 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 字段
+   ===============================================================*/
+   PROCEDURE SAVE_GL_INTERFACE_DOC(P_REQUEST_DATA  IN CLOB,
+                                   X_SOURCE_NUM    OUT VARCHAR2,
+                                   X_RETURN_STATUS OUT VARCHAR2,
+                                   X_RETURN_MESG   OUT VARCHAR2) IS
+      L_API_NAME       VARCHAR2(50) := 'SAVE_GL_INTERFACE_DOC';
+      L_JSON_DATA      JSON;
+      L_JSON_LIST      JSON_LIST;
+      L_ROW_JSON       JSON;
+      L_GL_REC         CUX_HEC_GL_INTERFACE%ROWTYPE;
+      L_GL_TBL         T_GL_INTERFACE_TBL;
+      L_GL_ROW_NO_MAP  T_INDEX_MAP;
+      L_SEEN_SRC_MAP   T_VARCHAR_FLAG_MAP;
+      L_RECORD_COUNT   NUMBER := 0;
+      L_GL_COUNT       NUMBER := 0;
+      L_EXISTS         NUMBER;
+      L_ROW_MESG       VARCHAR2(4000);
+      L_BATCH_MESG     VARCHAR2(4000);
+      L_DUP_KEY        VARCHAR2(500);
+      L_HAS_ROW_ERROR  BOOLEAN;
+      L_BULK_IDX       PLS_INTEGER;
+      L_BULK_ERR       PLS_INTEGER;
+      E_BULK_ERRORS    EXCEPTION;
+      PRAGMA EXCEPTION_INIT(E_BULK_ERRORS, -24381);
+   BEGIN
+      LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := NULL;
+
+      BEGIN
+         L_JSON_DATA := JSON(P_REQUEST_DATA);
+      EXCEPTION
+         WHEN OTHERS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '请求报文不是合法的JSON对象，请检查报文格式;';
+            LOG_MSG(X_RETURN_MESG || ' SQLERRM=' || SQLERRM, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+      END;
+
+      -- 1.1 解析 JSON 数组批量接收日记账记录，未传数组时兼容单对象格式
+      BEGIN
+         L_JSON_LIST := JSON_EXT.GET_JSON_LIST(L_JSON_DATA, 'DATA');
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_JSON_LIST := NULL;
+      END;
+
+      IF L_JSON_LIST IS NULL THEN
+         L_RECORD_COUNT := 1;
+         LOG_MSG('未传 DATA 数组，按兼容单对象格式处理日记账记录', L_API_NAME);
+      ELSE
+         IF L_JSON_LIST.COUNT = 0 THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '字段【DATA】不能为空，至少需要一条日记账记录;';
+            LOG_MSG(X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+         END IF;
+
+         L_RECORD_COUNT := L_JSON_LIST.COUNT;
+         LOG_MSG('DATA 数组解析完成，日记账记录数=' || L_RECORD_COUNT, L_API_NAME);
+      END IF;
+
+      FOR I IN 1 .. L_RECORD_COUNT LOOP
+         L_GL_REC      := NULL;
+         L_ROW_MESG    := NULL;
+         L_HAS_ROW_ERROR := FALSE;
+
+         -- 2.1 捕获行级解析异常
+         BEGIN
+            IF L_JSON_LIST IS NULL THEN
+               L_ROW_JSON := L_JSON_DATA;
+            ELSE
+               L_ROW_JSON := JSON(L_JSON_LIST.GET(I));
+            END IF;
+
+            PARSE_GL_INTERFACE(P_JSON_DATA => L_ROW_JSON,
+                               X_GL_REC    => L_GL_REC);
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_HAS_ROW_ERROR := TRUE;
+               X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+               L_ROW_MESG      := '第' || I || '行解析失败:' ||
+                                  REGEXP_REPLACE(REPLACE_LINE_FEED(SQLERRM),
+                                                 '^ORA-[0-9]+: ',
+                                                 '');
+               APPEND_RETURN_MSG(L_ROW_MESG || ';', L_BATCH_MESG);
+               LOG_MSG('日记账第' || I || '行解析失败：' || SQLERRM, L_API_NAME);
+         END;
+
+         IF NOT L_HAS_ROW_ERROR THEN
+            VALIDATE_GL_INTERFACE(P_GL_REC        => L_GL_REC,
+                                  P_ROW_INDEX     => I,
+                                  X_RETURN_STATUS => X_RETURN_STATUS,
+                                  X_RETURN_MESG   => L_ROW_MESG);
+
+            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               APPEND_RETURN_MSG('第' || I || '行:' || L_ROW_MESG || ';', L_BATCH_MESG);
+               LOG_MSG('日记账第' || I || '行校验失败：' || L_ROW_MESG, L_API_NAME);
+            ELSE
+               L_DUP_KEY := NVL(L_GL_REC.SOURCE_CODE, '#NULL#') || '|' ||
+                            NVL(TO_CHAR(L_GL_REC.SOURCE_LINE_ID), '#NULL#');
+               IF L_SEEN_SRC_MAP.EXISTS(L_DUP_KEY) THEN
+                  APPEND_RETURN_MSG('第' || I || '行.SOURCE_CODE+SOURCE_LINE_ID重复，值=' ||
+                                    L_DUP_KEY || ';',
+                                    L_BATCH_MESG);
+                  LOG_MSG('日记账第' || I || '行报文内 SOURCE_CODE+SOURCE_LINE_ID 重复：' ||
+                          L_DUP_KEY, L_API_NAME);
+               ELSE
+                  L_SEEN_SRC_MAP(L_DUP_KEY) := 'Y';
+
+                  -- 2.2 幂等校验：数据库已存在则跳过
+                  IF L_GL_REC.SOURCE_LINE_ID IS NOT NULL THEN
+                     SELECT COUNT(1)
+                       INTO L_EXISTS
+                       FROM DUAL
+                      WHERE EXISTS (SELECT 1
+                                      FROM CUX_HEC_GL_INTERFACE
+                                     WHERE SOURCE_CODE = L_GL_REC.SOURCE_CODE
+                                       AND SOURCE_LINE_ID = L_GL_REC.SOURCE_LINE_ID);
+
+                     IF L_EXISTS > 0 THEN
+                        APPEND_RETURN_MSG('第' || I || '行日记账来源ID已存在，SOURCE_CODE=' ||
+                                          L_GL_REC.SOURCE_CODE || '，SOURCE_LINE_ID=' ||
+                                          L_GL_REC.SOURCE_LINE_ID || '，不允许重复接收;',
+                                          L_BATCH_MESG);
+                        LOG_MSG('日记账第' || I || '行来源ID已存在：' ||
+                                L_GL_REC.SOURCE_CODE || '|' || L_GL_REC.SOURCE_LINE_ID, L_API_NAME);
+                     ELSE
+                        L_GL_COUNT := L_GL_COUNT + 1;
+                        L_GL_TBL(L_GL_COUNT) := L_GL_REC;
+                        L_GL_ROW_NO_MAP(L_GL_COUNT) := I;
+
+                        IF X_SOURCE_NUM IS NULL THEN
+                           X_SOURCE_NUM := NVL(L_GL_REC.REFERENCE1, L_GL_REC.INTERFACE_ID);
+                        END IF;
+                     END IF;
+                  ELSE
+                     L_GL_COUNT := L_GL_COUNT + 1;
+                     L_GL_TBL(L_GL_COUNT) := L_GL_REC;
+                     L_GL_ROW_NO_MAP(L_GL_COUNT) := I;
+
+                     IF X_SOURCE_NUM IS NULL THEN
+                        X_SOURCE_NUM := NVL(L_GL_REC.REFERENCE1, L_GL_REC.INTERFACE_ID);
+                     END IF;
+                  END IF;
+               END IF;
+            END IF;
+         END IF;
+      END LOOP;
+
+      IF L_BATCH_MESG IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := L_BATCH_MESG;
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      IF L_GL_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '未解析到有效的日记账记录;';
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      IF L_GL_COUNT > 1 THEN
+         X_SOURCE_NUM := NVL(X_SOURCE_NUM, '日记账批量') || '等' || L_GL_COUNT || '条';
+      END IF;
+
+      -- 3.1 使用 FORALL 批量写入日记账记录
+      LOG_MSG('开始批量写入日记账记录，记录数=' || L_GL_COUNT, L_API_NAME);
+      BEGIN
+         FORALL I IN 1 .. L_GL_COUNT SAVE EXCEPTIONS
+            INSERT INTO CUX_HEC_GL_INTERFACE
+               (INTERFACE_ID,
+                OU_CODE,
+                CURRENCY_CODE,
+                USER_JE_CATEGORY_NAME,
+                USER_JE_SOURCE_NAME,
+                ACCOUNTING_DATE,
+                PERIOD_NAME,
+                CONCATENATED_SEGMENTS,
+                TRANSACTION_QUANTITY,
+                AMOUNT,
+                REFERENCE1,
+                REFERENCE2,
+                REFERENCE4,
+                REFERENCE10,
+                USER_CURRENCY_CONVERSION,
+                CURRENCY_CONVERSION_RATE,
+                DESCRIPTION,
+                SOURCE_CODE,
+                SOURCE_LINE_ID,
+                SOURCE_REFERENCE,
+                PROCESS_STATUS,
+                PROCESS_MESSAGE,
+                PROCESS_DATE,
+                PROCESS_GROUP_ID,
+                OBJECT_VERSION_NUMBER,
+                CREATION_DATE,
+                CREATED_BY,
+                LAST_UPDATE_DATE,
+                LAST_UPDATED_BY,
+                LAST_UPDATE_LOGIN,
+                REQUEST_ID,
+                ATTRIBUTE_CATEGORY,
+                ATTRIBUTE1,
+                ATTRIBUTE2,
+                ATTRIBUTE3,
+                ATTRIBUTE4,
+                ATTRIBUTE5,
+                ATTRIBUTE6,
+                ATTRIBUTE7,
+                ATTRIBUTE8,
+                ATTRIBUTE9,
+                ATTRIBUTE10,
+                ATTRIBUTE11,
+                ATTRIBUTE12,
+                ATTRIBUTE13,
+                ATTRIBUTE14,
+                ATTRIBUTE15)
+            VALUES
+               (L_GL_TBL(I).INTERFACE_ID,
+                L_GL_TBL(I).OU_CODE,
+                L_GL_TBL(I).CURRENCY_CODE,
+                L_GL_TBL(I).USER_JE_CATEGORY_NAME,
+                L_GL_TBL(I).USER_JE_SOURCE_NAME,
+                L_GL_TBL(I).ACCOUNTING_DATE,
+                L_GL_TBL(I).PERIOD_NAME,
+                L_GL_TBL(I).CONCATENATED_SEGMENTS,
+                L_GL_TBL(I).TRANSACTION_QUANTITY,
+                L_GL_TBL(I).AMOUNT,
+                L_GL_TBL(I).REFERENCE1,
+                L_GL_TBL(I).REFERENCE2,
+                L_GL_TBL(I).REFERENCE4,
+                L_GL_TBL(I).REFERENCE10,
+                L_GL_TBL(I).USER_CURRENCY_CONVERSION,
+                L_GL_TBL(I).CURRENCY_CONVERSION_RATE,
+                L_GL_TBL(I).DESCRIPTION,
+                L_GL_TBL(I).SOURCE_CODE,
+                L_GL_TBL(I).SOURCE_LINE_ID,
+                L_GL_TBL(I).SOURCE_REFERENCE,
+                L_GL_TBL(I).PROCESS_STATUS,
+                L_GL_TBL(I).PROCESS_MESSAGE,
+                L_GL_TBL(I).PROCESS_DATE,
+                L_GL_TBL(I).PROCESS_GROUP_ID,
+                L_GL_TBL(I).OBJECT_VERSION_NUMBER,
+                L_GL_TBL(I).CREATION_DATE,
+                L_GL_TBL(I).CREATED_BY,
+                L_GL_TBL(I).LAST_UPDATE_DATE,
+                L_GL_TBL(I).LAST_UPDATED_BY,
+                L_GL_TBL(I).LAST_UPDATE_LOGIN,
+                L_GL_TBL(I).REQUEST_ID,
+                L_GL_TBL(I).ATTRIBUTE_CATEGORY,
+                L_GL_TBL(I).ATTRIBUTE1,
+                L_GL_TBL(I).ATTRIBUTE2,
+                L_GL_TBL(I).ATTRIBUTE3,
+                L_GL_TBL(I).ATTRIBUTE4,
+                L_GL_TBL(I).ATTRIBUTE5,
+                L_GL_TBL(I).ATTRIBUTE6,
+                L_GL_TBL(I).ATTRIBUTE7,
+                L_GL_TBL(I).ATTRIBUTE8,
+                L_GL_TBL(I).ATTRIBUTE9,
+                L_GL_TBL(I).ATTRIBUTE10,
+                L_GL_TBL(I).ATTRIBUTE11,
+                L_GL_TBL(I).ATTRIBUTE12,
+                L_GL_TBL(I).ATTRIBUTE13,
+                L_GL_TBL(I).ATTRIBUTE14,
+                L_GL_TBL(I).ATTRIBUTE15);
+      EXCEPTION
+         WHEN E_BULK_ERRORS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := NULL;
+
+            FOR J IN 1 .. SQL%BULK_EXCEPTIONS.COUNT LOOP
+               L_BULK_IDX := SQL%BULK_EXCEPTIONS(J).ERROR_INDEX;
+               L_BULK_ERR := ABS(SQL%BULK_EXCEPTIONS(J).ERROR_CODE);
+
+               IF L_BULK_ERR = 1 THEN
+                  APPEND_RETURN_MSG('第' || L_GL_ROW_NO_MAP(L_BULK_IDX) ||
+                                    '行.SOURCE_CODE+SOURCE_LINE_ID已存在;',
+                                    X_RETURN_MESG);
+               ELSE
+                  APPEND_RETURN_MSG('第' || L_GL_ROW_NO_MAP(L_BULK_IDX) ||
+                                    '行写入失败，ORA-' || L_BULK_ERR ||
+                                    '，INTERFACE_ID=' ||
+                                    TO_CHAR(L_GL_TBL(L_BULK_IDX).INTERFACE_ID) || ';',
+                                    X_RETURN_MESG);
+               END IF;
+            END LOOP;
+
+            LOG_MSG('日记账批量写入失败：' || X_RETURN_MESG, L_API_NAME);
+            RAISE FND_API.G_EXC_ERROR;
+      END;
+
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := '接收成功，日记账记录数=' || L_GL_COUNT ||
+                         '，首条INTERFACE_ID=' || L_GL_TBL(1).INTERFACE_ID;
+
+      LOG_MSG(L_API_NAME || ' 处理完成：' || X_RETURN_MESG, L_API_NAME);
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         IF X_RETURN_MESG IS NULL THEN
+            X_RETURN_MESG := G_PKG_NAME || '.' || L_API_NAME || ':业务校验失败';
+         ELSE
+            X_RETURN_MESG := G_PKG_NAME || '.' || L_API_NAME || ':' || X_RETURN_MESG;
+         END IF;
+         LOG_MSG('业务异常：' || X_RETURN_MESG, L_API_NAME);
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
+         LOG_MSG('系统异常：' || L_API_NAME || '-SQLERRM:' ||
+                 SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+   END SAVE_GL_INTERFACE_DOC;
+
+   /*===============================================================
+     Program Name:   RECEIVE_GL_INTERFACE
+     Author      :   vinsion
+     Created     :   2026-05-22
+     Purpose     :   HEC 总账日记账接口数据接收入口
+     Parameters  :
+                  in   P_REQUEST_DATA      -- 日记账 JSON 数组请求报文
+
+     Return      :   CUX_REQUEST_RES_TBL   -- 返回处理状态和处理说明
+     Description :
+                  独立接收总账日记账数据，写入 CUX_HEC_GL_INTERFACE；
+                  支持 DATA 数组多行接收，并兼容原单对象格式。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-05-22   vinsion           新增 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段
+   ===============================================================*/
+   FUNCTION RECEIVE_GL_INTERFACE(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      PRAGMA AUTONOMOUS_TRANSACTION;
+      L_API_NAME            VARCHAR2(50) := 'RECEIVE_GL_INTERFACE';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(4000);
+      L_SOURCE_NUM          VARCHAR2(200);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+   BEGIN
+      LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      IF P_REQUEST_DATA IS NULL THEN
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         L_RETURN_MESG   := '数据为空!';
+      ELSE
+         SAVE_GL_INTERFACE_DOC(P_REQUEST_DATA  => P_REQUEST_DATA,
+                               X_SOURCE_NUM    => L_SOURCE_NUM,
+                               X_RETURN_STATUS => L_RETURN_STATUS,
+                               X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
+                     P_RETURN_STATUS => L_RETURN_STATUS,
+                     P_SOURCE_NUM    => L_SOURCE_NUM,
+                     P_RETURN_MESG   => L_RETURN_MESG,
+                     X_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+      RETURN L_CUX_REQUEST_RES_TBL;
+   EXCEPTION
+      WHEN OTHERS THEN
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
+         LOG_MSG('系统异常：' || L_API_NAME ||
+                 '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
+         FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
+                        P_RETURN_STATUS => L_RETURN_STATUS,
+                        P_SOURCE_NUM    => L_SOURCE_NUM,
+                        P_RETURN_MESG   => L_RETURN_MESG,
+                        X_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END RECEIVE_GL_INTERFACE;
+
+   /*===============================================================
      Program Name:   RECEIVE_REIMB_INVOICE
      Author      :   echizen_hua
      Created     :   2026-04-28
@@ -3096,9 +4428,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       L_RETURN_MESG         VARCHAR2(4000);
       L_SOURCE_NUM          VARCHAR2(50);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3108,6 +4447,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
                                 X_SOURCE_NUM    => L_SOURCE_NUM,
                                 X_RETURN_STATUS => L_RETURN_STATUS,
                                 X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3122,6 +4471,10 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3154,9 +4507,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       L_RETURN_MESG         VARCHAR2(4000);
       L_SOURCE_NUM          VARCHAR2(50);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3166,6 +4526,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
                                  X_SOURCE_NUM    => L_SOURCE_NUM,
                                  X_RETURN_STATUS => L_RETURN_STATUS,
                                  X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3180,6 +4550,10 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3214,9 +4588,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       L_RETURN_MESG         VARCHAR2(4000);
       L_SOURCE_NUM          VARCHAR2(200);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3226,6 +4607,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
                                    X_SOURCE_NUM    => L_SOURCE_NUM,
                                    X_RETURN_STATUS => L_RETURN_STATUS,
                                    X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3240,6 +4631,10 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3266,6 +4661,7 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-05-06   echizen_hua       Support DATA array batch receive
+     V1.2      2026-05-21   vinsion           支持 CURRENT_PAY_AMOUNT 参数存表
    ===============================================================*/
    FUNCTION RECEIVE_PAYMENT_SCHEDULES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       PRAGMA AUTONOMOUS_TRANSACTION;
@@ -3275,9 +4671,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
       -- 2026-05-02 echizen_hua: 付款计划 EXPENSE_DOC_NUM 为 NVARCHAR2(200)，放大日志来源单号变量避免长单号触发 ORA-06502。
       L_SOURCE_NUM          VARCHAR2(200);
       L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      -- vinsion@2026-05-21 新增：接口级结构化日志记录变量
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
    BEGIN
-      INIT_LOG_ID;
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
+
+      -- 1.1 初始化接口调用日志，记录请求报文和初始状态
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'DOC_HEC',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       IF P_REQUEST_DATA IS NULL THEN
          L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3287,6 +4690,16 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
                                     X_SOURCE_NUM    => L_SOURCE_NUM,
                                     X_RETURN_STATUS => L_RETURN_STATUS,
                                     X_RETURN_MESG   => L_RETURN_MESG);
+      END IF;
+
+      -- 1.2 根据处理结果更新日志状态
+      IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => L_RETURN_MESG);
+      ELSE
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
       FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
@@ -3301,6 +4714,10 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
          L_RETURN_MESG   := BUILD_EXCEPTION_RETURN_MSG(L_API_NAME);
          LOG_MSG('系统异常：' || L_API_NAME ||
                  '-SQLERRM:' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+         -- 1.3 异常时更新日志状态为失败
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG);
          FINISH_RECEIVE(P_API_NAME      => L_API_NAME,
                         P_RETURN_STATUS => L_RETURN_STATUS,
                         P_SOURCE_NUM    => L_SOURCE_NUM,
@@ -3311,3 +4728,4 @@ CREATE OR REPLACE EDITIONABLE PACKAGE BODY "APPS"."CUX_DOC_HEC_PCK" IS
 
 END CUX_DOC_HEC_PCK;
 /
+
