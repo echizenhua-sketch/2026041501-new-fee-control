@@ -139,6 +139,7 @@
    ===============================================================*/
    FUNCTION GET_HTTP_URL(P_FUNC_NAME VARCHAR2) RETURN VARCHAR2;
 END CUX_ERP_2_HEC_PUB;
+/
 
 CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
    /*===============================================================
