@@ -88,7 +88,9 @@ view/
 | 8 | `sql/alter_cux_checks_request_source_fields_sqlplus.sql` | SQL*Plus 脚本 | 是 | 预付款发票来源字段和唯一索引 |
 | 9 | `sql/alter_cux_erp_prepay_num_apply_source_id_sqlplus.sql` | SQL*Plus 脚本 | 是 | 发票核销来源字段和唯一索引 |
 | 10 | `sql/alter_cux_payment_schedules_source_id_sqlplus.sql` | SQL*Plus 脚本 | 是 | 付款计划来源字段和唯一索引 |
-| 11 | `pkg/CUX_DOC_HEC_PCK.pck` | Package | 是 | HEC 单据接收包，写入 ERP 中间表 |
+| 11 | `table/CUX_ERP_PREPAY_NUM_UPAPPLY.sql` | 表、索引、序列 | 是 | 预付款取消核销接口中间表，`CUX_DOC_HEC_PCK` 依赖 |
+| 12 | `table/CUX_HEC_GL_INTERFACE.sql` | 表、索引、序列、同义词 | 是 | 总账日记账接口中间表，`CUX_DOC_HEC_PCK.RECEIVE_GL_INTERFACE` 依赖 |
+| 13 | `pkg/CUX_DOC_HEC_PCK.pck` | Package | 是 | HEC 单据接收包，写入 ERP 中间表 |
 
 辅助文件：
 
@@ -163,7 +165,9 @@ view/
 8. sql/alter_cux_checks_request_source_fields_sqlplus.sql
 9. sql/alter_cux_erp_prepay_num_apply_source_id_sqlplus.sql
 10. sql/alter_cux_payment_schedules_source_id_sqlplus.sql
-11. pkg/CUX_DOC_HEC_PCK.pck
+11. table/CUX_ERP_PREPAY_NUM_UPAPPLY.sql
+12. table/CUX_HEC_GL_INTERFACE.sql
+13. pkg/CUX_DOC_HEC_PCK.pck
 ```
 
 执行工具建议：
