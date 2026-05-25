@@ -4731,8 +4731,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND H.SOURCE = G_DOC_SOURCE
             AND H.INT_STATUS IN
                 (G_STATUS_NEW, G_STATUS_ERROR, G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED)
-            -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
-            AND ((P_GROUP_ID IS NULL AND H.GROUP_ID IS NOT NULL) OR H.GROUP_ID = P_GROUP_ID)
+            -- V1.7 2026-05-25 echizen_hua: GROUP_ID 改为可不传；参数为空时不再排除 H.GROUP_ID 为空的应付发票。
+            AND (P_GROUP_ID IS NULL OR H.GROUP_ID = P_GROUP_ID)
             -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
             AND ((P_INVOICE_NUM IS NULL AND H.INVOICE_NUM IS NOT NULL) OR H.INVOICE_NUM = P_INVOICE_NUM)
             AND NVL(H.OBJECT_VERSION_NUMBER, 1) <> 2
@@ -4903,8 +4903,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 (G_STATUS_NEW, G_STATUS_ERROR, G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED)
             AND H.OBJECT_VERSION_NUMBER = 2
             AND H.REQUEST_ID = L_LOCK_REQUEST_ID
-            -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
-            AND ((P_GROUP_ID IS NULL AND H.GROUP_ID IS NOT NULL) OR H.GROUP_ID = P_GROUP_ID)
+            -- V1.7 2026-05-25 echizen_hua: GROUP_ID 改为可不传；参数为空时不再排除 H.GROUP_ID 为空的应付发票。
+            AND (P_GROUP_ID IS NULL OR H.GROUP_ID = P_GROUP_ID)
             -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
             AND ((P_INVOICE_NUM IS NULL AND H.INVOICE_NUM IS NOT NULL) OR H.INVOICE_NUM = P_INVOICE_NUM)
           ORDER BY H.ORG_ID,
