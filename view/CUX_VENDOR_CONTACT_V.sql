@@ -5,7 +5,7 @@
 -- Description  : 供应商联系人视图，来源于数据库当前 APPS.CUX_VENDOR_CONTACT_V 定义。
 -- =============================================================================
 
-CREATE OR REPLACE FORCE EDITIONABLE VIEW "APPS"."CUX_VENDOR_CONTACT_V"
+CREATE OR REPLACE FORCE VIEW "APPS"."CUX_VENDOR_CONTACT_V"
 ("PARTY_ID",
  "PERSON_FIRST_NAME",
  "PERSON_LAST_NAME",
