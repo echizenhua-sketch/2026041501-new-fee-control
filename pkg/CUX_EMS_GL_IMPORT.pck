@@ -199,6 +199,17 @@ END CUX_EMS_GL_IMPORT;
                                        CC.CURRENCY_CODE,
                                        P_SOURCE);
          END LOOP;
+      -- vinsion@2026-05-26 新增：费控导入分支，调用 IMPORT_HEC_GL_INTERFACE
+      -- 该方法内部已包含 GL_INTERFACE_CONTROL 插入和 GLLEZL 请求提交，无需走 MAIN_P 底部公共提交
+      ELSIF P_SOURCE = '费控导入' THEN
+         IMPORT_HEC_GL_INTERFACE(RETCODE,
+                                 ERRBUF,
+                                 P_ORG_ID,
+                                 P_PERIOD_NAME,
+                                 NULL,  -- P_USER_JE_CATEGORY_NAME: 不按类别过滤
+                                 NULL,  -- P_CURRENCY_CODE: 不按币种过滤
+                                 P_SOURCE);
+         RETURN;
       ELSE
          --end add by vinsion@2024-09-13
          FOR CC IN CUX_EMS_GL_IF
