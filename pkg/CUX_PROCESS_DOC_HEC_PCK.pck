@@ -4883,6 +4883,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_INIT_STATUS VARCHAR2(1);
       L_INIT_MSG    VARCHAR2(4000);
       L_LOCK_REQUEST_ID NUMBER;
+      L_EFFECTIVE_BATCH_NAME VARCHAR2(50);
 
       -- 主处理只读取本请求已锁定、且公司编码能映射到 EBS OU 的发票头。
       -- H.ORG_ID 是 SHORT_CODE；HOU.ORGANIZATION_ID 才是 AP 接口和职责初始化需要的 ORG_ID。
@@ -4963,36 +4964,39 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 3. 遍历本请求锁定的发票头，游标已按公司编码排序；每张发票按自身 OU 初始化职责。
       FOR R_REIMB_INVOICE IN C_REIMB_INVOICE LOOP
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
+         -- V1.8 2026-05-26 echizen_hua: BATCH_NAME 两边为空时使用本次请求 ID 作为 AP 导入批名，避免跳过发票。
+         L_EFFECTIVE_BATCH_NAME := NVL(NVL(R_REIMB_INVOICE.BATCH_NAME,
+                                           P_BATCH_NAME),
+                                       TO_CHAR(L_LOCK_REQUEST_ID));
 
-         -- 3.1 未导入状态 AP 导入批名为标准接口必需参数；已导入状态可直接继续验证。
-         IF R_REIMB_INVOICE.BATCH_NAME IS NULL AND P_BATCH_NAME IS NULL AND
-            R_REIMB_INVOICE.INT_STATUS NOT IN
-            (G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED) THEN
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票批名为空，跳过发票:' || R_REIMB_INVOICE.INVOICE_NUM, P_PACKAGE_NAME => G_PKG_NAME);
-            RELEASE_REIMB_INVOICE_LOCK(P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
-                                        P_RELEASE_MSG          => '发票批名为空，释放锁定，待补充批名后重新处理');
+         -- 3.1 AP 导入批名优先使用头表批名，其次使用参数批名；两者为空时使用本次请求 ID。
+         IF R_REIMB_INVOICE.BATCH_NAME IS NULL AND P_BATCH_NAME IS NULL THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '发票批名为空，使用请求 ID 作为 AP 导入批名，INVOICE_NUM=' ||
+                    R_REIMB_INVOICE.INVOICE_NUM || '，BATCH_NAME=' ||
+                    L_EFFECTIVE_BATCH_NAME, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
+         END IF;
+
+         -- 3.2 按单据公司编码映射出的 OU 初始化 AP 职责，避免跨公司批量处理时上下文错用。
+         INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_REIMB_INVOICE.ORG_ID,
+                              X_RETURN_STATUS => L_INIT_STATUS,
+                              X_MSG_DATA      => L_INIT_MSG);
+
+         IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            V_ERROR_MSG := '发票职责初始化失败，INVOICE_NUM=' ||
+                           R_REIMB_INVOICE.INVOICE_NUM ||
+                           '，COMPANY_CODE=' || R_REIMB_INVOICE.COMPANY_CODE ||
+                           '，ORG_ID=' || R_REIMB_INVOICE.ORG_ID ||
+                           '，错误：' || L_INIT_MSG;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
+                                  P_RETURN_STA          => G_STATUS_ERROR,
+                                  P_RETURN_CODE         => 'INIT_RESP_ERROR',
+                                  P_RETURN_MES          => V_ERROR_MSG,
+                                  P_LOCK_REQUEST_ID     => L_LOCK_REQUEST_ID,
+                                  P_DO_COMMIT           => 'Y');
          ELSE
-            -- 3.2 按单据公司编码映射出的 OU 初始化 AP 职责，避免跨公司批量处理时上下文错用。
-            INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_REIMB_INVOICE.ORG_ID,
-                                 X_RETURN_STATUS => L_INIT_STATUS,
-                                 X_MSG_DATA      => L_INIT_MSG);
-
-            IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-               L_ERROR_CNT := L_ERROR_CNT + 1;
-               V_ERROR_MSG := '发票职责初始化失败，INVOICE_NUM=' ||
-                              R_REIMB_INVOICE.INVOICE_NUM ||
-                              '，COMPANY_CODE=' || R_REIMB_INVOICE.COMPANY_CODE ||
-                              '，ORG_ID=' || R_REIMB_INVOICE.ORG_ID ||
-                              '，错误：' || L_INIT_MSG;
-               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
-               UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
-                                     P_RETURN_STA          => G_STATUS_ERROR,
-                                     P_RETURN_CODE         => 'INIT_RESP_ERROR',
-                                     P_RETURN_MES          => V_ERROR_MSG,
-                                     P_LOCK_REQUEST_ID     => L_LOCK_REQUEST_ID,
-                                     P_DO_COMMIT           => 'Y');
-            ELSE
-               -- 3.3 有批名且职责初始化成功的发票进入 AP 发票生成、验证、付款计划和预付款核销链路。
+            -- 3.3 职责初始化成功的发票进入 AP 发票生成、验证、付款计划和预付款核销链路。
             V_ERROR_MSG := '开始导入发票:' || R_REIMB_INVOICE.INVOICE_NUM;
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
 
@@ -5000,13 +5004,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                       ERRBUF                 => V_ERROR_MSG,
                                       P_ORG_ID               => R_REIMB_INVOICE.ORG_ID,
                                       P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
-                                      P_BATCH_NAME           => NVL(R_REIMB_INVOICE.BATCH_NAME,
-                                                                    P_BATCH_NAME),
+                                      P_BATCH_NAME           => L_EFFECTIVE_BATCH_NAME,
                                       P_LOCK_REQUEST_ID      => L_LOCK_REQUEST_ID);
 
             IF NVL(V_RETCODE, '0') <> '0' THEN
                L_ERROR_CNT := L_ERROR_CNT + 1;
-            END IF;
             END IF;
          END IF;
       END LOOP;
