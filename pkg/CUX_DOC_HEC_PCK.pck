@@ -872,6 +872,58 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.VENDOR_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NAME');
       X_HEADER_REC.VENDOR_SITE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_HEADER_REC.VENDOR_SITE_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_SITE_CODE');
+      /**
+       * @Description
+          v1.4 2026-05-26 echizen_hua 调用方未传 VENDOR_SITE_ID 时，
+                                       根据供应商、供应商地点编码和公司编码回填供应商地点 ID。
+       * @Author echizen_hua
+       * @Date 2026-05-26
+       **/
+      -- 1.5 供应商地点 ID 为空时，按当前公司编码对应 OU 下的有效供应商地点回填；查不到或多条时保留为空，交由处理包既有供应商地点校验返回明确错误。
+      IF X_HEADER_REC.VENDOR_SITE_ID IS NULL
+         AND X_HEADER_REC.VENDOR_ID IS NOT NULL
+         AND X_HEADER_REC.VENDOR_SITE_CODE IS NOT NULL
+         AND X_HEADER_REC.ORG_ID IS NOT NULL THEN
+         LOG_MSG('VENDOR_SITE_ID 为空，开始按供应商地点编码回填，VENDOR_ID=' ||
+                 X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                 X_HEADER_REC.VENDOR_SITE_CODE || ', ORG_ID=' ||
+                 X_HEADER_REC.ORG_ID,
+                 'PARSE_REIMB_INVOICE_HEADER');
+         BEGIN
+            SELECT PVSA.VENDOR_SITE_ID
+              INTO X_HEADER_REC.VENDOR_SITE_ID
+              FROM PO_VENDOR_SITES_ALL PVSA,
+                   HR_OPERATING_UNITS HOU
+             WHERE PVSA.ORG_ID = HOU.ORGANIZATION_ID
+               AND PVSA.VENDOR_ID = X_HEADER_REC.VENDOR_ID
+               AND PVSA.VENDOR_SITE_CODE = X_HEADER_REC.VENDOR_SITE_CODE
+               AND (PVSA.INACTIVE_DATE IS NULL OR
+                   TRUNC(PVSA.INACTIVE_DATE) > TRUNC(SYSDATE))
+               AND CASE
+                      WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                       TO_NUMBER(HOU.SHORT_CODE)
+                   END = X_HEADER_REC.ORG_ID;
+
+            LOG_MSG('按供应商地点编码回填 VENDOR_SITE_ID 成功，VENDOR_ID=' ||
+                    X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                    X_HEADER_REC.VENDOR_SITE_CODE || ', VENDOR_SITE_ID=' ||
+                    X_HEADER_REC.VENDOR_SITE_ID,
+                    'PARSE_REIMB_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按供应商地点编码未找到有效地点，保留 VENDOR_SITE_ID 为空，VENDOR_ID=' ||
+                       X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                       X_HEADER_REC.VENDOR_SITE_CODE || ', ORG_ID=' ||
+                       X_HEADER_REC.ORG_ID,
+                       'PARSE_REIMB_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按供应商地点编码找到多个有效地点，保留 VENDOR_SITE_ID 为空，VENDOR_ID=' ||
+                       X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                       X_HEADER_REC.VENDOR_SITE_CODE || ', ORG_ID=' ||
+                       X_HEADER_REC.ORG_ID,
+                       'PARSE_REIMB_INVOICE_HEADER');
+         END;
+      END IF;
       X_HEADER_REC.ENTERED_AMOUNT           := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_AMOUNT');
       X_HEADER_REC.ENTERED_CURRENCY_CODE    := JSON_EXT.GET_STRING(P_JSON_DATA, 'ENTERED_CURRENCY_CODE');
       X_HEADER_REC.DESCRIPTION              := JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION');
