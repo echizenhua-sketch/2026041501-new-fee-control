@@ -12,6 +12,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06  echizen_hua      Created
+   *     V1.9     2026-05-26  echizen_hua      注释掉 REFRESH_AP_INV_HEAD_AMOUNT 调用，标准发票头金额直接使用接口头表金额
    *===============================================================*/
 
    /*===============================================================
@@ -3069,9 +3070,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             -- 执行当前业务步骤，后续根据返回结果继续处理。
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            /**
+             * @Description
+                v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+             * @Author echizen_hua
+             * @Date 2026-05-26
+             **/
             -- 4.1 已导入续跑时也刷新头金额，避免历史旧金额影响本次验证和后续处理。
-            REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                       P_ACTION_DESC => '已导入应付发票续跑验证前');
+            -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+            --                            P_ACTION_DESC => '已导入应付发票续跑验证前');
 
             -- 4.2 续跑验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
@@ -3847,9 +3854,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     '，BATCH_ID=' || NVL(TO_CHAR(V_AP_BATCH_ID), 'NULL') ||
                     '，ORG_ID=' || P_ORG_ID, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            /**
+             * @Description
+                v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+             * @Author echizen_hua
+             * @Date 2026-05-26
+             **/
             -- 14.1 标准发票生成成功后自动计税可能已生成税行，按正式 AP 行金额刷新头金额。
-            REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                       P_ACTION_DESC => '应付发票导入回查成功后');
+            -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+            --                            P_ACTION_DESC => '应付发票导入回查成功后');
 
             -- 14.2 验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
@@ -3923,9 +3936,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                  P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
                                  P_CALLING_SEQUENCE   => NULL);
 
+         /**
+          * @Description
+             v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+          * @Author echizen_hua
+          * @Date 2026-05-26
+          **/
          -- 16.1 发票验证后如税额再次调整，按 AP 行金额二次刷新头金额。
-         REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                    P_ACTION_DESC => '应付发票验证后');
+         -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+         --                            P_ACTION_DESC => '应付发票验证后');
 
          -- 16.2 AP 验证可能在头金额刷新前产生 LINE VARIANCE；清理过期挂起后重新验证一次。
          IF NOT (V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED') THEN
@@ -3956,8 +3975,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                        P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
                                        P_CALLING_SEQUENCE   => NULL);
 
-               REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                          P_ACTION_DESC => '应付发票二次验证后');
+               /**
+                * @Description
+                   v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+                * @Author echizen_hua
+                * @Date 2026-05-26
+                **/
+               -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+               --                            P_ACTION_DESC => '应付发票二次验证后');
             END IF;
          END IF;
 
