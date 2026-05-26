@@ -2587,6 +2587,14 @@ END CUX_EMS_GL_IMPORT;
         FROM GL_JE_SOURCES_VL JES
        WHERE JES.USER_JE_SOURCE_NAME = P_SOURCE;
 
+      -- vinsion@2026-05-26 新增：校验来源名称在 GL_JE_SOURCES 中是否存在
+      IF V_JE_SOURCE_NAME IS NULL THEN
+         V_INT_STATUS := 'ERROR';
+         V_INT_MES    := '日记账来源在ERP中不存在，USER_JE_SOURCE_NAME=' || P_SOURCE;
+         V_INT_CODE   := '3008';
+         RAISE CHECK_ERROR;
+      END IF;
+
       -- 9 插入 GL_INTERFACE_CONTROL 并提交 GLLEZL 请求
       IF V_CROWCOUNT >= 1 THEN
          V_SEP := '插入到GL_INTERFACE_CONTROL失败';
