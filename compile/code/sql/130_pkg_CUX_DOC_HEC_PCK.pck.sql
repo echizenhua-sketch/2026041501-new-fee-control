@@ -836,9 +836,94 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.RECEIVE_END_DATE         := GET_DATE_VALUE(P_JSON_DATA, 'RECEIVE_END_DATE');
       X_HEADER_REC.VENDOR_ID                := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
       X_HEADER_REC.VENDOR_NUM               := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NUM');
+      /**
+       * @Description
+          v1.2 2026-05-25 echizen_hua 调用方未传 VENDOR_ID 时，根据供应商编码 VENDOR_NUM 回填供应商 ID。
+       * @Author echizen_hua
+       * @Date 2026-05-25
+       **/
+      -- 1.4 普通供应商场景允许调用方只传供应商编码；查不到或查到多条时保留为空，交由处理包既有供应商校验返回明确错误。
+      IF X_HEADER_REC.VENDOR_ID IS NULL AND X_HEADER_REC.VENDOR_NUM IS NOT NULL THEN
+         LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_NUM=' ||
+                 X_HEADER_REC.VENDOR_NUM,
+                 'PARSE_REIMB_INVOICE_HEADER');
+         BEGIN
+            SELECT PV.VENDOR_ID
+              INTO X_HEADER_REC.VENDOR_ID
+              FROM PO_VENDORS PV
+             WHERE PV.SEGMENT1 = X_HEADER_REC.VENDOR_NUM
+               AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+
+            LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_NUM=' ||
+                    X_HEADER_REC.VENDOR_NUM || ', VENDOR_ID=' ||
+                    X_HEADER_REC.VENDOR_ID,
+                    'PARSE_REIMB_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按供应商编码未找到有效供应商，保留 VENDOR_ID 为空，VENDOR_NUM=' ||
+                       X_HEADER_REC.VENDOR_NUM,
+                       'PARSE_REIMB_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按供应商编码找到多个有效供应商，保留 VENDOR_ID 为空，VENDOR_NUM=' ||
+                       X_HEADER_REC.VENDOR_NUM,
+                       'PARSE_REIMB_INVOICE_HEADER');
+         END;
+      END IF;
       X_HEADER_REC.VENDOR_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NAME');
       X_HEADER_REC.VENDOR_SITE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_HEADER_REC.VENDOR_SITE_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_SITE_CODE');
+      /**
+       * @Description
+          v1.4 2026-05-26 echizen_hua 调用方未传 VENDOR_SITE_ID 时，
+                                       根据供应商、供应商地点编码和公司编码回填供应商地点 ID。
+       * @Author echizen_hua
+       * @Date 2026-05-26
+       **/
+      -- 1.5 供应商地点 ID 为空时，按当前公司编码对应 OU 下的有效供应商地点回填；查不到或多条时保留为空，交由处理包既有供应商地点校验返回明确错误。
+      IF X_HEADER_REC.VENDOR_SITE_ID IS NULL
+         AND X_HEADER_REC.VENDOR_ID IS NOT NULL
+         AND X_HEADER_REC.VENDOR_SITE_CODE IS NOT NULL
+         AND X_HEADER_REC.ORG_ID IS NOT NULL THEN
+         LOG_MSG('VENDOR_SITE_ID 为空，开始按供应商地点编码回填，VENDOR_ID=' ||
+                 X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                 X_HEADER_REC.VENDOR_SITE_CODE || ', ORG_ID=' ||
+                 X_HEADER_REC.ORG_ID,
+                 'PARSE_REIMB_INVOICE_HEADER');
+         BEGIN
+            SELECT PVSA.VENDOR_SITE_ID
+              INTO X_HEADER_REC.VENDOR_SITE_ID
+              FROM PO_VENDOR_SITES_ALL PVSA,
+                   HR_OPERATING_UNITS HOU
+             WHERE PVSA.ORG_ID = HOU.ORGANIZATION_ID
+               AND PVSA.VENDOR_ID = X_HEADER_REC.VENDOR_ID
+               AND PVSA.VENDOR_SITE_CODE = X_HEADER_REC.VENDOR_SITE_CODE
+               AND (PVSA.INACTIVE_DATE IS NULL OR
+                   TRUNC(PVSA.INACTIVE_DATE) > TRUNC(SYSDATE))
+               AND CASE
+                      WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                       TO_NUMBER(HOU.SHORT_CODE)
+                   END = X_HEADER_REC.ORG_ID;
+
+            LOG_MSG('按供应商地点编码回填 VENDOR_SITE_ID 成功，VENDOR_ID=' ||
+                    X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                    X_HEADER_REC.VENDOR_SITE_CODE || ', VENDOR_SITE_ID=' ||
+                    X_HEADER_REC.VENDOR_SITE_ID,
+                    'PARSE_REIMB_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按供应商地点编码未找到有效地点，保留 VENDOR_SITE_ID 为空，VENDOR_ID=' ||
+                       X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                       X_HEADER_REC.VENDOR_SITE_CODE || ', ORG_ID=' ||
+                       X_HEADER_REC.ORG_ID,
+                       'PARSE_REIMB_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按供应商地点编码找到多个有效地点，保留 VENDOR_SITE_ID 为空，VENDOR_ID=' ||
+                       X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
+                       X_HEADER_REC.VENDOR_SITE_CODE || ', ORG_ID=' ||
+                       X_HEADER_REC.ORG_ID,
+                       'PARSE_REIMB_INVOICE_HEADER');
+         END;
+      END IF;
       X_HEADER_REC.ENTERED_AMOUNT           := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_AMOUNT');
       X_HEADER_REC.ENTERED_CURRENCY_CODE    := JSON_EXT.GET_STRING(P_JSON_DATA, 'ENTERED_CURRENCY_CODE');
       X_HEADER_REC.DESCRIPTION              := JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION');
@@ -852,7 +937,8 @@ END CUX_DOC_HEC_PCK;
       LOG_MSG('开始解析应付发票来源字段 SOURCE_ID 和 PROXY_USER', 'PARSE_REIMB_INVOICE_HEADER');
       -- 1.1 解析应付发票来源头 ID 和代办人，作为幂等校验和必填校验依据。
       X_HEADER_REC.SOURCE_ID                := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
-      X_HEADER_REC.PROXY_USER               := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
+      -- 1.5 未传 PROXY_USER 时默认按 HEC 来源处理，保持员工供应商和付款计划分支与 HEC 报销业务一致。
+      X_HEADER_REC.PROXY_USER               := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER'), 'HEC');
       -- 1.2 内部接口 ID 不接收外部入参，避免调用方覆盖系统内部标识。
       X_HEADER_REC.INTERFACE_ID             := NULL;
       X_HEADER_REC.GROUP_ID                 := JSON_EXT.GET_STRING(P_JSON_DATA, 'GROUP_ID');
@@ -1022,9 +1108,8 @@ END CUX_DOC_HEC_PCK;
       ADD_REQUIRED_MSG(P_HEADER_REC.ENTERED_CURRENCY_CODE, 'ENTERED_CURRENCY_CODE', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_HEADER_REC.DESCRIPTION, 'DESCRIPTION', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_HEADER_REC.PROXY_USER, 'PROXY_USER', X_RETURN_MESG);
-      ADD_REQUIRED_MSG(P_HEADER_REC.GROUP_ID, 'GROUP_ID', X_RETURN_MESG);
-      ADD_REQUIRED_MSG(P_HEADER_REC.EMS_INVOICE_ID, 'EMS_INVOICE_ID', X_RETURN_MESG);
-      ADD_REQUIRED_MSG(P_HEADER_REC.EMS_INVOICE_NUM, 'EMS_INVOICE_NUM', X_RETURN_MESG);
+      -- V1.2 2026-05-25 echizen_hua: GROUP_ID 改为可不传；处理包按发票号/公司编码也可选数处理。
+      -- V1.3 2026-05-25 echizen_hua: EMS_INVOICE_ID、EMS_INVOICE_NUM 仅作来源追溯字段，生成 AP 发票不依赖，改为可不传。
       ADD_REQUIRED_MSG(P_HEADER_REC.INT_STATUS, 'INT_STATUS', X_RETURN_MESG);
 
       -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
@@ -3894,7 +3979,9 @@ END CUX_DOC_HEC_PCK;
       X_GL_REC.PERIOD_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'PERIOD_NAME');
       X_GL_REC.CONCATENATED_SEGMENTS    := JSON_EXT.GET_STRING(P_JSON_DATA, 'CONCATENATED_SEGMENTS');
       X_GL_REC.TRANSACTION_QUANTITY     := GET_NUMBER_VALUE(P_JSON_DATA, 'TRANSACTION_QUANTITY');
-      X_GL_REC.AMOUNT                   := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
+      -- vinsion@2026-05-27 拆分：AMOUNT 拆为 ENTERED_DR 和 ENTERED_CR，与 GL_INTERFACE 字段对齐
+      X_GL_REC.ENTERED_DR               := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_DR');
+      X_GL_REC.ENTERED_CR               := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_CR');
       X_GL_REC.REFERENCE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE1');
       X_GL_REC.REFERENCE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE2');
       X_GL_REC.REFERENCE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE4');
@@ -3937,7 +4024,8 @@ END CUX_DOC_HEC_PCK;
 
       LOG_MSG('日记账解析完成，INTERFACE_ID=' || X_GL_REC.INTERFACE_ID ||
               ', OU_CODE=' || X_GL_REC.OU_CODE ||
-              ', AMOUNT=' || X_GL_REC.AMOUNT, 'PARSE_GL_INTERFACE');
+              ', ENTERED_DR=' || X_GL_REC.ENTERED_DR ||
+              ', ENTERED_CR=' || X_GL_REC.ENTERED_CR, 'PARSE_GL_INTERFACE');
    END PARSE_GL_INTERFACE;
 
    /*===============================================================
@@ -3977,7 +4065,10 @@ END CUX_DOC_HEC_PCK;
       ADD_REQUIRED_MSG(P_GL_REC.ACCOUNTING_DATE, L_PREFIX || '.ACCOUNTING_DATE', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_GL_REC.PERIOD_NAME, L_PREFIX || '.PERIOD_NAME', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_GL_REC.CONCATENATED_SEGMENTS, L_PREFIX || '.CONCATENATED_SEGMENTS', X_RETURN_MESG);
-      ADD_REQUIRED_MSG(P_GL_REC.AMOUNT, L_PREFIX || '.AMOUNT', X_RETURN_MESG);
+      -- vinsion@2026-05-27 拆分：AMOUNT 校验改为 ENTERED_DR 和 ENTERED_CR，二者至少填一个
+      IF P_GL_REC.ENTERED_DR IS NULL AND P_GL_REC.ENTERED_CR IS NULL THEN
+         X_RETURN_MESG := X_RETURN_MESG || L_PREFIX || '.ENTERED_DR/ENTERED_CR: 借方金额和贷方金额至少填写一个; ';
+      END IF;
       ADD_REQUIRED_MSG(P_GL_REC.SOURCE_CODE, L_PREFIX || '.SOURCE_CODE', X_RETURN_MESG);
 
       IF X_RETURN_MESG IS NOT NULL THEN
@@ -4190,7 +4281,9 @@ END CUX_DOC_HEC_PCK;
                 PERIOD_NAME,
                 CONCATENATED_SEGMENTS,
                 TRANSACTION_QUANTITY,
-                AMOUNT,
+                -- vinsion@2026-05-27 拆分：AMOUNT 改为 ENTERED_DR + ENTERED_CR
+                ENTERED_DR,
+                ENTERED_CR,
                 REFERENCE1,
                 REFERENCE2,
                 REFERENCE4,
@@ -4238,7 +4331,9 @@ END CUX_DOC_HEC_PCK;
                 L_GL_TBL(I).PERIOD_NAME,
                 L_GL_TBL(I).CONCATENATED_SEGMENTS,
                 L_GL_TBL(I).TRANSACTION_QUANTITY,
-                L_GL_TBL(I).AMOUNT,
+                -- vinsion@2026-05-27 拆分：AMOUNT 改为 ENTERED_DR + ENTERED_CR
+                L_GL_TBL(I).ENTERED_DR,
+                L_GL_TBL(I).ENTERED_CR,
                 L_GL_TBL(I).REFERENCE1,
                 L_GL_TBL(I).REFERENCE2,
                 L_GL_TBL(I).REFERENCE4,
@@ -4728,4 +4823,3 @@ END CUX_DOC_HEC_PCK;
 
 END CUX_DOC_HEC_PCK;
 /
-

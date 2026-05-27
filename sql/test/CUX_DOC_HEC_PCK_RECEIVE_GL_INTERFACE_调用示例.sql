@@ -28,7 +28,8 @@ BEGIN
       "PERIOD_NAME": "2026-05",                           -- 会计期间，格式 YYYY-MM（必填）
       "CONCATENATED_SEGMENTS": "100.0.660201.0.0.0.0",    -- 账户组合，格式 公司.部门.科目...（必填）
       "TRANSACTION_QUANTITY": null,                       -- 处理数量（可选）
-      "AMOUNT": 100,                                      -- 金额，借方正数，贷方负数（必填）
+      "ENTERED_DR": 100,                                  -- 借方金额，正数（与 ENTERED_CR 至少填一个）
+      "ENTERED_CR": null,                                 -- 贷方金额，正数（与 ENTERED_DR 至少填一个）
       "REFERENCE1": "HEC-GL-BATCH-DEMO-001",              -- 批名（可选）
       "REFERENCE2": "HEC总账日记账批量示例",               -- 批说明（可选）
       "REFERENCE4": "HEC-GL-JE-DEMO-001",                 -- 日记账分录名（可选）
@@ -65,7 +66,8 @@ BEGIN
       "PERIOD_NAME": "2026-05",                           -- 会计期间（必填）
       "CONCATENATED_SEGMENTS": "100.0.660201.0.0.0.0",    -- 账户组合（必填）
       "TRANSACTION_QUANTITY": null,                       -- 处理数量（可选）
-      "AMOUNT": -100,                                     -- 金额，贷方负数（必填）
+      "ENTERED_DR": null,                                 -- 借方金额，正数
+      "ENTERED_CR": 100,                                  -- 贷方金额，正数（与 ENTERED_DR 至少填一个）
       "REFERENCE1": "HEC-GL-BATCH-DEMO-001",              -- 批名，与第一条同批（可选）
       "REFERENCE2": "HEC总账日记账批量示例",               -- 批说明（可选）
       "REFERENCE4": "HEC-GL-JE-DEMO-001",                 -- 日记账分录名（可选）
@@ -127,4 +129,5 @@ RETURN_DATA   返回字段缺失、日期格式错误、SOURCE_CODE+SOURCE_LINE_
 4. CREATED_BY、CREATION_DATE、LAST_UPDATED_BY、LAST_UPDATE_DATE、LAST_UPDATE_LOGIN
    由程序自动写入，不作为请求参数。
 5. PROCESS_STATUS 默认 NEW，由后续处理链路更新。
+6. vinsion@2026-05-27 AMOUNT 拆为 ENTERED_DR（借方金额）和 ENTERED_CR（贷方金额），二者至少填一个。
 */

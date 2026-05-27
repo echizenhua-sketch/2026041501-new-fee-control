@@ -2351,7 +2351,9 @@ END CUX_EMS_GL_IMPORT;
                 GL.ACCOUNTING_DATE,
                 GL.PERIOD_NAME,
                 GL.CONCATENATED_SEGMENTS,
-                GL.AMOUNT,
+                -- vinsion@2026-05-27 拆分：AMOUNT 改为 ENTERED_DR + ENTERED_CR
+                GL.ENTERED_DR,
+                GL.ENTERED_CR,
                 GL.REFERENCE1,
                 GL.REFERENCE2,
                 GL.REFERENCE4,
@@ -2560,26 +2562,28 @@ END CUX_EMS_GL_IMPORT;
                L_GL_INTERFACE.CURRENCY_CONVERSION_RATE      := V_CURRENCY_RATE;
             END IF;
 
-            -- 7 根据 AMOUNT 正负判断借方/贷方
-            IF REC_DATA.AMOUNT > 0 THEN
-               -- 7.1 借方：正数金额
-               L_GL_INTERFACE.ENTERED_DR   := REC_DATA.AMOUNT;
-               L_GL_INTERFACE.ACCOUNTED_DR := ROUND(REC_DATA.AMOUNT * V_CURRENCY_RATE, 2);
+            -- 7 根据 ENTERED_DR / ENTERED_CR 填充借方/贷方
+            -- vinsion@2026-05-27 拆分：原 AMOUNT 正负判断逻辑改为直接使用 ENTERED_DR / ENTERED_CR
+            IF REC_DATA.ENTERED_DR IS NOT NULL AND REC_DATA.ENTERED_DR > 0 THEN
+               -- 7.1 借方行
+               L_GL_INTERFACE.ENTERED_DR   := REC_DATA.ENTERED_DR;
+               L_GL_INTERFACE.ACCOUNTED_DR := ROUND(REC_DATA.ENTERED_DR * V_CURRENCY_RATE, 2);
                L_GL_INTERFACE.ENTERED_CR   := 0;
                L_GL_INTERFACE.ACCOUNTED_CR := 0;
-            ELSIF REC_DATA.AMOUNT < 0 THEN
-               -- 7.2 贷方：负数金额取绝对值
+            ELSIF REC_DATA.ENTERED_CR IS NOT NULL AND REC_DATA.ENTERED_CR > 0 THEN
+               -- 7.2 贷方行
                L_GL_INTERFACE.ENTERED_DR   := 0;
                L_GL_INTERFACE.ACCOUNTED_DR := 0;
-               L_GL_INTERFACE.ENTERED_CR   := ABS(REC_DATA.AMOUNT);
-               L_GL_INTERFACE.ACCOUNTED_CR := ROUND(ABS(REC_DATA.AMOUNT) * V_CURRENCY_RATE, 2);
+               L_GL_INTERFACE.ENTERED_CR   := REC_DATA.ENTERED_CR;
+               L_GL_INTERFACE.ACCOUNTED_CR := ROUND(REC_DATA.ENTERED_CR * V_CURRENCY_RATE, 2);
             ELSE
-               -- 7.3 AMOUNT = 0，跳过不插入 GL_INTERFACE
-               LOG('AMOUNT=0，跳过该行，INTERFACE_ID=' || REC_DATA.INTERFACE_ID);
+               -- 7.3 借方和贷方金额均为空或为0，跳过不插入 GL_INTERFACE
+               LOG('ENTERED_DR和ENTERED_CR均为空或为0，跳过该行，INTERFACE_ID=' || REC_DATA.INTERFACE_ID);
                GOTO NEXT_ROW;
             END IF;
 
-            LOG('插入数据到GL_INTERFACE，AMOUNT=' || REC_DATA.AMOUNT ||
+            LOG('插入数据到GL_INTERFACE，ENTERED_DR=' || REC_DATA.ENTERED_DR ||
+                '，ENTERED_CR=' || REC_DATA.ENTERED_CR ||
                 '，CCID=' || V_CODE_COMBINATION_ID);
             INSERT INTO GL_INTERFACE VALUES L_GL_INTERFACE;
 
