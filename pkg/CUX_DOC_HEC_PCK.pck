@@ -1362,7 +1362,7 @@ END CUX_DOC_HEC_PCK;
       -- 1.1 解析预付款发票来源头 ID、来源系统和代办人，防重口径使用 SOURCE + SOURCE_ID。
       X_HEADER_REC.SOURCE_ID             := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
       X_HEADER_REC.SOURCE                := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE'), G_SOURCE);
-      X_HEADER_REC.PROXY_USER            := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
+      X_HEADER_REC.PROXY_USER            := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER'), 'HEC');
       -- 1.2 外部未传 EMS_CHECK_ID 时，回填 SOURCE_ID，沿用来源单号作为校验主键。
       X_HEADER_REC.EMS_CHECK_ID          := NVL(GET_NUMBER_VALUE(P_JSON_DATA, 'EMS_CHECK_ID'),
                                                X_HEADER_REC.SOURCE_ID);
