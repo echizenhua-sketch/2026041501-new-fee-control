@@ -1229,6 +1229,39 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.MODULE_FLAG           := JSON_EXT.GET_STRING(P_JSON_DATA, 'MODULE_FLAG');
       X_HEADER_REC.VENDOR_ID             := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
       X_HEADER_REC.VENDOR_CODE           := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_CODE');
+      /**
+       * @Description
+          v1.1 2026-05-28 echizen_hua 调用方未传 VENDOR_ID 时，根据供应商编码 VENDOR_CODE 回填供应商 ID，参考报销发票实现。
+       * @Author echizen_hua
+       * @Date 2026-05-28
+       **/
+      -- 1.1 普通供应商场景允许调用方只传供应商编码；查不到或查到多条时保留为空，交由处理包既有供应商校验返回明确错误。
+      IF X_HEADER_REC.VENDOR_ID IS NULL AND X_HEADER_REC.VENDOR_CODE IS NOT NULL THEN
+         LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_CODE=' ||
+                 X_HEADER_REC.VENDOR_CODE,
+                 'PARSE_PREPAY_INVOICE_HEADER');
+         BEGIN
+            SELECT PV.VENDOR_ID
+              INTO X_HEADER_REC.VENDOR_ID
+              FROM PO_VENDORS PV
+             WHERE PV.SEGMENT1 = X_HEADER_REC.VENDOR_CODE
+               AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+
+            LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_CODE=' ||
+                    X_HEADER_REC.VENDOR_CODE || ', VENDOR_ID=' ||
+                    X_HEADER_REC.VENDOR_ID,
+                    'PARSE_PREPAY_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按供应商编码未找到有效供应商，保留 VENDOR_ID 为空，VENDOR_CODE=' ||
+                       X_HEADER_REC.VENDOR_CODE,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按供应商编码找到多个有效供应商，保留 VENDOR_ID 为空，VENDOR_CODE=' ||
+                       X_HEADER_REC.VENDOR_CODE,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+         END;
+      END IF;
       X_HEADER_REC.VENDOR_NAME           := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NAME');
       X_HEADER_REC.VENDOR_SITE_ID        := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_HEADER_REC.VENDOR_ADDRESS        := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_ADDRESS');
