@@ -1413,6 +1413,23 @@ END CUX_DOC_HEC_PCK;
       -- 1.1 解析预付款发票来源行 ID，防重口径与应付发票行保持一致。
       X_LINE_REC.SOURCE_LINE_ID      := JSON_EXT.GET_STRING(P_LINE_JSON, 'SOURCE_LINE_ID');
       X_LINE_REC.INVOICE_ID         := GET_NUMBER_VALUE(P_LINE_JSON, 'INVOICE_ID');
+      /**
+       * @Description
+          v1.4 2026-05-28 echizen_hua 调用方未传 INVOICE_ID 时，按 SOURCE_LINE_ID 兜底；
+                                       仅当 SOURCE_LINE_ID 是纯数字时安全转换，否则保留 INVOICE_ID 为空。
+       * @Author echizen_hua
+       * @Date 2026-05-28
+       **/
+      -- 1.2 INVOICE_ID 为空且 SOURCE_LINE_ID 是纯数字时回填，避免非数字字符串触发 ORA-01722。
+      IF X_LINE_REC.INVOICE_ID IS NULL
+         AND X_LINE_REC.SOURCE_LINE_ID IS NOT NULL
+         AND REGEXP_LIKE(X_LINE_REC.SOURCE_LINE_ID, '^\d+$') THEN
+         X_LINE_REC.INVOICE_ID := TO_NUMBER(X_LINE_REC.SOURCE_LINE_ID);
+         LOG_MSG('INVOICE_ID 为空，按 SOURCE_LINE_ID 回填，SOURCE_LINE_ID=' ||
+                 X_LINE_REC.SOURCE_LINE_ID || ', INVOICE_ID=' ||
+                 X_LINE_REC.INVOICE_ID,
+                 'PARSE_PREPAY_INVOICE_LINE');
+      END IF;
       X_LINE_REC.INVOICE_NUM        := JSON_EXT.GET_STRING(P_LINE_JSON, 'INVOICE_NUM');
       X_LINE_REC.PAYMENT_NUM        := GET_NUMBER_VALUE(P_LINE_JSON, 'PAYMENT_NUM');
       X_LINE_REC.AMOUNT             := GET_NUMBER_VALUE(P_LINE_JSON, 'AMOUNT');
