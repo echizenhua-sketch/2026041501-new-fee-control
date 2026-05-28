@@ -2255,7 +2255,27 @@ END CUX_DOC_HEC_PCK;
                        L_API_NAME);
          END;
 
+         -- 2.1.1 行级字段兜底：调方不传时按头信息或行内字段推导
          IF NOT L_HAS_LINE_ERROR THEN
+            -- SOURCE_LINE_ID 为空时，按头 SOURCE_ID + 行号拼接
+            IF L_LINE_REC.SOURCE_LINE_ID IS NULL THEN
+               L_LINE_REC.SOURCE_LINE_ID := L_HEADER_REC.SOURCE_ID || '-' || I;
+               LOG_MSG('行[' || I || '] SOURCE_LINE_ID 为空，按 SOURCE_ID+行号回填=' ||
+                       L_LINE_REC.SOURCE_LINE_ID, L_API_NAME);
+            END IF;
+            -- INVOICE_NUM 为空时，按头 CHECK_REQUEST_NUMBER 回填
+            IF L_LINE_REC.INVOICE_NUM IS NULL THEN
+               L_LINE_REC.INVOICE_NUM := L_HEADER_REC.CHECK_REQUEST_NUMBER;
+               LOG_MSG('行[' || I || '] INVOICE_NUM 为空，按 CHECK_REQUEST_NUMBER 回填=' ||
+                       L_LINE_REC.INVOICE_NUM, L_API_NAME);
+            END IF;
+            -- PAYMENT_AMOUNT 为空时，按行 AMOUNT 回填
+            IF L_LINE_REC.PAYMENT_AMOUNT IS NULL AND L_LINE_REC.AMOUNT IS NOT NULL THEN
+               L_LINE_REC.PAYMENT_AMOUNT := L_LINE_REC.AMOUNT;
+               LOG_MSG('行[' || I || '] PAYMENT_AMOUNT 为空，按 AMOUNT 回填=' ||
+                       L_LINE_REC.PAYMENT_AMOUNT, L_API_NAME);
+            END IF;
+
             VALIDATE_PREPAY_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
                                          P_LINE_INDEX    => I,
                                          X_RETURN_STATUS => X_RETURN_STATUS,
