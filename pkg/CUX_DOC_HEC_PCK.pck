@@ -2665,6 +2665,7 @@ END CUX_DOC_HEC_PCK;
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_NUM_APPLY(P_JSON_DATA IN JSON,
                                     X_APPLY_REC IN OUT CUX_ERP_PREPAY_NUM_APPLY%ROWTYPE) IS
+      L_VENDOR_CODE VARCHAR2(30);
    BEGIN
       LOG_MSG('开始解析发票核销信息数据', 'PARSE_PREPAY_NUM_APPLY');
 
@@ -2674,6 +2675,30 @@ END CUX_DOC_HEC_PCK;
       X_APPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_APPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
       X_APPLY_REC.VENDOR_ID            := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
+      -- 1.1 VENDOR_ID 为空时，按 VENDOR_CODE 反查 PO_VENDORS，与预付款发票接收保持一致。
+      IF X_APPLY_REC.VENDOR_ID IS NULL THEN
+         L_VENDOR_CODE := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_CODE');
+         IF L_VENDOR_CODE IS NOT NULL THEN
+            LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_CODE=' || L_VENDOR_CODE,
+                    'PARSE_PREPAY_NUM_APPLY');
+            BEGIN
+               SELECT PV.VENDOR_ID INTO X_APPLY_REC.VENDOR_ID
+                 FROM PO_VENDORS PV
+                WHERE PV.SEGMENT1 = L_VENDOR_CODE
+                  AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+               LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_CODE=' || L_VENDOR_CODE ||
+                       ', VENDOR_ID=' || X_APPLY_REC.VENDOR_ID,
+                       'PARSE_PREPAY_NUM_APPLY');
+            EXCEPTION
+               WHEN NO_DATA_FOUND THEN
+                  LOG_MSG('按供应商编码未找到有效供应商，VENDOR_CODE=' || L_VENDOR_CODE,
+                          'PARSE_PREPAY_NUM_APPLY');
+               WHEN TOO_MANY_ROWS THEN
+                  LOG_MSG('按供应商编码找到多个有效供应商，VENDOR_CODE=' || L_VENDOR_CODE,
+                          'PARSE_PREPAY_NUM_APPLY');
+            END;
+         END IF;
+      END IF;
       X_APPLY_REC.PREPAY_NUM           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PREPAY_NUM');
       X_APPLY_REC.AMOUNT               := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
       X_APPLY_REC.CURRENCY_CODE        := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
