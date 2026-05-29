@@ -8446,6 +8446,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       V_UNAPPLY_AMOUNT        NUMBER;
       V_TOTAL_UNAPPLIED       NUMBER;
       V_PERIOD_NAME           VARCHAR2(30);
+      V_PREPAY_INCLUDED       VARCHAR2(1);
+      V_API_ERROR_MSG         VARCHAR2(2000);
       ERROR1_EXP EXCEPTION;
 
       -- 1. 主游标：读取当前标准发票号下待取消核销的接口记录
@@ -8479,13 +8481,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                  CUA.INT_STATUS IN (G_STATUS_NEW, G_STATUS_ERROR) AND
                  NVL(CUA.OBJECT_VERSION_NUMBER, 1) <> 2));
 
-      -- 2. 核销分布游标：查询标准发票上来自指定预付款发票的核销分布行
+      -- 2. 核销分布游标：查询标准发票上来自指定预付款发票的核销分布行，
+      --    获取标准发票行号 LINE_NUM 和预付款发票行号 PREPAY_LINE_NUM 供 UNAPPLY_PREPAY_LINE 使用
       CURSOR C_PREPAY_DISTS(P_STD_INV_ID IN NUMBER, P_PREPAY_INV_NUM IN VARCHAR2) IS
          SELECT AID.INVOICE_DISTRIBUTION_ID,
-                ABS(AID.AMOUNT) AS APPLIED_AMOUNT
+                ABS(AID.AMOUNT) AS APPLIED_AMOUNT,
+                AIL.LINE_NUMBER AS STD_LINE_NUM,
+                AID2.LINE_NUMBER AS PREPAY_LINE_NUM
            FROM AP_INVOICE_DISTRIBUTIONS_ALL AID,
                 AP_INVOICE_DISTRIBUTIONS_ALL AID2,
-                AP_INVOICES_ALL AI2
+                AP_INVOICES_ALL AI2,
+                AP_INVOICE_LINES_ALL AIL,
+                AP_INVOICE_LINES_ALL AIL2
           WHERE AID.INVOICE_ID = P_STD_INV_ID
             AND AID.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
             AND NVL(AID.REVERSAL_FLAG, 'N') != 'Y'
@@ -8495,6 +8502,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND AI2.INVOICE_NUM = P_PREPAY_INV_NUM
             AND AI2.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
             AND AI2.ORG_ID = P_ORG_ID
+            AND AID.INVOICE_ID = AIL.INVOICE_ID
+            AND AID.INVOICE_LINE_NUMBER = AIL.LINE_NUMBER
+            AND AID2.INVOICE_ID = AIL2.INVOICE_ID
+            AND AID2.INVOICE_LINE_NUMBER = AIL2.LINE_NUMBER
           ORDER BY AID.INVOICE_DISTRIBUTION_ID;
    -- PROCESS_ONE_PREPAY_UNAPPLY 主处理开始
    BEGIN
@@ -8637,15 +8648,22 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
             -- 10. 逐一调用 EBS 标准 API 取消核销分布行
             V_TOTAL_UNAPPLIED := 0;
+            -- vinsion@2026-05-29 修复：UNAPPLY_PREPAY 不存在，改用 UNAPPLY_PREPAY_LINE
+            V_PREPAY_INCLUDED := 'Y';
             FOR R_DIST IN C_PREPAY_DISTS(V_INVOICE_ID, R_UNAPPLY.PREPAY_NUM) LOOP
-               V_RETURN_RESULT := AP_PREPAY_PKG.UNAPPLY_PREPAY(
+               V_RETURN_RESULT := AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE(
+                                           P_PREPAY_INVOICE_ID => V_PREPAY_INVOICE_ID,
+                                           P_PREPAY_LINE_NUM   => R_DIST.PREPAY_LINE_NUM,
                                            P_INVOICE_ID        => V_INVOICE_ID,
-                                           P_PREPAY_DIST_ID    => R_DIST.INVOICE_DISTRIBUTION_ID,
+                                           P_LINE_NUM          => R_DIST.STD_LINE_NUM,
+                                           P_UNAPPLY_AMOUNT    => R_DIST.APPLIED_AMOUNT,
                                            P_GL_DATE           => R_UNAPPLY.APPLY_DATE,
                                            P_PERIOD_NAME       => V_PERIOD_NAME,
+                                           P_PREPAY_INCLUDED   => V_PREPAY_INCLUDED,
                                            P_USER_ID           => -1,
                                            P_LAST_UPDATE_LOGIN => -1,
-                                           P_CALLING_SEQUENCE  => '');
+                                           P_CALLING_SEQUENCE  => '',
+                                           P_ERROR_MESSAGE     => V_API_ERROR_MSG);
 
                IF NOT V_RETURN_RESULT THEN
                   V_RETCODE    := G_STATUS_ERROR;
