@@ -8553,7 +8553,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '2001';
                   V_ERROR_MSG  := '获取ERP帐套信息错误.';
                   RAISE ERROR1_EXP;
-            END IF;
+            END;
 
             -- 5. 校验标准发票必须存在
             BEGIN
@@ -8570,7 +8570,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '2010';
                   V_ERROR_MSG  := '找不到费用发票对应的ERP发票，无法取消核销.';
                   RAISE ERROR1_EXP;
-            END IF;
+            END;
 
             -- 6. 校验预付款发票必须存在
             BEGIN
@@ -8588,7 +8588,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '2004';
                   V_ERROR_MSG  := '该供应商、该币种对应的预付款发票不存在ERP系统.';
                   RAISE ERROR1_EXP;
-            END IF;
+            END;
 
             -- 7. 校验 AP 会计期必须打开
             BEGIN
@@ -8607,7 +8607,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '2006';
                   V_ERROR_MSG  := 'AP 会计期没有打开.';
                   RAISE ERROR1_EXP;
-            END IF;
+            END;
 
             -- 8. 校验标准发票与预付款发票之间是否存在核销关系
             V_TOTAL_UNAPPLIED := 0;
