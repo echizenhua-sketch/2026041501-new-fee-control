@@ -1218,12 +1218,16 @@ END CUX_DATABASE_HEC_PKG_V2;
                         HZ_PARTY_SITES         HPS,
                         HZ_CUST_SITE_USES_ALL  HCSU,
                         HZ_CUST_ACCT_SITES_ALL HCAS,
-                        HR_OPERATING_UNITS     HOU
+                        HR_OPERATING_UNITS     HOU,
+                        FND_FLEX_VALUES        FFV
                   WHERE HCA.PARTY_ID = HP.PARTY_ID
                     AND HP.PARTY_ID = HPS.PARTY_ID
                     AND HPS.PARTY_SITE_ID = HCAS.PARTY_SITE_ID
                     AND HCAS.CUST_ACCT_SITE_ID = HCSU.CUST_ACCT_SITE_ID
                     AND HCSU.ORG_ID = HOU.ORGANIZATION_ID
+                       -- 10.1 公司编码必须落在 ALPHA_GL_COM 值集(1015871)内，过滤 10/20/30 等非法人账套经营组织
+                    AND HOU.SHORT_CODE = FFV.FLEX_VALUE
+                    AND FFV.FLEX_VALUE_SET_ID = 1015871
                     AND (I_CUSTOMER_CODE IS NULL OR HCA.ACCOUNT_NUMBER = I_CUSTOMER_CODE)) BASE_DATA
           GROUP BY BASE_DATA.CODE,
                    BASE_DATA.NAME,
