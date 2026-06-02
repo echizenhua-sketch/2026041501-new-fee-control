@@ -8674,8 +8674,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             END LOOP;
 
             -- 10.1 vinsion@2026-06-02 修复：取消核销后手动回减标准发票已付金额
-            -- 原因: AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 不更新 AP_INVOICES_ALL.AMOUNT_PAID，
-            --       导致取消核销后发票已付金额未减少，与付款计划不一致
+            -- 原因: AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 不更新 AP_INVOICES_ALL.AMOUNT_PAID
+            --       和 AP_PAYMENT_SCHEDULES_ALL，导致取消核销后发票已付金额未减少，
+            --       付款计划 AMOUNT_REMAINING 未恢复，与发票头状态不一致
             UPDATE AP_INVOICES_ALL
                SET AMOUNT_PAID         = AMOUNT_PAID - V_TOTAL_UNAPPLIED,
                    PAYMENT_STATUS_FLAG = CASE
@@ -8688,7 +8689,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                    LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
              WHERE INVOICE_ID = V_INVOICE_ID;
 
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销后更新标准发票已付金额，INVOICE_ID=' || V_INVOICE_ID ||
+            -- 10.2 vinsion@2026-06-02 修复：同步恢复付款计划 AMOUNT_REMAINING 和 PAYMENT_STATUS_FLAG
+            UPDATE AP_PAYMENT_SCHEDULES_ALL
+               SET AMOUNT_REMAINING    = AMOUNT_REMAINING + V_TOTAL_UNAPPLIED,
+                   PAYMENT_STATUS_FLAG = CASE
+                     WHEN (AMOUNT_REMAINING + V_TOTAL_UNAPPLIED) >= GROSS_AMOUNT THEN 'N'
+                     ELSE 'P'
+                   END,
+                   LAST_UPDATE_DATE    = SYSDATE,
+                   LAST_UPDATED_BY     = NVL(FND_GLOBAL.USER_ID, -1),
+                   LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+             WHERE INVOICE_ID = V_INVOICE_ID;
+
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销后更新标准发票已付金额和付款计划，INVOICE_ID=' || V_INVOICE_ID ||
                     '，减少金额=' || V_TOTAL_UNAPPLIED ||
                     '，预付款发票=' || R_UNAPPLY.PREPAY_NUM, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
 
