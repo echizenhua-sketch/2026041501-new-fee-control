@@ -8063,6 +8063,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_RECORD_COUNT  NUMBER := 0;
       -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
       L_CUX_ERP_2_HEC_LOG CUX_ERP_2_HEC_LOG%ROWTYPE;
+      -- vinsion@2026-06-02 新增：解析第三方接口返回 JSON 所需变量
+      L_RESP_JSON     JSON;
+      L_DATA_LIST     JSON_LIST;
+      L_DATA_ITEM     JSON;
+      L_BIZ_CODE      VARCHAR2(500);
+      L_IS_SUCCESS    VARCHAR2(10);
+      L_ERROR_MESSAGE VARCHAR2(4000);
+      L_RESULT_STATUS VARCHAR2(30);
+      L_UPDATE_COUNT  NUMBER := 0;
    BEGIN
       -- 2. 初始化返回值
       ERRBUF  := NULL;
@@ -8144,9 +8153,56 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       -- 6. 根据接口返回状态处理结果
       IF L_RETURN_STATUS = 'S' THEN
-         ERRBUF  := L_API_NAME || ' 推送成功，记录数=' || L_RECORD_COUNT || '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+         -- 6.1 vinsion@2026-06-02 新增：解析第三方接口返回 JSON，按 businessCode 回写 CUX_PAYMENT_SCHEDULES
+         -- 原因：接口返回每条记录的 isSuccess 和 errorMessage，需逐条回写到付款计划表
+         BEGIN
+            L_RESP_JSON := JSON(L_RETURN_MSG);
+            L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
+
+            FOR I IN 1 .. L_DATA_LIST.COUNT LOOP
+               L_DATA_ITEM    := JSON(L_DATA_LIST.GET_ELEM(I).GET_STRING);
+               L_BIZ_CODE     := JSON_EXT.GET_STRING(L_DATA_ITEM, 'businessCode');
+               L_IS_SUCCESS   := NVL(JSON_EXT.GET_STRING(L_DATA_ITEM, 'isSuccess'), 'false');
+               L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
+
+               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR
+               IF L_IS_SUCCESS = 'true' THEN
+                  L_RESULT_STATUS := 'SUCCESS';
+               ELSE
+                  L_RESULT_STATUS := 'ERROR';
+               END IF;
+
+               -- 6.1.2 按 businessCode 关联 CUX_PAYMENT_SCHEDULES 回写处理结果
+               UPDATE CUX_PAYMENT_SCHEDULES CPS
+                  SET CPS.PAYMENT_RESULT_STATUS  = L_RESULT_STATUS,
+                      CPS.PAYMENT_RESULT_MESSAGE = L_ERROR_MESSAGE,
+                      CPS.LAST_UPDATE_DATE       = SYSDATE,
+                      CPS.LAST_UPDATED_BY        = NVL(FND_GLOBAL.USER_ID, -1),
+                      CPS.LAST_UPDATE_LOGIN      = NVL(FND_GLOBAL.LOGIN_ID, -1)
+                WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
+                  AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
+
+               L_UPDATE_COUNT := L_UPDATE_COUNT + SQL%ROWCOUNT;
+
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '付款确认回写，businessCode=' || L_BIZ_CODE ||
+                           '，isSuccess=' || L_IS_SUCCESS ||
+                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<无>') ||
+                           '，更新行数=' || SQL%ROWCOUNT,
+                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM,
+                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+
+         ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
+                    '，回写行数=' || L_UPDATE_COUNT ||
+                    '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
          RETCODE := '0';
-         -- 6.1 推送成功时更新日志
+         -- 6.2 推送成功时更新日志
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => ERRBUF);
       ELSE
