@@ -8167,9 +8167,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
 
             FOR I IN 1 .. L_DATA_LIST.COUNT LOOP
-               L_DATA_ITEM    := JSON(L_DATA_LIST.GET(I).GET_STRING);
+               -- vinsion@2026-06-02 修正：PLJSON_LIST.GET 返回 PLJSON_VALUE，需用 JSON() 构造器转为对象
+               L_DATA_ITEM    := JSON(L_DATA_LIST.GET(I));
                L_BIZ_CODE     := JSON_EXT.GET_STRING(L_DATA_ITEM, 'businessCode');
-               L_IS_SUCCESS   := NVL(JSON_EXT.GET_STRING(L_DATA_ITEM, 'isSuccess'), 'false');
+               -- vinsion@2026-06-02 修正：isSuccess 为布尔类型，GET_STRING 返回空，改用 .GET().TO_CHAR
+               L_IS_SUCCESS   := NVL(L_DATA_ITEM.GET('isSuccess').TO_CHAR, 'false');
                L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
 
                -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR
