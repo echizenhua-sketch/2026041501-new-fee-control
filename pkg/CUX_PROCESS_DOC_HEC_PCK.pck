@@ -8214,13 +8214,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => ERRBUF);
       ELSE
-         -- vinsion@2026-05-22 推送失败时将请求报文和错误响应合并记录到 REQ_MSG（CLOB 不受长度限制）
-         UPDATE CUX_ERP_2_HEC_LOG
-            SET REQ_MSG = '【请求报文】' || CHR(10) || L_JSON_BODY || CHR(10) ||
-                          '【HTTP返回状态】' || L_RETURN_STATUS || CHR(10) ||
-                          '【错误响应】' || CHR(10) || NVL(L_RETURN_MSG, '<HTTP接口未返回错误详情>')
-          WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
-
+         -- vinsion@2026-06-02 修改：推送失败时错误信息写入 ERR_MSG，STATUS 设为 E
+         -- 原逻辑把错误信息写到 REQ_MSG 且没有更新 STATUS；改为通过 HANDLE_EXCEPTION
+         -- 统一写入 ERR_MSG 和 STATUS=E，REQ_MSG 保留请求报文不变
          ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT ||
                     '，HTTP返回状态=' || L_RETURN_STATUS ||
                     '，错误消息=' || NVL(SUBSTR(L_RETURN_MSG, 1, 1000), '<HTTP接口未返回错误详情>');
