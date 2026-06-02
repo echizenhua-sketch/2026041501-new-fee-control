@@ -8068,12 +8068,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       ERRBUF  := NULL;
       RETCODE := '0';
 
-      -- 2.1 初始化接口调用日志，记录请求报文和初始状态
-      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
-                   P_REQ_MSG     => NULL,
-                   P_SOURCE_CODE => 'PAYMENT_CONFIRM',
-                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
-
       -- 3. 拼接JSON数组请求体
       L_JSON_BODY := '[';
 
@@ -8102,6 +8096,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       L_JSON_BODY := L_JSON_BODY || ']';
 
+      -- 3.3 vinsion@2026-06-02 修改：拼接完请求参数后再新增日志，同时将请求参数写入 REQ_MSG
+      -- 原因：原逻辑先新增日志再UPDATE回写REQ_MSG，改为拼接完参数后一次性写入，
+      --       减少一次UPDATE操作，且日志新增时即包含完整请求报文
+      IF L_RECORD_COUNT = 0 THEN
+         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                      P_REQ_MSG     => NULL,
+                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+      ELSE
+         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                      P_REQ_MSG     => L_JSON_BODY,
+                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+      END IF;
+
       -- 4. 判断是否有数据需要推送
       IF L_RECORD_COUNT = 0 THEN
          ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
@@ -8110,11 +8119,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         P_RETURN_DATA => ERRBUF);
          RETURN;
       END IF;
-
-      -- vinsion@2026-05-22 推送前将请求报文回写日志表
-      UPDATE CUX_ERP_2_HEC_LOG
-         SET REQ_MSG = L_JSON_BODY
-       WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
 
       -- 5. 调用HTTP POST接口推送JSON数据
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
