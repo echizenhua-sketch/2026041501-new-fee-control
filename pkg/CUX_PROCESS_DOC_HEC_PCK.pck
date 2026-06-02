@@ -143,8 +143,10 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
      ===============================================================*/
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
-                                  RETCODE OUT NOCOPY VARCHAR2);
+   -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
+                                  RETCODE          OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   PROCESS_PREPAY_UNAPPLY
@@ -8009,8 +8011,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
      ===============================================================*/
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
-                                  RETCODE OUT NOCOPY VARCHAR2) IS
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
+                                  RETCODE          OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL) IS
       -- vinsion@2026-05-21 新增：付款确认回传HEC主方法
       L_API_NAME CONSTANT VARCHAR2(30) := 'SYNC_PAYMENT_CONFIRM';
       -- vinsion@2026-05-22 协议改为 HTTP
@@ -8049,6 +8052,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                          WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
                     )
+                    -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
+                    AND (P_BUSINESS_CODE IS NULL OR
+                         NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = P_BUSINESS_CODE)
                   GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
                            PF.ATTRIBUTE2,
                            HOU.SHORT_CODE,
