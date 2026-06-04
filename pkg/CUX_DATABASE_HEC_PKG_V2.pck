@@ -510,7 +510,7 @@ END CUX_DATABASE_HEC_PKG_V2;
          RETURN 'null';
       END IF;
 
-      -- 4 返回处理结果
+      -- 4 序列化非空值
       RETURN '"' || ESCAPE_JSON_TEXT(P_VALUE) || '"';
    END JSON_STRING_OR_NULL;
 
@@ -774,7 +774,7 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 1 开始主流程
    BEGIN
 
-      -- 2 判断当前业务条件
+      -- 2 判断当前业务条件并追加缓冲
       IF P_BUFFER IS NOT NULL THEN
          DBMS_LOB.WRITEAPPEND(P_TARGET_CLOB, LENGTH(P_BUFFER), P_BUFFER);
          P_BUFFER := NULL;
