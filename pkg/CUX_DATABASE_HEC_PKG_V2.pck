@@ -2245,7 +2245,19 @@ END CUX_DATABASE_HEC_PKG_V2;
                ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
             WHERE HOU.DATE_TO IS NULL
               -- 1.1 供应商接口排除公司编码20，避免向HEC同步该公司口径的供应商数据
-              AND NVL(HOU.SHORT_CODE, '#') <> '20')
+              AND NVL(HOU.SHORT_CODE, '#') <> '20'),
+         -- 1.5 按供应商聚合所有非20公司编码的SHORT_CODE，输出JSON数组格式
+         COMPANY_CODE_INFO AS
+          (SELECT ASSA.VENDOR_ID,
+                  '[' || LISTAGG('"' || HOU.SHORT_CODE || '"', ',') WITHIN GROUP(ORDER BY HOU.SHORT_CODE) || ']' RELEVANCE_COMPANY_CODE_LIST
+             FROM AP_SUPPLIER_SITES_ALL ASSA
+             JOIN HR_OPERATING_UNITS HOU
+               ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
+            WHERE HOU.DATE_TO IS NULL
+              AND HOU.SHORT_CODE IS NOT NULL
+              -- 1.1 聚合公司编码同样排除20
+              AND HOU.SHORT_CODE <> '20'
+            GROUP BY ASSA.VENDOR_ID)
          SELECT PV.SEGMENT1 VENDOR_NUMBER,
                 NULL UPDATED_VENDOR_NUMBER,
                 PV.VENDOR_NAME VENDOR_NAME,
@@ -2275,7 +2287,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                 NULL OWNER_EMPLOYEE_ID,
                 NULL COUNTRY_CODE,
                 NULL UNSUPPORTED_OPERATIONS,
-                NULL RELEVANCE_COMPANY_CODE_LIST,
+                CCI.RELEVANCE_COMPANY_CODE_LIST,
                 NULL UNRELEVANCE_COMPANY_CODE_LIST,
                 NULL RELEVANCE_USER_LIST,
                 NULL UNRELEVANCE_USERE_LIST,
@@ -2297,6 +2309,8 @@ END CUX_DATABASE_HEC_PKG_V2;
            LEFT JOIN SITE_INFO SI
              ON SI.VENDOR_ID = ASS.VENDOR_ID
             AND SI.RN = 1
+           LEFT JOIN COMPANY_CODE_INFO CCI
+             ON CCI.VENDOR_ID = ASS.VENDOR_ID
            LEFT JOIN ZX_PARTY_TAX_PROFILE ZPT
              ON ZPT.PARTY_ID = HP.PARTY_ID
             AND ZPT.PARTY_TYPE_CODE = 'THIRD_PARTY'
@@ -2620,8 +2634,9 @@ END CUX_DATABASE_HEC_PKG_V2;
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).COUNTRY_CODE) ||
                              ',"unsupportedOperations":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UNSUPPORTED_OPERATIONS) ||
+                             -- 1.5 relevanceCompanyCodeList 已由 CTE 聚合为JSON数组，无需 JSON_STRING_OR_NULL 再次包裹
                              ',"relevanceCompanyCodeList":' ||
-                             JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).RELEVANCE_COMPANY_CODE_LIST) ||
+                             NVL(L_VENDOR_INFO_TAB(I).RELEVANCE_COMPANY_CODE_LIST, 'null') ||
                              ',"unrelevanceCompanyCodeList":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UNRELEVANCE_COMPANY_CODE_LIST) ||
                              ',"relevanceUserList":' ||
