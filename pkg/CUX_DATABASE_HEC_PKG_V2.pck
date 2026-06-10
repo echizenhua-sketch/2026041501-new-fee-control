@@ -2246,7 +2246,7 @@ END CUX_DATABASE_HEC_PKG_V2;
             WHERE HOU.DATE_TO IS NULL
               -- 1.1 供应商接口排除公司编码20，避免向HEC同步该公司口径的供应商数据
               AND NVL(HOU.SHORT_CODE, '#') <> '20'),
-         -- 1.5 按供应商聚合所有非20公司编码的SHORT_CODE，输出JSON数组格式；
+         -- 1.5 按供应商有效地点聚合非20公司编码的SHORT_CODE，输出JSON数组格式；
          --     使用 DISTINCT 子查询去重，避免地点重复导致 LISTAGG 溢出
          COMPANY_CODE_INFO AS
           (SELECT VENDOR_ID,
@@ -2255,10 +2255,11 @@ END CUX_DATABASE_HEC_PKG_V2;
                       FROM AP_SUPPLIER_SITES_ALL ASSA
                       JOIN HR_OPERATING_UNITS HOU
                         ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
-                     WHERE HOU.DATE_TO IS NULL
-                       AND HOU.SHORT_CODE IS NOT NULL
-                       -- 1.1 聚合公司编码同样排除20
-                       AND HOU.SHORT_CODE <> '20')
+                      WHERE HOU.DATE_TO IS NULL
+                        AND HOU.SHORT_CODE IS NOT NULL
+                        -- 1.5.1 聚合公司编码同样排除20，并排除已失效供应商地点
+                        AND HOU.SHORT_CODE <> '20'
+                        AND NVL(ASSA.INACTIVE_DATE, SYSDATE + 1) >= SYSDATE)
             GROUP BY VENDOR_ID)
          SELECT PV.SEGMENT1 VENDOR_NUMBER,
                 NULL UPDATED_VENDOR_NUMBER,
