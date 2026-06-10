@@ -143,8 +143,10 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
      ===============================================================*/
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
-                                  RETCODE OUT NOCOPY VARCHAR2);
+   -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
+                                  RETCODE          OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   PROCESS_PREPAY_UNAPPLY
@@ -8009,12 +8011,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
      ===============================================================*/
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
-                                  RETCODE OUT NOCOPY VARCHAR2) IS
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
+                                  RETCODE          OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL) IS
       -- vinsion@2026-05-21 新增：付款确认回传HEC主方法
       L_API_NAME CONSTANT VARCHAR2(30) := 'SYNC_PAYMENT_CONFIRM';
       -- vinsion@2026-05-22 协议改为 HTTP
-      L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm';
+      -- vinsion@2026-06-02 修改：接口地址追加 clientId 参数
+      L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm?clientId=2ebd1696f0493126';
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
@@ -8049,6 +8053,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                          WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
                     )
+                    -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
+                    AND (P_BUSINESS_CODE IS NULL OR
+                         NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = P_BUSINESS_CODE)
                   GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
                            PF.ATTRIBUTE2,
                            HOU.SHORT_CODE,
@@ -8063,16 +8070,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_RECORD_COUNT  NUMBER := 0;
       -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
       L_CUX_ERP_2_HEC_LOG CUX_ERP_2_HEC_LOG%ROWTYPE;
+      -- vinsion@2026-06-02 新增：解析第三方接口返回 JSON 所需变量
+      L_RESP_JSON     JSON;
+      L_DATA_LIST     JSON_LIST;
+      L_DATA_ITEM     JSON;
+      L_BIZ_CODE      VARCHAR2(500);
+      L_IS_SUCCESS    VARCHAR2(10);
+      L_ERROR_MESSAGE VARCHAR2(4000);
+      L_RESULT_STATUS VARCHAR2(30);
+      L_UPDATE_COUNT  NUMBER := 0;
    BEGIN
       -- 2. 初始化返回值
       ERRBUF  := NULL;
       RETCODE := '0';
-
-      -- 2.1 初始化接口调用日志，记录请求报文和初始状态
-      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
-                   P_REQ_MSG     => NULL,
-                   P_SOURCE_CODE => 'PAYMENT_CONFIRM',
-                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       -- 3. 拼接JSON数组请求体
       L_JSON_BODY := '[';
@@ -8102,6 +8112,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       L_JSON_BODY := L_JSON_BODY || ']';
 
+      -- 3.3 vinsion@2026-06-02 修改：拼接完请求参数后再新增日志，同时将请求参数写入 REQ_MSG
+      -- 原因：原逻辑先新增日志再UPDATE回写REQ_MSG，改为拼接完参数后一次性写入，
+      --       减少一次UPDATE操作，且日志新增时即包含完整请求报文
+      IF L_RECORD_COUNT = 0 THEN
+         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                      P_REQ_MSG     => NULL,
+                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+      ELSE
+         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                      P_REQ_MSG     => L_JSON_BODY,
+                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+      END IF;
+
       -- 4. 判断是否有数据需要推送
       IF L_RECORD_COUNT = 0 THEN
          ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
@@ -8110,11 +8135,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         P_RETURN_DATA => ERRBUF);
          RETURN;
       END IF;
-
-      -- vinsion@2026-05-22 推送前将请求报文回写日志表
-      UPDATE CUX_ERP_2_HEC_LOG
-         SET REQ_MSG = L_JSON_BODY
-       WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
 
       -- 5. 调用HTTP POST接口推送JSON数据
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
@@ -8140,19 +8160,63 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       -- 6. 根据接口返回状态处理结果
       IF L_RETURN_STATUS = 'S' THEN
-         ERRBUF  := L_API_NAME || ' 推送成功，记录数=' || L_RECORD_COUNT || '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+         -- 6.1 vinsion@2026-06-02 新增：解析第三方接口返回 JSON，按 businessCode 回写 CUX_PAYMENT_SCHEDULES
+         -- 原因：接口返回每条记录的 isSuccess 和 errorMessage，需逐条回写到付款计划表
+         -- 使用 PLJSON 库：JSON=PLJSON, JSON_LIST=PLJSON_LIST, JSON_EXT 解析字段
+         BEGIN
+            L_RESP_JSON := JSON(L_RETURN_MSG);
+            L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
+
+            FOR I IN 1 .. L_DATA_LIST.COUNT LOOP
+               -- vinsion@2026-06-02 修正：PLJSON_LIST.GET 返回 PLJSON_VALUE，需用 JSON() 构造器转为对象
+               L_DATA_ITEM    := JSON(L_DATA_LIST.GET(I));
+               L_BIZ_CODE     := JSON_EXT.GET_STRING(L_DATA_ITEM, 'businessCode');
+               -- vinsion@2026-06-02 修正：isSuccess 为布尔类型，GET_STRING 返回空，改用 .GET().TO_CHAR
+               L_IS_SUCCESS   := NVL(L_DATA_ITEM.GET('isSuccess').TO_CHAR, 'false');
+               L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
+
+               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR
+               IF L_IS_SUCCESS = 'true' THEN
+                  L_RESULT_STATUS := 'SUCCESS';
+               ELSE
+                  L_RESULT_STATUS := 'ERROR';
+               END IF;
+
+               -- 6.1.2 按 businessCode 关联 CUX_PAYMENT_SCHEDULES 回写处理结果
+               UPDATE CUX_PAYMENT_SCHEDULES CPS
+                  SET CPS.PAYMENT_RESULT_STATUS  = L_RESULT_STATUS,
+                      CPS.PAYMENT_RESULT_MESSAGE = L_ERROR_MESSAGE,
+                      CPS.LAST_UPDATE_DATE       = SYSDATE
+                WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
+                  AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
+
+               L_UPDATE_COUNT := L_UPDATE_COUNT + SQL%ROWCOUNT;
+
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '付款确认回写，businessCode=' || L_BIZ_CODE ||
+                           '，isSuccess=' || L_IS_SUCCESS ||
+                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<无>') ||
+                           '，更新行数=' || SQL%ROWCOUNT,
+                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM,
+                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+
+         ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
+                    '，回写行数=' || L_UPDATE_COUNT ||
+                    '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
          RETCODE := '0';
-         -- 6.1 推送成功时更新日志
+         -- 6.2 推送成功时更新日志
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => ERRBUF);
       ELSE
-         -- vinsion@2026-05-22 推送失败时将请求报文和错误响应合并记录到 REQ_MSG（CLOB 不受长度限制）
-         UPDATE CUX_ERP_2_HEC_LOG
-            SET REQ_MSG = '【请求报文】' || CHR(10) || L_JSON_BODY || CHR(10) ||
-                          '【HTTP返回状态】' || L_RETURN_STATUS || CHR(10) ||
-                          '【错误响应】' || CHR(10) || NVL(L_RETURN_MSG, '<HTTP接口未返回错误详情>')
-          WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
-
+         -- vinsion@2026-06-02 修改：推送失败时错误信息写入 ERR_MSG，STATUS 设为 E
+         -- 原逻辑把错误信息写到 REQ_MSG 且没有更新 STATUS；改为通过 HANDLE_EXCEPTION
+         -- 统一写入 ERR_MSG 和 STATUS=E，REQ_MSG 保留请求报文不变
          ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT ||
                     '，HTTP返回状态=' || L_RETURN_STATUS ||
                     '，错误消息=' || NVL(SUBSTR(L_RETURN_MSG, 1, 1000), '<HTTP接口未返回错误详情>');
@@ -8672,6 +8736,38 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销分布行成功，分布ID=' || R_DIST.INVOICE_DISTRIBUTION_ID ||
                        '，金额=' || R_DIST.APPLIED_AMOUNT, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
             END LOOP;
+
+            -- 10.1 vinsion@2026-06-02 修复：取消核销后手动回减标准发票已付金额
+            -- 原因: AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 不更新 AP_INVOICES_ALL.AMOUNT_PAID
+            --       和 AP_PAYMENT_SCHEDULES_ALL，导致取消核销后发票已付金额未减少，
+            --       付款计划 AMOUNT_REMAINING 未恢复，与发票头状态不一致
+            UPDATE AP_INVOICES_ALL
+               SET AMOUNT_PAID         = AMOUNT_PAID - V_TOTAL_UNAPPLIED,
+                   PAYMENT_STATUS_FLAG = CASE
+                     WHEN (AMOUNT_PAID - V_TOTAL_UNAPPLIED) >= INVOICE_AMOUNT THEN 'Y'
+                     WHEN (AMOUNT_PAID - V_TOTAL_UNAPPLIED) > 0 THEN 'P'
+                     ELSE 'N'
+                   END,
+                   LAST_UPDATE_DATE    = SYSDATE,
+                   LAST_UPDATED_BY     = NVL(FND_GLOBAL.USER_ID, -1),
+                   LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+             WHERE INVOICE_ID = V_INVOICE_ID;
+
+            -- 10.2 vinsion@2026-06-02 修复：同步恢复付款计划 AMOUNT_REMAINING 和 PAYMENT_STATUS_FLAG
+            UPDATE AP_PAYMENT_SCHEDULES_ALL
+               SET AMOUNT_REMAINING    = AMOUNT_REMAINING + V_TOTAL_UNAPPLIED,
+                   PAYMENT_STATUS_FLAG = CASE
+                     WHEN (AMOUNT_REMAINING + V_TOTAL_UNAPPLIED) >= GROSS_AMOUNT THEN 'N'
+                     ELSE 'P'
+                   END,
+                   LAST_UPDATE_DATE    = SYSDATE,
+                   LAST_UPDATED_BY     = NVL(FND_GLOBAL.USER_ID, -1),
+                   LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+             WHERE INVOICE_ID = V_INVOICE_ID;
+
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销后更新标准发票已付金额和付款计划，INVOICE_ID=' || V_INVOICE_ID ||
+                    '，减少金额=' || V_TOTAL_UNAPPLIED ||
+                    '，预付款发票=' || R_UNAPPLY.PREPAY_NUM, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
 
             -- 11. 全部分布行取消核销成功，回写接口表完成状态
             V_RETCODE    := G_STATUS_COMPLETE;
