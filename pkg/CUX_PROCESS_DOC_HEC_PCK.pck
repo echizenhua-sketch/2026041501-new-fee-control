@@ -6464,6 +6464,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_MSG                       VARCHAR2(500);
       L_SAFE_STATUS               VARCHAR2(1);
       L_SAFE_MSG                  VARCHAR2(4000);
+      L_FROZEN_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
+      L_SPECIAL_PAY_LINE_HANDLED  BOOLEAN;
       L_EXCEPTION EXCEPTION;
    -- UPDATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -6538,6 +6540,185 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                     P_UPDATE_FLAG    => L_UPDATE_FLAG)
                LOOP
                   BEGIN
+                     L_SPECIAL_PAY_LINE_HANDLED := FALSE;
+
+                     -- 1.0 UPDATE_FLAG=Y 且 FROZEN_FLAG=N、付款申请号不为空时，
+                     --     当前接口行表示付款行；需从同发票原冻结行扣减金额，再生成新的付款行。
+                     IF NVL(REC_UPD_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'N' AND
+                        REC_UPD_SCHEDULE_LINES.REQUEST_NO IS NOT NULL THEN
+                        BEGIN
+                           SELECT PAYMENT_NUM
+                             INTO L_FROZEN_PAYMENT_NUM
+                             FROM (SELECT APS.PAYMENT_NUM
+                                     FROM AP_PAYMENT_SCHEDULES_ALL APS
+                                    WHERE APS.INVOICE_ID = L_INVOICE_ID
+                                      AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
+                                      AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                                      AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
+                                      AND APS.AMOUNT_REMAINING >=
+                                          REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                                      AND APS.AMOUNT_REMAINING > 0
+                                    ORDER BY APS.PAYMENT_NUM)
+                            WHERE ROWNUM = 1;
+                        EXCEPTION
+                           WHEN NO_DATA_FOUND THEN
+                              L_MSG       := '未找到可扣减的冻结付款计划行，发票号=' ||
+                                             L_INVOICE_NUMBER ||
+                                             '，付款申请号=' ||
+                                             REC_UPD_SCHEDULE_LINES.REQUEST_NO;
+                              X_ERR_COUNT := X_ERR_COUNT + 1;
+                              LOG_PAY_SCHEDULE(L_MSG);
+                              RAISE L_EXCEPTION;
+                        END;
+
+                        VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => L_INVOICE_ID,
+                                                   P_PAYMENT_NUM   => L_FROZEN_PAYMENT_NUM,
+                                                   P_ACTION_CODE   => 'SPLIT_FROZEN_PAY_LINE',
+                                                   P_HANDLE_AMOUNT => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                   X_RETURN_STATUS => L_SAFE_STATUS,
+                                                   X_MSG_DATA      => L_SAFE_MSG);
+                        IF L_SAFE_STATUS <> 'S' THEN
+                           L_MSG       := L_SAFE_MSG;
+                           X_ERR_COUNT := X_ERR_COUNT + 1;
+                           RAISE L_EXCEPTION;
+                        END IF;
+
+                        LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                             P_INVOICE_ID  => L_INVOICE_ID,
+                                             P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
+                                             P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                             P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID  => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
+                                                       P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+
+                        -- 1.1 保留 0 金额冻结行：即使本次扣减后余额为 0，也不删除原冻结付款计划行。
+                        UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                           SET APS.GROSS_AMOUNT          = APS.GROSS_AMOUNT -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.INV_CURR_GROSS_AMOUNT = APS.INV_CURR_GROSS_AMOUNT -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.AMOUNT_REMAINING      = APS.AMOUNT_REMAINING -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.HOLD_FLAG             = 'Y'
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID
+                           AND APS.PAYMENT_NUM = L_FROZEN_PAYMENT_NUM;
+
+                        LOG_PAY_SCHEDULE('扣减原冻结付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，PAYMENT_NUM=' || L_FROZEN_PAYMENT_NUM ||
+                                         '，扣减金额=' ||
+                                         REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+
+                        SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
+                          INTO L_PAYMENT_NUM
+                          FROM AP_PAYMENT_SCHEDULES_ALL APS
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID;
+
+                        LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_FROZEN_PAY_LINE',
+                                             P_INVOICE_ID  => L_INVOICE_ID,
+                                             P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                             P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                             P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_FROZEN_PAY_LINE',
+                                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID  => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                       P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+
+                        INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                           (INVOICE_ID,
+                            PAYMENT_NUM,
+                            DUE_DATE,
+                            DISCOUNT_DATE,
+                            SECOND_DISCOUNT_DATE,
+                            THIRD_DISCOUNT_DATE,
+                            LAST_UPDATE_DATE,
+                            LAST_UPDATED_BY,
+                            LAST_UPDATE_LOGIN,
+                            CREATION_DATE,
+                            CREATED_BY,
+                            PAYMENT_CROSS_RATE,
+                            GROSS_AMOUNT,
+                            INV_CURR_GROSS_AMOUNT,
+                            DISCOUNT_AMOUNT_AVAILABLE,
+                            SECOND_DISC_AMT_AVAILABLE,
+                            THIRD_DISC_AMT_AVAILABLE,
+                            AMOUNT_REMAINING,
+                            DISCOUNT_AMOUNT_REMAINING,
+                            PAYMENT_PRIORITY,
+                            HOLD_FLAG,
+                            PAYMENT_STATUS_FLAG,
+                            BATCH_ID,
+                            PAYMENT_METHOD_CODE,
+                            EXTERNAL_BANK_ACCOUNT_ID,
+                            ORG_ID,
+                            REMITTANCE_MESSAGE1,
+                            REMITTANCE_MESSAGE2,
+                            REMITTANCE_MESSAGE3,
+                            REMIT_TO_SUPPLIER_NAME,
+                            REMIT_TO_SUPPLIER_ID,
+                            REMIT_TO_SUPPLIER_SITE,
+                            REMIT_TO_SUPPLIER_SITE_ID,
+                            RELATIONSHIP_ID,
+                            ATTRIBUTE2,
+                            ATTRIBUTE3,
+                            ATTRIBUTE4)
+                        VALUES
+                           (L_INVOICE_ID,
+                            L_PAYMENT_NUM,
+                            REC_UPD_SCHEDULE_LINES.DUE_DATE,
+                            NULL,
+                            NULL,
+                            NULL,
+                            SYSDATE,
+                            FND_GLOBAL.USER_ID,
+                            FND_GLOBAL.LOGIN_ID,
+                            SYSDATE,
+                            FND_GLOBAL.USER_ID,
+                            1,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            NULL,
+                            NULL,
+                            NULL,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            0,
+                            NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_PRIORITY, 99),
+                            'N',
+                            'N',
+                            L_BATCH_ID,
+                            NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK'),
+                            L_EXTERNAL_BANK_ACCOUNT_ID,
+                            REC_UPD_SCHEDULE_HEADERS.ORG_ID,
+                            L_REMITTANCE_MESSAGE1,
+                            L_REMITTANCE_MESSAGE2,
+                            L_REMITTANCE_MESSAGE3,
+                            L_REMIT_TO_SUPPLIER_NAME,
+                            L_REMIT_TO_SUPPLIER_ID,
+                            L_REMIT_TO_SUPPLIER_SITE,
+                            L_REMIT_TO_SUPPLIER_SITE_ID,
+                            L_RELATIONSHIP_ID,
+                            REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                            REC_UPD_SCHEDULE_LINES.REQUEST_NO,
+                            REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
+
+                        LOG_PAY_SCHEDULE('插入冻结转付款行完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_FROZEN_PAY_LINE',
+                                                       P_CONTEXT        => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID     => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                       P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                       P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+
+                        L_SPECIAL_PAY_LINE_HANDLED := TRUE;
+                     END IF;
+
+                     IF NOT L_SPECIAL_PAY_LINE_HANDLED THEN
 
                      --1.首先检查需要更新的付款计划行是否有创建
                      SELECT COUNT(1)
@@ -6750,10 +6931,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                            P_PAYMENT_NUM    => L_PAYMENT_NUM,
                                                            P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                                            P_SNAPSHOT_STAGE => 'AFTER_INSERT');
-                          END LOOP;
+                           END LOOP;
+                      END IF;
                      END IF;
-                  EXCEPTION
-                     WHEN OTHERS THEN
+                   EXCEPTION
+                      WHEN OTHERS THEN
                         L_MSG       := SUBSTR(SQLERRM, 1, 500);
                         X_ERR_COUNT := X_ERR_COUNT + 1;
                         RAISE L_EXCEPTION;
