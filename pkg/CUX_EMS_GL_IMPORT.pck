@@ -23,7 +23,7 @@
    --p_invoice_num：发票编号，为空时则批量导入，不为空时则选择导入
    --p_imp_erp_by:导入人员，为空时则批量导入
    --p_source :来源
-   PROCEDURE MAIN_P(RETCODE       OUT NUMBER,
+   PROCEDURE MAIN_P(RETCODE       OUT VARCHAR2,
                     ERRBUF        OUT VARCHAR2,
                     P_EMS_GL_NUM  IN VARCHAR2,
                     P_ORG_ID      IN NUMBER,
@@ -95,7 +95,7 @@
      Created     :   2026-05-26
      Purpose     :   HEC 总账日记账数据导入 ERP GL_INTERFACE
      Parameters  :
-                  out  RETCODE                 -- 并发请求返回码
+                  out  RETCODE                 -- 并发请求返回码：0成功，1警告，2错误
                   out  ERRBUF                  -- 并发请求错误信息
                   in   P_ORG_ID                -- OU_CODE(ORGANIZATION_ID)
                   in   P_PERIOD_NAME           -- 会计期间
@@ -114,7 +114,7 @@
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-26   vinsion           Creation
    ===============================================================*/
-   PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT NUMBER,
+   PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT VARCHAR2,
                                      ERRBUF                  OUT VARCHAR2,
                                      P_ORG_ID                IN NUMBER,
                                      P_PERIOD_NAME           IN VARCHAR2,
@@ -135,7 +135,7 @@ END CUX_EMS_GL_IMPORT;
    --主程序
    --p_invoice_id
    --p_invoice_num：发票编号，为空时则批量导入，不为空时则选择导入
-   PROCEDURE MAIN_P(RETCODE       OUT NUMBER,
+   PROCEDURE MAIN_P(RETCODE       OUT VARCHAR2,
                     ERRBUF        OUT VARCHAR2,
                     P_EMS_GL_NUM  IN VARCHAR2,
                     P_ORG_ID      IN NUMBER,
@@ -173,9 +173,10 @@ END CUX_EMS_GL_IMPORT;
             AND NVL(MG.PROCESS_STATUS, 'NEW') <> 'COMPLETED';
       --end add by vinsion@2024-09-12
       V_REQ_ID NUMBER;
+      L_LEGACY_RETCODE NUMBER;
    BEGIN
       -- Initialize API return status to success
-      RETCODE := 0;
+      RETCODE := '0';
       ERRBUF  := NULL;
       --全局变量赋值：v_group_id
       SELECT GL_INTERFACE_CONTROL_S.NEXTVAL
@@ -191,13 +192,19 @@ END CUX_EMS_GL_IMPORT;
          FOR CC IN CUR_MIDGRP_GL_IF
          LOOP
             --调用导入到ERP标准接口表程序
-            IMPORT_MIDGRP_GL_INTERFACE(RETCODE,
+            IMPORT_MIDGRP_GL_INTERFACE(L_LEGACY_RETCODE,
                                        ERRBUF,
                                        P_ORG_ID,
                                        CC.PERIOD_NAME,
                                        CC.USER_JE_CATEGORY_NAME,
                                        CC.CURRENCY_CODE,
                                        P_SOURCE);
+            -- 1.1 旧过程使用 NUMBER 返回码，主并发入口统一转换为 EBS 标准字符返回码
+            RETCODE := CASE
+                          WHEN L_LEGACY_RETCODE IN (0, 1, 2) THEN TO_CHAR(L_LEGACY_RETCODE)
+                          WHEN L_LEGACY_RETCODE = 3 THEN '2'
+                          ELSE '0'
+                       END;
          END LOOP;
       -- vinsion@2026-05-26 新增：费控导入分支，调用 IMPORT_HEC_GL_INTERFACE
       -- 该方法内部已包含 GL_INTERFACE_CONTROL 插入和 GLLEZL 请求提交，无需走 MAIN_P 底部公共提交
@@ -215,7 +222,7 @@ END CUX_EMS_GL_IMPORT;
          FOR CC IN CUX_EMS_GL_IF
          LOOP
             --调用导入到ERP标准接口表程序
-            IMPORT_TO_GL_INTERFACE(RETCODE,
+            IMPORT_TO_GL_INTERFACE(L_LEGACY_RETCODE,
                                    ERRBUF
                                    --,cc.ems_gl_num
                                   ,
@@ -225,6 +232,12 @@ END CUX_EMS_GL_IMPORT;
                                    CC.CURRENCY_CODE,
                                    P_IMP_ERP_BY,
                                    P_SOURCE);
+            -- 1.2 旧过程历史上存在 3 表示异常，主入口按 2=错误返回给并发管理器
+            RETCODE := CASE
+                          WHEN L_LEGACY_RETCODE IN (0, 1, 2) THEN TO_CHAR(L_LEGACY_RETCODE)
+                          WHEN L_LEGACY_RETCODE = 3 THEN '2'
+                          ELSE '0'
+                       END;
          END LOOP;
       END IF;
 
@@ -262,7 +275,7 @@ END CUX_EMS_GL_IMPORT;
                                      P_IMP_ERP_BY => P_IMP_ERP_BY,
                                      P_SOURCE     => P_SOURCE);
          --程序异常
-         RETCODE := 3;
+         RETCODE := '2';
          ERRBUF  := '失败';
    END MAIN_P;
 
@@ -2312,7 +2325,7 @@ END CUX_EMS_GL_IMPORT;
      Created     :   2026-05-26
      Purpose     :   HEC 总账日记账数据导入 ERP GL_INTERFACE
      Parameters  :
-                  out  RETCODE                 -- 并发请求返回码
+                  out  RETCODE                 -- 并发请求返回码：0成功，1警告，2错误
                   out  ERRBUF                  -- 并发请求错误信息
                   in   P_ORG_ID                -- OU_CODE(ORGANIZATION_ID)
                   in   P_PERIOD_NAME           -- 会计期间
@@ -2334,7 +2347,7 @@ END CUX_EMS_GL_IMPORT;
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-26   vinsion           Creation
    ===============================================================*/
-   PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT NUMBER,
+   PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT VARCHAR2,
                                      ERRBUF                  OUT VARCHAR2,
                                      P_ORG_ID                IN NUMBER,
                                      P_PERIOD_NAME           IN VARCHAR2,
@@ -2394,9 +2407,11 @@ END CUX_EMS_GL_IMPORT;
       V_DEV_STATUS           VARCHAR2(30);
       V_REQUEST_MESSAGE      VARCHAR2(2000);
       V_GL_STATUS_SUMMARY    VARCHAR2(1000);
+      V_RETURN_CODE          VARCHAR2(1);
       CHECK_ERROR            EXCEPTION;
    BEGIN
-      RETCODE := 0;
+      RETCODE := '0';
+      V_RETURN_CODE := '2';
       LOG('开始执行HEC总账日记账导入');
 
       -- 0.1 并发参数 P_ORG_ID 为组织 ID，接口表 OU_CODE 存公司短代码，先统一转换后再过滤
@@ -2689,10 +2704,11 @@ END CUX_EMS_GL_IMPORT;
             V_INT_STATUS := 'ERROR';
             V_INT_MES    := 'GLLEZL请求未完成，REQUEST_ID=' || V_REQ_ID;
             V_INT_CODE   := '3010';
+            V_RETURN_CODE := '2';
             RAISE CHECK_ERROR;
          END IF;
 
-         -- 9.3 标准日记账导入必须正常完成；警告或错误都要回写自定义接口表为 ERROR
+         -- 9.3 标准日记账导入必须正常完成；警告回写接口表 ERROR，同时并发返回 1=警告
          IF NVL(V_DEV_STATUS, 'ERROR') <> 'NORMAL' THEN
             V_INT_STATUS := 'ERROR';
             V_INT_MES    := 'GLLEZL请求未正常完成，REQUEST_ID=' || V_REQ_ID ||
@@ -2700,6 +2716,10 @@ END CUX_EMS_GL_IMPORT;
                             '，STATUS=' || V_DEV_STATUS ||
                             '，MESSAGE=' || SUBSTR(V_REQUEST_MESSAGE, 1, 1800);
             V_INT_CODE   := '3011';
+            V_RETURN_CODE := CASE
+                                WHEN V_DEV_STATUS = 'WARNING' THEN '1'
+                                ELSE '2'
+                             END;
             RAISE CHECK_ERROR;
          END IF;
 
@@ -2718,6 +2738,7 @@ END CUX_EMS_GL_IMPORT;
             V_INT_MES    := 'GLLEZL导入后GL_INTERFACE仍有残留，REQUEST_ID=' || V_REQ_ID ||
                             '，GL_INTERFACE_STATUS=' || V_GL_STATUS_SUMMARY;
             V_INT_CODE   := '3012';
+            V_RETURN_CODE := '1';
             RAISE CHECK_ERROR;
          END IF;
       ELSE
@@ -2741,7 +2762,7 @@ END CUX_EMS_GL_IMPORT;
       WHEN CHECK_ERROR THEN
          V_CROWCOUNT := 0;
          ROLLBACK;
-         RETCODE := 3;
+         RETCODE := NVL(V_RETURN_CODE, '2');
          ERRBUF  := V_INT_MES;
          LOG(ERRBUF);
 
@@ -2759,7 +2780,7 @@ END CUX_EMS_GL_IMPORT;
       WHEN OTHERS THEN
          ROLLBACK;
          V_CROWCOUNT  := 0;
-         RETCODE      := 2;
+         RETCODE      := '2';
          ERRBUF       := '导入ERP接口表错误:' || V_SEP;
          V_INT_STATUS := 'ERROR';
          V_INT_MES    := '导入ERP接口表错误:' || V_SEP || '-SQLERRM:' || SQLERRM;
