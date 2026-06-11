@@ -5,9 +5,11 @@ SET LINESIZE 200
 SET PAGESIZE 200
 WHENEVER SQLERROR EXIT SQL.SQLCODE
 
-PROMPT Compile APPS.CUX_DOC_HEC_PCK
+PROMPT Compile APPS.CUX_DOC_HEC_PCK from ASCII SQLPlus temp directory
+PROMPT Before running this script, copy pkg\CUX_DOC_HEC_PCK.pck into:
+PROMPT E:\soft\AIProjects\oracle-sql\_sqlplus_tmp\2026041501-new-fee-control
 
-@"E:\soft\AIProjects\oracle-sql\projects\2026041501-新费控系统项目\pkg\CUX_DOC_HEC_PCK.pck"
+@"E:\soft\AIProjects\oracle-sql\_sqlplus_tmp\2026041501-new-fee-control\CUX_DOC_HEC_PCK.pck"
 
 SHOW ERRORS PACKAGE APPS.CUX_DOC_HEC_PCK
 SHOW ERRORS PACKAGE BODY APPS.CUX_DOC_HEC_PCK
