@@ -634,13 +634,14 @@ END CUX_DOC_HEC_PCK;
 
      Return      :   NUMBER                -- 解析后的数字
      Description :
-                  数字字段统一先读取原始文本并校验格式，避免非法数字
-                  被 JSON_EXT.GET_NUMBER 静默转为空值后误报必填为空。
+                  接口入参统一按字符串传递，数字字段先读取原始文本并校验格式，
+                  再按文本转换为 NUMBER，避免字符串数字被 JSON number 读取为空。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-06   echizen_hua       Creation
+     V1.1      2026-06-11   echizen_hua       接口数字字段统一按字符串解析，不再依赖 JSON number 类型
    ===============================================================*/
    FUNCTION GET_NUMBER_VALUE(P_JSON_DATA IN JSON,
                              P_KEY       IN VARCHAR2) RETURN NUMBER IS
@@ -651,21 +652,13 @@ END CUX_DOC_HEC_PCK;
       L_NUMBER_TEXT_RAW := L_NUMBER_TEXT;
 
       IF L_NUMBER_TEXT IS NULL THEN
-         BEGIN
-            RETURN JSON_EXT.GET_NUMBER(P_JSON_DATA, P_KEY);
-         EXCEPTION
-            WHEN OTHERS THEN
-               LOG_MSG('数字解析失败: KEY=' || P_KEY || ', ERR=' ||
-                       SQLERRM, 'GET_NUMBER_VALUE');
-               RAISE_APPLICATION_ERROR(-20002,
-                                       '字段【' || P_KEY ||
-                                       '】数字格式错误，请传入合法数字');
-         END;
+         -- 1.1 接口统一传字符串；字段缺失或空字符串时返回 NULL，由后续必填校验决定是否报错。
+         RETURN NULL;
       END IF;
 
       L_NUMBER_TEXT := TRIM(L_NUMBER_TEXT);
 
-      -- 1.1 校验数字字段文本格式，支持正负号、小数和科学计数法，非法文本返回明确字段错误。
+      -- 1.2 校验数字字段文本格式，支持正负号、小数和科学计数法，非法文本返回明确字段错误。
       IF NOT REGEXP_LIKE(L_NUMBER_TEXT,
                          '^[+-]?(([[:digit:]]+(\.[[:digit:]]*)?)|(\.[[:digit:]]+))([eE][+-]?[[:digit:]]+)?$') THEN
          LOG_MSG('数字格式无法识别: KEY=' || P_KEY || ', 原始值=' ||
@@ -676,7 +669,8 @@ END CUX_DOC_HEC_PCK;
       END IF;
 
       BEGIN
-         RETURN JSON_EXT.GET_NUMBER(P_JSON_DATA, P_KEY);
+         -- 1.3 接口统一传字符串，校验通过后必须按文本转换，避免字符串数字被 JSON number 读取为空。
+         RETURN TO_NUMBER(L_NUMBER_TEXT);
       EXCEPTION
          WHEN OTHERS THEN
             LOG_MSG('数字解析失败: KEY=' || P_KEY || ', 原始值=' ||
