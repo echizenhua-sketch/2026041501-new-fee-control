@@ -181,6 +181,7 @@ END CUX_DOC_HEC_PCK;
    TYPE T_GL_INTERFACE_TBL IS TABLE OF CUX_HEC_GL_INTERFACE%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_INDEX_MAP IS TABLE OF PLS_INTEGER INDEX BY PLS_INTEGER;
    TYPE T_VARCHAR_FLAG_MAP IS TABLE OF VARCHAR2(1) INDEX BY VARCHAR2(500);
+   TYPE T_SEGMENT_VALUE_TBL IS TABLE OF VARCHAR2(150) INDEX BY PLS_INTEGER;
 
    /*===============================================================
      Program Name:   REPLACE_LINE_FEED
@@ -769,6 +770,130 @@ END CUX_DOC_HEC_PCK;
          APPEND_RETURN_MSG('字段【' || P_FIELD_NAME || '】不能为空;', X_RETURN_MESG);
       END IF;
    END ADD_REQUIRED_MSG;
+
+   /*===============================================================
+     Program Name:   VALIDATE_GL_PARENT_SEGMENTS
+     Author      :   echizen_hua
+     Created     :   2026-06-11
+     Purpose     :   校验总账科目组合各段不允许使用父值
+     Parameters  :
+                  in     P_GL_REC        -- 日记账记录
+                  in     P_PREFIX        -- 行级错误前缀
+                  in out X_RETURN_MESG   -- 返回消息
+     Return      :   无
+     Description :
+                  按 OU_CODE 对应账套的科目结构和值集拆分 CONCATENATED_SEGMENTS，
+                  如任一段在 FND_FLEX_VALUES 中 SUMMARY_FLAG=Y，则判定为父值并返回错误。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-11   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE VALIDATE_GL_PARENT_SEGMENTS(P_GL_REC      IN CUX_HEC_GL_INTERFACE%ROWTYPE,
+                                         P_PREFIX      IN VARCHAR2,
+                                         X_RETURN_MESG IN OUT VARCHAR2) IS
+      L_SET_OF_BOOKS_ID      NUMBER;
+      L_CHART_OF_ACCOUNTS_ID NUMBER;
+      L_SEGMENT_VALUES       T_SEGMENT_VALUE_TBL;
+      L_SEGMENT_COUNT        PLS_INTEGER := 0;
+      L_EXPECT_SEGMENT_COUNT PLS_INTEGER := 0;
+      L_PARENT_COUNT         NUMBER;
+      L_CONCAT_SEGMENTS      VARCHAR2(4000);
+      L_START_POS            PLS_INTEGER := 1;
+      L_DOT_POS              PLS_INTEGER;
+   BEGIN
+      IF P_GL_REC.OU_CODE IS NULL OR P_GL_REC.CONCATENATED_SEGMENTS IS NULL THEN
+         RETURN;
+      END IF;
+
+      -- 1. 按 OU_CODE 获取账套和科目结构，接收阶段与导入阶段保持同一口径。
+      BEGIN
+         SELECT TO_NUMBER(HOU.SET_OF_BOOKS_ID),
+                SOB.CHART_OF_ACCOUNTS_ID
+           INTO L_SET_OF_BOOKS_ID,
+                L_CHART_OF_ACCOUNTS_ID
+           FROM HR_OPERATING_UNITS HOU,
+                GL_SETS_OF_BOOKS SOB
+          WHERE SOB.SET_OF_BOOKS_ID = TO_NUMBER(HOU.SET_OF_BOOKS_ID)
+            AND HOU.SHORT_CODE = TO_CHAR(P_GL_REC.OU_CODE);
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.OU_CODE: 未找到对应账套或科目结构，OU_CODE=' ||
+                              P_GL_REC.OU_CODE || '; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN TOO_MANY_ROWS THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.OU_CODE: 匹配到多个 OU，OU_CODE=' ||
+                              P_GL_REC.OU_CODE || '; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN INVALID_NUMBER THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.OU_CODE: 对应账套ID不是数字，OU_CODE=' ||
+                              P_GL_REC.OU_CODE || '; ',
+                              X_RETURN_MESG);
+            RETURN;
+      END;
+
+      -- 2. 拆分科目组合，按点号逐段截取，保留空段以便段数和值位置校验准确。
+      L_CONCAT_SEGMENTS := P_GL_REC.CONCATENATED_SEGMENTS || '.';
+      LOOP
+         L_DOT_POS := INSTR(L_CONCAT_SEGMENTS, '.', L_START_POS);
+         EXIT WHEN L_DOT_POS = 0;
+
+         L_SEGMENT_COUNT := L_SEGMENT_COUNT + 1;
+         L_SEGMENT_VALUES(L_SEGMENT_COUNT) := SUBSTR(L_CONCAT_SEGMENTS,
+                                                     L_START_POS,
+                                                     L_DOT_POS - L_START_POS);
+         L_START_POS := L_DOT_POS + 1;
+      END LOOP;
+
+      SELECT COUNT(1)
+        INTO L_EXPECT_SEGMENT_COUNT
+        FROM FND_ID_FLEX_SEGMENTS FIF
+       WHERE FIF.APPLICATION_ID = 101
+         AND FIF.ID_FLEX_CODE = 'GL#'
+         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+         AND FIF.ENABLED_FLAG = 'Y';
+
+      IF L_SEGMENT_COUNT <> L_EXPECT_SEGMENT_COUNT THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.CONCATENATED_SEGMENTS: 科目组合段数不正确，当前段数=' ||
+                           L_SEGMENT_COUNT || '，应为=' || L_EXPECT_SEGMENT_COUNT ||
+                           '，值=' || P_GL_REC.CONCATENATED_SEGMENTS || '; ',
+                           X_RETURN_MESG);
+         RETURN;
+      END IF;
+
+      -- 3. 逐段检查 SUMMARY_FLAG，父值不能作为接收接口的明细科目段值。
+      FOR REC_SEG IN (SELECT FIF.SEGMENT_NUM,
+                             FIF.APPLICATION_COLUMN_NAME,
+                             FIF.FLEX_VALUE_SET_ID
+                        FROM FND_ID_FLEX_SEGMENTS FIF
+                       WHERE FIF.APPLICATION_ID = 101
+                         AND FIF.ID_FLEX_CODE = 'GL#'
+                         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+                         AND FIF.ENABLED_FLAG = 'Y'
+                       ORDER BY FIF.SEGMENT_NUM) LOOP
+         SELECT COUNT(1)
+           INTO L_PARENT_COUNT
+           FROM FND_FLEX_VALUES FFV
+          WHERE FFV.FLEX_VALUE_SET_ID = REC_SEG.FLEX_VALUE_SET_ID
+            AND FFV.FLEX_VALUE = L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM)
+            AND NVL(FFV.SUMMARY_FLAG, 'N') = 'Y';
+
+         IF L_PARENT_COUNT > 0 THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.CONCATENATED_SEGMENTS: 第' ||
+                              REC_SEG.SEGMENT_NUM || '段值【' ||
+                              L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM) ||
+                              '】为父值，不允许接收; ',
+                              X_RETURN_MESG);
+            LOG_MSG('日记账科目组合父值校验失败，OU_CODE=' || P_GL_REC.OU_CODE ||
+                    '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
+                    '，SEGMENT_NUM=' || REC_SEG.SEGMENT_NUM ||
+                    '，SEGMENT_VALUE=' || L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM),
+                    'VALIDATE_GL_PARENT_SEGMENTS');
+         END IF;
+      END LOOP;
+   END VALIDATE_GL_PARENT_SEGMENTS;
 
    /*===============================================================
      Program Name:   RAISE_EXCEPTION
@@ -4233,6 +4358,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-06-11   echizen_hua       新增科目组合父值校验
    ===============================================================*/
    PROCEDURE VALIDATE_GL_INTERFACE(P_GL_REC        IN CUX_HEC_GL_INTERFACE%ROWTYPE,
                                    P_ROW_INDEX     IN NUMBER,
@@ -4251,6 +4377,11 @@ END CUX_DOC_HEC_PCK;
       ADD_REQUIRED_MSG(P_GL_REC.ACCOUNTING_DATE, L_PREFIX || '.ACCOUNTING_DATE', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_GL_REC.PERIOD_NAME, L_PREFIX || '.PERIOD_NAME', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_GL_REC.CONCATENATED_SEGMENTS, L_PREFIX || '.CONCATENATED_SEGMENTS', X_RETURN_MESG);
+
+      -- 1.1 校验科目组合各段不能使用父值，避免父级科目进入总账接口。
+      VALIDATE_GL_PARENT_SEGMENTS(P_GL_REC      => P_GL_REC,
+                                  P_PREFIX      => L_PREFIX,
+                                  X_RETURN_MESG => X_RETURN_MESG);
 
       -- vinsion@2026-05-27 拆分：AMOUNT 校验改为 ENTERED_DR 和 ENTERED_CR，二者至少填一个
       IF P_GL_REC.ENTERED_DR IS NULL AND P_GL_REC.ENTERED_CR IS NULL THEN
@@ -5011,4 +5142,3 @@ END CUX_DOC_HEC_PCK;
 
 END CUX_DOC_HEC_PCK;
 /
-
