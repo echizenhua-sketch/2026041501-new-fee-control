@@ -2387,6 +2387,13 @@ END CUX_EMS_GL_IMPORT;
       V_CODE_COMBINATION_ID  NUMBER;
       V_CURRENCY_RATE        NUMBER;
       V_JE_SOURCE_NAME       VARCHAR2(25);
+      V_REQUEST_FLAG         BOOLEAN;
+      V_PHASE                VARCHAR2(30);
+      V_STATUS               VARCHAR2(30);
+      V_DEV_PHASE            VARCHAR2(30);
+      V_DEV_STATUS           VARCHAR2(30);
+      V_REQUEST_MESSAGE      VARCHAR2(2000);
+      V_GL_STATUS_SUMMARY    VARCHAR2(1000);
       CHECK_ERROR            EXCEPTION;
    BEGIN
       RETCODE := 0;
@@ -2659,8 +2666,60 @@ END CUX_EMS_GL_IMPORT;
                                                   'N',
                                                   'O',
                                                   CHR(0));
+         IF V_REQ_ID = 0 THEN
+            V_INT_STATUS := 'ERROR';
+            V_INT_MES    := '提交GLLEZL请求失败，REQUEST_ID=0';
+            V_INT_CODE   := '3009';
+            RAISE CHECK_ERROR;
+         END IF;
          COMMIT;
          LOG('提交GLLEZL请求成功，REQUEST_ID=' || V_REQ_ID);
+
+         -- 9.2 等待 GLLEZL 子请求完成，避免未确认标准导入结果就回写 COMPLETE
+         V_SEP := '等待GLLEZL请求完成失败';
+         V_REQUEST_FLAG := FND_CONCURRENT.WAIT_FOR_REQUEST(REQUEST_ID => V_REQ_ID,
+                                                           INTERVAL   => 5,
+                                                           MAX_WAIT   => 0,
+                                                           PHASE      => V_PHASE,
+                                                           STATUS     => V_STATUS,
+                                                           DEV_PHASE  => V_DEV_PHASE,
+                                                           DEV_STATUS => V_DEV_STATUS,
+                                                           MESSAGE    => V_REQUEST_MESSAGE);
+         IF NOT V_REQUEST_FLAG THEN
+            V_INT_STATUS := 'ERROR';
+            V_INT_MES    := 'GLLEZL请求未完成，REQUEST_ID=' || V_REQ_ID;
+            V_INT_CODE   := '3010';
+            RAISE CHECK_ERROR;
+         END IF;
+
+         -- 9.3 标准日记账导入必须正常完成；警告或错误都要回写自定义接口表为 ERROR
+         IF NVL(V_DEV_STATUS, 'ERROR') <> 'NORMAL' THEN
+            V_INT_STATUS := 'ERROR';
+            V_INT_MES    := 'GLLEZL请求未正常完成，REQUEST_ID=' || V_REQ_ID ||
+                            '，PHASE=' || V_DEV_PHASE ||
+                            '，STATUS=' || V_DEV_STATUS ||
+                            '，MESSAGE=' || SUBSTR(V_REQUEST_MESSAGE, 1, 1800);
+            V_INT_CODE   := '3011';
+            RAISE CHECK_ERROR;
+         END IF;
+
+         -- 9.4 再检查 GL_INTERFACE 是否仍存在本批残留记录；有残留通常表示标准导入失败或警告
+         V_GL_STATUS_SUMMARY := NULL;
+         SELECT LISTAGG(STATUS || '=' || CNT, '; ') WITHIN GROUP(ORDER BY STATUS)
+           INTO V_GL_STATUS_SUMMARY
+           FROM (SELECT GI.STATUS,
+                        COUNT(*) CNT
+                   FROM GL_INTERFACE GI
+                  WHERE GI.GROUP_ID = V_GROUP_ID
+                  GROUP BY GI.STATUS);
+
+         IF V_GL_STATUS_SUMMARY IS NOT NULL THEN
+            V_INT_STATUS := 'ERROR';
+            V_INT_MES    := 'GLLEZL导入后GL_INTERFACE仍有残留，REQUEST_ID=' || V_REQ_ID ||
+                            '，GL_INTERFACE_STATUS=' || V_GL_STATUS_SUMMARY;
+            V_INT_CODE   := '3012';
+            RAISE CHECK_ERROR;
+         END IF;
       ELSE
          LOG('没有需要处理的数据');
       END IF;
@@ -2669,7 +2728,7 @@ END CUX_EMS_GL_IMPORT;
       UPDATE CUX_HEC_GL_INTERFACE GL
          SET GL.PROCESS_STATUS   = 'COMPLETE',
              GL.PROCESS_DATE     = SYSDATE,
-             GL.PROCESS_MESSAGE  = '导入成功',
+             GL.PROCESS_MESSAGE  = '导入成功，GLLEZL_REQUEST_ID=' || V_REQ_ID,
              GL.LAST_UPDATED_BY  = FND_GLOBAL.USER_ID,
              GL.LAST_UPDATE_DATE = SYSDATE
        WHERE GL.PROCESS_GROUP_ID = V_GROUP_ID
