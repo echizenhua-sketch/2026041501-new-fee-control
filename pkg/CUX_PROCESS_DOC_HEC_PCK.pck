@@ -6026,6 +6026,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_PAYMENT_METHOD_NAME       VARCHAR2(50);
       L_PAYED                     VARCHAR2(1);
       L_MSG                       VARCHAR2(500);
+      L_DEBUG_MSG                 VARCHAR2(4000);
       L_SAFE_STATUS               VARCHAR2(1);
       L_SAFE_MSG                  VARCHAR2(4000);
       L_EXCEPTION EXCEPTION;
@@ -6180,6 +6181,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   BEGIN
                      --检查付款方式
                      BEGIN
+                        L_DEBUG_MSG := '校验付款方式，INVOICE_ID=' || L_INVOICE_ID ||
+                                       '，INTERFACE_ID=' || REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                       '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                       '，PAYMENT_METHOD=' ||
+                                       NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
+                                       '，PAYMENT_AMOUNT=' ||
+                                       REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                       '，FROZEN_FLAG=' ||
+                                       NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
+                                       '，DUE_DATE=' ||
+                                       TO_CHAR(REC_INS_SCHEDULE_LINES.DUE_DATE,
+                                               'YYYY-MM-DD');
+                        LOG_PAY_SCHEDULE(L_DEBUG_MSG);
                         SELECT PM.PAYMENT_METHOD_NAME
                           INTO L_PAYMENT_METHOD_NAME
                           FROM IBY_PAYMENT_METHODS_VL PM
@@ -6188,7 +6202,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK');
                       EXCEPTION
                          WHEN OTHERS THEN
-                            L_MSG       := '付款方式错误';
+                            L_MSG       := '付款方式错误，INTERFACE_ID=' ||
+                                           REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                           '，PAYMENT_METHOD=' ||
+                                           NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
+                                               'CHECK') ||
+                                           '，SQLCODE=' || SQLCODE ||
+                                           '，SQLERRM=' || SUBSTR(SQLERRM, 1, 300) ||
+                                           '，Backtrace=' ||
+                                           DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
+                            LOG_PAY_SCHEDULE(L_MSG);
                             X_ERR_COUNT := X_ERR_COUNT + 1;
                             RAISE L_EXCEPTION;
                       END;
@@ -6198,11 +6221,31 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           P_PAYMENT_NUM => L_PAYMENT_NUM,
                                           P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                           P_CONTEXT     => 'CREATE_PAY_SCHEDULE');
+                     L_DEBUG_MSG := '插入付款计划前准备快照，INVOICE_ID=' || L_INVOICE_ID ||
+                                    '，INTERFACE_ID=' ||
+                                    REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                    '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                    '，PAYMENT_AMOUNT=' ||
+                                    REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                    '，FROZEN_FLAG=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
+                                    '，PAYMENT_METHOD=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
+                                    '，REQUEST_NO=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO, '<NULL>') ||
+                                    '，PLANNED_PAYMENT_ID=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                        '<NULL>');
+                     LOG_PAY_SCHEDULE(L_DEBUG_MSG);
                      BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_CREATE',
                                                     P_CONTEXT     => 'CREATE_PAY_SCHEDULE',
                                                     P_INVOICE_ID  => L_INVOICE_ID,
                                                     P_PAYMENT_NUM => L_PAYMENT_NUM,
                                                     P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                     LOG_PAY_SCHEDULE('插入付款计划前快照成功，INVOICE_ID=' || L_INVOICE_ID ||
+                                      '，INTERFACE_ID=' ||
+                                      REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                      '，PAYMENT_NUM=' || L_PAYMENT_NUM);
                       INSERT INTO AP_PAYMENT_SCHEDULES_ALL
                         (INVOICE_ID,
                          PAYMENT_NUM,
@@ -6292,7 +6335,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                        L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
                   EXCEPTION
                      WHEN OTHERS THEN
-                        L_MSG        := SUBSTR(SQLERRM, 1, 500);
+                        L_MSG        := SUBSTR('创建付款计划插入阶段异常，INVOICE_ID=' ||
+                                               L_INVOICE_ID ||
+                                               '，INTERFACE_ID=' ||
+                                               REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                               '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                               '，PAYMENT_AMOUNT=' ||
+                                               REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                               '，FROZEN_FLAG=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG,
+                                                   'N') ||
+                                               '，PAYMENT_METHOD=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
+                                                   'CHECK') ||
+                                               '，REQUEST_NO=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO,
+                                                   '<NULL>') ||
+                                               '，PLANNED_PAYMENT_ID=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                                   '<NULL>') ||
+                                               '，SQLCODE=' || SQLCODE ||
+                                               '，SQLERRM=' ||
+                                               SUBSTR(SQLERRM, 1, 500) ||
+                                               '，Backtrace=' ||
+                                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                               1,
+                                               500);
+                        LOG_PAY_SCHEDULE(L_MSG);
                         X_RETURN_MSG := X_RETURN_MSG || SQLERRM || SQLCODE;
                         X_ERR_COUNT  := X_ERR_COUNT + 1;
                         RAISE L_EXCEPTION;
