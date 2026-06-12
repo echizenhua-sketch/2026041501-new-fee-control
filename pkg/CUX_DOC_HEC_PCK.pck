@@ -786,6 +786,7 @@ END CUX_DOC_HEC_PCK;
    PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_MESG IN OUT VARCHAR2) IS
       L_VENDOR_ID           PO_VENDORS.VENDOR_ID%TYPE;
+      L_VENDOR_TYPE_CODE    PO_VENDORS.VENDOR_TYPE_LOOKUP_CODE%TYPE;
       L_VENDOR_COUNT        NUMBER := 0;
       L_ORG_ID              HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
       L_ORG_COUNT           NUMBER := 0;
@@ -802,7 +803,6 @@ END CUX_DOC_HEC_PCK;
 
       -- 1. 全场景强制校验 HEC 应付发票头业务字段必填，补齐表约束之外的接收要求。
       ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_NUM, 'VENDOR_NUM', X_RETURN_MESG);
-      ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_SITE_ID, 'VENDOR_SITE_ID', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_HEADER_REC.OPP_NAME, 'OPP_NAME', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_CODE, 'OPP_ACCOUNT_CODE', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_BANK, 'OPP_ACCOUNT_BANK', X_RETURN_MESG);
@@ -820,9 +820,11 @@ END CUX_DOC_HEC_PCK;
       -- 3. 校验供应商编码存在且当前有效；如已回填 VENDOR_ID，同时校验编码与 ID 一致。
       IF P_HEADER_REC.VENDOR_NUM IS NOT NULL THEN
          SELECT COUNT(DISTINCT PV.VENDOR_ID),
-                MAX(PV.VENDOR_ID)
+                MAX(PV.VENDOR_ID),
+                MAX(PV.VENDOR_TYPE_LOOKUP_CODE)
            INTO L_VENDOR_COUNT,
-                L_VENDOR_ID
+                L_VENDOR_ID,
+                L_VENDOR_TYPE_CODE
            FROM PO_VENDORS PV
           WHERE PV.SEGMENT1 = P_HEADER_REC.VENDOR_NUM
             AND NVL(PV.ENABLED_FLAG, 'Y') = 'Y'
@@ -845,6 +847,11 @@ END CUX_DOC_HEC_PCK;
                               '不匹配;',
                               X_RETURN_MESG);
          END IF;
+      END IF;
+
+      -- 3.1 非员工供应商必须在接收侧提供或回填供应商地点；员工供应商由处理包按 OFFICE 补齐地点。
+      IF NVL(L_VENDOR_TYPE_CODE, '#') <> 'EMPLOYEE' THEN
+         ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_SITE_ID, 'VENDOR_SITE_ID', X_RETURN_MESG);
       END IF;
 
       -- 4. 校验公司编码存在且当前有效；ORG_ID 在当前中间表中保存 HR_OPERATING_UNITS.SHORT_CODE。
@@ -1220,6 +1227,7 @@ END CUX_DOC_HEC_PCK;
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                         X_HEADER_REC IN OUT CUX_REIMB_INVOICE_H%ROWTYPE) IS
+      L_VENDOR_TYPE_CODE PO_VENDORS.VENDOR_TYPE_LOOKUP_CODE%TYPE;
    BEGIN
       LOG_MSG('开始解析发票头数据', 'PARSE_REIMB_INVOICE_HEADER');
 
@@ -1238,14 +1246,27 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.RECEIVE_END_DATE         := GET_DATE_VALUE(P_JSON_DATA, 'RECEIVE_END_DATE');
       X_HEADER_REC.VENDOR_ID                := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
       X_HEADER_REC.VENDOR_NUM               := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NUM');
+      -- 1.4 先按供应商编码判断供应商类型，员工供应商后续交由处理包按员工逻辑补齐地点。
+      IF X_HEADER_REC.VENDOR_NUM IS NOT NULL THEN
+         SELECT MAX(PV.VENDOR_TYPE_LOOKUP_CODE)
+           INTO L_VENDOR_TYPE_CODE
+           FROM PO_VENDORS PV
+          WHERE PV.SEGMENT1 = X_HEADER_REC.VENDOR_NUM
+            AND NVL(PV.ENABLED_FLAG, 'Y') = 'Y'
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PV.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(PV.END_DATE_ACTIVE), TRUNC(SYSDATE));
+      END IF;
+
       /**
        * @Description
           v1.2 2026-05-25 echizen_hua 调用方未传 VENDOR_ID 时，根据供应商编码 VENDOR_NUM 回填供应商 ID。
        * @Author echizen_hua
        * @Date 2026-05-25
        **/
-      -- 1.4 普通供应商场景允许调用方只传供应商编码；查不到或查到多条时保留为空，交由处理包既有供应商校验返回明确错误。
-      IF X_HEADER_REC.VENDOR_ID IS NULL AND X_HEADER_REC.VENDOR_NUM IS NOT NULL THEN
+      -- 1.5 普通供应商场景允许调用方只传供应商编码；员工供应商不回填 VENDOR_ID，保留处理包创建/补齐员工供应商路径。
+      IF X_HEADER_REC.VENDOR_ID IS NULL
+         AND X_HEADER_REC.VENDOR_NUM IS NOT NULL
+         AND NVL(L_VENDOR_TYPE_CODE, '#') <> 'EMPLOYEE' THEN
          LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_NUM=' ||
                  X_HEADER_REC.VENDOR_NUM,
                  'PARSE_REIMB_INVOICE_HEADER');
@@ -1274,6 +1295,15 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.VENDOR_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NAME');
       X_HEADER_REC.VENDOR_SITE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_HEADER_REC.VENDOR_SITE_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_SITE_CODE');
+      -- 1.6 员工供应商由处理包创建/补齐 OFFICE 地点，接收侧不落 VENDOR_ID 和 VENDOR_SITE_ID。
+      IF L_VENDOR_TYPE_CODE = 'EMPLOYEE' THEN
+         X_HEADER_REC.VENDOR_ID        := NULL;
+         X_HEADER_REC.VENDOR_SITE_ID   := NULL;
+         X_HEADER_REC.VENDOR_SITE_CODE := 'OFFICE';
+         LOG_MSG('供应商编码为员工供应商，接收侧不回填 VENDOR_ID/VENDOR_SITE_ID，并设置 VENDOR_SITE_CODE=OFFICE，VENDOR_NUM=' ||
+                 X_HEADER_REC.VENDOR_NUM,
+                 'PARSE_REIMB_INVOICE_HEADER');
+      END IF;
       /**
        * @Description
           v1.4 2026-05-26 echizen_hua 调用方未传 VENDOR_SITE_ID 时，
@@ -1281,10 +1311,11 @@ END CUX_DOC_HEC_PCK;
        * @Author echizen_hua
        * @Date 2026-05-26
        **/
-      -- 1.5 供应商地点 ID 为空时，按当前公司编码对应 OU 下的有效供应商地点回填；查不到或多条时保留为空，交由处理包既有供应商地点校验返回明确错误。
+      -- 1.7 供应商地点 ID 为空时，按当前公司编码对应 OU 下的有效供应商地点回填；查不到或多条时保留为空，交由处理包既有供应商地点校验返回明确错误。
       IF X_HEADER_REC.VENDOR_SITE_ID IS NULL
          AND X_HEADER_REC.VENDOR_ID IS NOT NULL
          AND X_HEADER_REC.VENDOR_SITE_CODE IS NOT NULL
+         AND NVL(L_VENDOR_TYPE_CODE, '#') <> 'EMPLOYEE'
          AND X_HEADER_REC.ORG_ID IS NOT NULL THEN
          LOG_MSG('VENDOR_SITE_ID 为空，开始按供应商地点编码回填，VENDOR_ID=' ||
                  X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
