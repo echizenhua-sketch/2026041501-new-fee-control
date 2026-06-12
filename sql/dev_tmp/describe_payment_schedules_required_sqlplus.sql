@@ -1,0 +1,33 @@
+SET PAGESIZE 200
+SET LINESIZE 240
+SET FEEDBACK ON
+SET VERIFY OFF
+SET HEADING ON
+
+COLUMN OWNER FORMAT A30
+COLUMN TABLE_NAME FORMAT A35
+COLUMN COLUMN_NAME FORMAT A35
+COLUMN DATA_TYPE FORMAT A25
+COLUMN NULLABLE FORMAT A10
+
+SELECT OWNER,
+       TABLE_NAME,
+       COLUMN_NAME,
+       DATA_TYPE,
+       NULLABLE,
+       DATA_DEFAULT
+  FROM ALL_TAB_COLUMNS
+ WHERE TABLE_NAME = 'CUX_PAYMENT_SCHEDULES'
+   AND COLUMN_NAME IN ('SOURCE_ID',
+                       'DESCRIPTION',
+                       'CURRENCY_CODE',
+                       'DUE_DATE',
+                       'GROSS_AMOUNT',
+                       'PAYMENT_AMOUNT',
+                       'FROZEN_FLAG',
+                       'UPDATE_FLAG',
+                       'INT_STATUS',
+                       'ORG_ID')
+ ORDER BY OWNER, COLUMN_ID;
+
+EXIT;
