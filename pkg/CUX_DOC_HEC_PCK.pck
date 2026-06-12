@@ -3919,12 +3919,13 @@ END CUX_DOC_HEC_PCK;
 
      Return      :   无
      Description :
-                  按表约束和 SOURCE_ID 防重口径做最小必填校验。
+                  按表约束、付款方式有效性和 SOURCE_ID 防重口径做接收校验。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
+     V1.1      2026-06-12   echizen_hua       增加 PAYMENT_METHOD 有效性校验
    ===============================================================*/
    PROCEDURE VALIDATE_PAYMENT_SCHEDULES(P_SCHEDULE_REC  IN CUX_PAYMENT_SCHEDULES%ROWTYPE,
                                         X_RETURN_STATUS OUT VARCHAR2,
