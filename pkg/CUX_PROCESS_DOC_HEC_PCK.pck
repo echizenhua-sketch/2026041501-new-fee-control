@@ -6234,7 +6234,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                     '，REQUEST_NO=' ||
                                     NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO, '<NULL>') ||
                                     '，PLANNED_PAYMENT_ID=' ||
-                                    NVL(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                    NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
                                         '<NULL>');
                      LOG_PAY_SCHEDULE(L_DEBUG_MSG);
                      BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_CREATE',
@@ -6352,7 +6352,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO,
                                                    '<NULL>') ||
                                                '，PLANNED_PAYMENT_ID=' ||
-                                               NVL(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                               NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
                                                    '<NULL>') ||
                                                '，SQLCODE=' || SQLCODE ||
                                                '，SQLERRM=' ||
