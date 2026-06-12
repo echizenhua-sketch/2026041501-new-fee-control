@@ -1192,6 +1192,173 @@ END CUX_DOC_HEC_PCK;
    END VALIDATE_GL_PARENT_SEGMENTS;
 
    /*===============================================================
+     Program Name:   VALIDATE_REIMB_LINE_SEGMENTS
+     Author      :   echizen_hua
+     Created     :   2026-06-12
+     Purpose     :   校验应付发票行科目 7 段是否为有效明细值
+     Parameters  :
+                  in     P_COMPANY_CODE   -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_LINE_REC       -- 发票行记录
+                  in     P_PREFIX         -- 行级错误前缀
+                  in out X_RETURN_MESG    -- 返回消息
+     Return      :   无
+     Description :
+                  按公司编码对应账套的科目结构，校验 SEGMENT1~SEGMENT7
+                  在各自值集中必须存在、已启用、当前日期有效，
+                  且不能是 SUMMARY_FLAG='Y' 的父值。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-12   echizen_hua       Creation
+    ===============================================================*/
+   PROCEDURE VALIDATE_REIMB_LINE_SEGMENTS(P_COMPANY_CODE IN NUMBER,
+                                          P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
+                                          P_PREFIX        IN VARCHAR2,
+                                          X_RETURN_MESG   IN OUT VARCHAR2) IS
+      L_CHART_OF_ACCOUNTS_ID NUMBER;
+      L_SEGMENT_META_COUNT   NUMBER := 0;
+      L_VALUE_COUNT          NUMBER := 0;
+      L_PARENT_COUNT         NUMBER := 0;
+      L_SEGMENT_INDEX        PLS_INTEGER;
+      L_SEGMENT_VALUES       T_SEGMENT_VALUE_TBL;
+   BEGIN
+      IF P_COMPANY_CODE IS NULL THEN
+         RETURN;
+      END IF;
+
+      -- 1. 先把接收报文中的 7 段值按字段顺序装入数组，便于后续按段号统一遍历校验。
+      L_SEGMENT_VALUES(1) := P_LINE_REC.SEGMENT1;
+      L_SEGMENT_VALUES(2) := P_LINE_REC.SEGMENT2;
+      L_SEGMENT_VALUES(3) := P_LINE_REC.SEGMENT3;
+      L_SEGMENT_VALUES(4) := P_LINE_REC.SEGMENT4;
+      L_SEGMENT_VALUES(5) := P_LINE_REC.SEGMENT5;
+      L_SEGMENT_VALUES(6) := P_LINE_REC.SEGMENT6;
+      L_SEGMENT_VALUES(7) := P_LINE_REC.SEGMENT7;
+
+      -- 2. 按公司编码找到账套科目结构，接收阶段与处理包生成 CCID 使用同一套 COA 口径。
+      BEGIN
+         SELECT SOB.CHART_OF_ACCOUNTS_ID
+           INTO L_CHART_OF_ACCOUNTS_ID
+           FROM HR_OPERATING_UNITS HOU,
+                GL_SETS_OF_BOOKS SOB
+          WHERE SOB.SET_OF_BOOKS_ID = TO_NUMBER(HOU.SET_OF_BOOKS_ID)
+            AND HOU.SHORT_CODE = TO_CHAR(P_COMPANY_CODE);
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 未找到公司编码【' ||
+                              P_COMPANY_CODE || '】对应的账套科目结构; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN TOO_MANY_ROWS THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 公司编码【' ||
+                              P_COMPANY_CODE || '】匹配到多个账套科目结构; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN INVALID_NUMBER THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 公司编码【' ||
+                              P_COMPANY_CODE || '】对应账套ID不是数字; ',
+                              X_RETURN_MESG);
+            RETURN;
+      END;
+
+      -- 3. 确认当前 COA 已定义完整的 7 段字段，避免账套结构异常时误按空值集做校验。
+      SELECT COUNT(1)
+        INTO L_SEGMENT_META_COUNT
+        FROM FND_ID_FLEX_SEGMENTS FIF
+       WHERE FIF.APPLICATION_ID = 101
+         AND FIF.ID_FLEX_CODE = 'GL#'
+         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+         AND FIF.ENABLED_FLAG = 'Y'
+         AND FIF.APPLICATION_COLUMN_NAME IN
+             ('SEGMENT1',
+              'SEGMENT2',
+              'SEGMENT3',
+              'SEGMENT4',
+              'SEGMENT5',
+              'SEGMENT6',
+              'SEGMENT7');
+
+      IF L_SEGMENT_META_COUNT <> 7 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 账套【' ||
+                           L_CHART_OF_ACCOUNTS_ID ||
+                           '】未配置完整的 7 段科目结构，当前段定义数=' ||
+                           L_SEGMENT_META_COUNT || '; ',
+                           X_RETURN_MESG);
+         RETURN;
+      END IF;
+
+      -- 4. 逐段校验：值必须在对应值集中存在且有效，同时不能是父值。
+      FOR REC_SEG IN (SELECT FIF.APPLICATION_COLUMN_NAME,
+                             FIF.FLEX_VALUE_SET_ID,
+                             FVS.FLEX_VALUE_SET_NAME
+                        FROM FND_ID_FLEX_SEGMENTS FIF,
+                             FND_FLEX_VALUE_SETS FVS
+                       WHERE FVS.FLEX_VALUE_SET_ID = FIF.FLEX_VALUE_SET_ID
+                         AND FIF.APPLICATION_ID = 101
+                         AND FIF.ID_FLEX_CODE = 'GL#'
+                         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+                         AND FIF.ENABLED_FLAG = 'Y'
+                         AND FIF.APPLICATION_COLUMN_NAME IN
+                             ('SEGMENT1',
+                              'SEGMENT2',
+                              'SEGMENT3',
+                              'SEGMENT4',
+                              'SEGMENT5',
+                              'SEGMENT6',
+                              'SEGMENT7')
+                       ORDER BY TO_NUMBER(REPLACE(FIF.APPLICATION_COLUMN_NAME,
+                                                  'SEGMENT',
+                                                  ''))) LOOP
+         L_SEGMENT_INDEX := TO_NUMBER(REPLACE(REC_SEG.APPLICATION_COLUMN_NAME,
+                                              'SEGMENT',
+                                              ''));
+
+         SELECT COUNT(1),
+                SUM(CASE
+                       WHEN NVL(FFV.SUMMARY_FLAG, 'N') = 'Y' THEN
+                        1
+                       ELSE
+                        0
+                    END)
+           INTO L_VALUE_COUNT,
+                L_PARENT_COUNT
+           FROM FND_FLEX_VALUES FFV
+          WHERE FFV.FLEX_VALUE_SET_ID = REC_SEG.FLEX_VALUE_SET_ID
+            AND FFV.FLEX_VALUE = L_SEGMENT_VALUES(L_SEGMENT_INDEX)
+            AND NVL(FFV.ENABLED_FLAG, 'Y') = 'Y'
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FFV.START_DATE_ACTIVE),
+                                           TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(FFV.END_DATE_ACTIVE),
+                                           TRUNC(SYSDATE));
+
+         IF L_VALUE_COUNT = 0 THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.' || REC_SEG.APPLICATION_COLUMN_NAME ||
+                              ': 值集【' || REC_SEG.FLEX_VALUE_SET_NAME ||
+                              '】中不存在有效值【' ||
+                              L_SEGMENT_VALUES(L_SEGMENT_INDEX) || '】; ',
+                              X_RETURN_MESG);
+            LOG_MSG('报销发票行科目段值不存在或已失效，COMPANY_CODE=' || P_COMPANY_CODE ||
+                    '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
+                    '，' || REC_SEG.APPLICATION_COLUMN_NAME || '=' ||
+                    L_SEGMENT_VALUES(L_SEGMENT_INDEX) ||
+                    '，VALUE_SET=' || REC_SEG.FLEX_VALUE_SET_NAME,
+                    'VALIDATE_REIMB_LINE_SEGMENTS');
+         ELSIF NVL(L_PARENT_COUNT, 0) > 0 THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.' || REC_SEG.APPLICATION_COLUMN_NAME ||
+                              ': 值【' || L_SEGMENT_VALUES(L_SEGMENT_INDEX) ||
+                              '】为父值，不允许接收; ',
+                              X_RETURN_MESG);
+            LOG_MSG('报销发票行科目父值校验失败，COMPANY_CODE=' || P_COMPANY_CODE ||
+                    '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
+                    '，' || REC_SEG.APPLICATION_COLUMN_NAME || '=' ||
+                    L_SEGMENT_VALUES(L_SEGMENT_INDEX) ||
+                    '，VALUE_SET=' || REC_SEG.FLEX_VALUE_SET_NAME,
+                    'VALIDATE_REIMB_LINE_SEGMENTS');
+         END IF;
+      END LOOP;
+   END VALIDATE_REIMB_LINE_SEGMENTS;
+
+   /*===============================================================
      Program Name:   RAISE_EXCEPTION
      Author      :   echizen_hua
      Created     :   2026-04-28
@@ -1658,9 +1825,11 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-19   echizen_hua       新增 PO_NUMBER/ITEM_CODE 组合校验：必须同时填或同时为空，
                                               用于驱动处理包侧 PO 接收匹配路径
-   ===============================================================*/
+     V1.2      2026-06-12   echizen_hua       新增 SEGMENT1~SEGMENT7 有效值和父值校验
+    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
                                          P_LINE_INDEX    IN NUMBER,
+                                         P_COMPANY_CODE  IN NUMBER,
                                          X_RETURN_STATUS OUT VARCHAR2,
                                          X_RETURN_MESG   OUT VARCHAR2) IS
       L_PREFIX VARCHAR2(100);
@@ -1691,6 +1860,21 @@ END CUX_DOC_HEC_PCK;
                            '，ITEM_CODE=' ||
                            NVL(P_LINE_REC.ITEM_CODE, '<空>') || ';',
                            X_RETURN_MESG);
+      END IF;
+
+      -- 1.2 7 段科目字段都已传值时，接收阶段前置校验值集有效性和父值口径，
+      --     避免无效科目组合拖到处理包生成 CCID 时才报 1029。
+      IF P_LINE_REC.SEGMENT1 IS NOT NULL
+         AND P_LINE_REC.SEGMENT2 IS NOT NULL
+         AND P_LINE_REC.SEGMENT3 IS NOT NULL
+         AND P_LINE_REC.SEGMENT4 IS NOT NULL
+         AND P_LINE_REC.SEGMENT5 IS NOT NULL
+         AND P_LINE_REC.SEGMENT6 IS NOT NULL
+         AND P_LINE_REC.SEGMENT7 IS NOT NULL THEN
+         VALIDATE_REIMB_LINE_SEGMENTS(P_COMPANY_CODE => P_COMPANY_CODE,
+                                      P_LINE_REC      => P_LINE_REC,
+                                      P_PREFIX        => L_PREFIX,
+                                      X_RETURN_MESG   => X_RETURN_MESG);
       END IF;
 
       IF X_RETURN_MESG IS NOT NULL THEN
@@ -2197,6 +2381,7 @@ END CUX_DOC_HEC_PCK;
          IF NOT L_HAS_LINE_ERROR THEN
             VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
                                         P_LINE_INDEX    => I,
+                                        P_COMPANY_CODE  => L_HEADER_REC.ORG_ID,
                                         X_RETURN_STATUS => X_RETURN_STATUS,
                                         X_RETURN_MESG   => L_LINE_MSG);
 
