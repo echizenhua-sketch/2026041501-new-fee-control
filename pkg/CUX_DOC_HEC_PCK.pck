@@ -782,6 +782,9 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-12   echizen_hua       Creation
+     V1.1      2026-06-12   echizen_hua       VENDOR_NUM 必填及有效性校验
+                                                仅在 ATTRIBUTE12='1'(供应商)时执行，
+                                                员工场景跳过。
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_MESG IN OUT VARCHAR2) IS
@@ -802,11 +805,12 @@ END CUX_DOC_HEC_PCK;
               P_HEADER_REC.INVOICE_INTERFACE_ID,
               'VALIDATE_REIMB_INVOICE_MASTER');
 
-      -- 1. ATTRIBUTE12=0 表示员工，VENDOR_NUM 保存员工编号；供应商编码必填仅适用于非员工场景。
+      -- 1. ATTRIBUTE12=0 表示员工，ATTRIBUTE12=1 表示供应商；供应商编码必填仅适用于供应商场景。
       L_IS_EMPLOYEE_VENDOR := NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '0';
 
       -- 1.1 全场景强制校验 HEC 应付发票头业务字段必填，补齐表约束之外的接收要求。
-      IF NOT L_IS_EMPLOYEE_VENDOR THEN
+      -- 1.2 VENDOR_NUM 必填校验仅在 ATTRIBUTE12='1'（供应商）时执行，员工场景跳过。
+      IF NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '1' THEN
          ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_NUM, 'VENDOR_NUM', X_RETURN_MESG);
       END IF;
       ADD_REQUIRED_MSG(P_HEADER_REC.OPP_NAME, 'OPP_NAME', X_RETURN_MESG);
@@ -824,8 +828,9 @@ END CUX_DOC_HEC_PCK;
       END IF;
 
       -- 3. 校验供应商编码存在且当前有效；如已回填 VENDOR_ID，同时校验编码与 ID 一致。
+      -- 3.1 供应商编码有效性校验仅在 ATTRIBUTE12='1'（供应商）时执行，员工场景跳过。
       IF P_HEADER_REC.VENDOR_NUM IS NOT NULL
-         AND NOT L_IS_EMPLOYEE_VENDOR THEN
+         AND NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '1' THEN
          SELECT COUNT(DISTINCT PV.VENDOR_ID),
                 MAX(PV.VENDOR_ID),
                 MAX(PV.VENDOR_TYPE_LOOKUP_CODE)
