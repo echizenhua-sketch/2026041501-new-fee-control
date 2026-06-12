@@ -766,6 +766,223 @@ END CUX_DOC_HEC_PCK;
    END ADD_REQUIRED_MSG;
 
    /*===============================================================
+     Program Name:   VALIDATE_REIMB_INVOICE_MASTER
+     Author      :   echizen_hua
+     Created     :   2026-06-12
+     Purpose     :   校验应付发票头业务主数据
+     Parameters  :
+                  in     P_HEADER_REC      -- 应付发票头记录
+                  in out X_RETURN_MESG     -- 返回消息
+     Return      :   无
+     Description :
+                  按 HEC 接收要求前置校验供应商、发票类型、公司、
+                  供应商地点、收款户名账号和银行分行信息，避免无效
+                  主数据进入中间表后才在处理包失败。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-12   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
+                                           X_RETURN_MESG IN OUT VARCHAR2) IS
+      L_VENDOR_ID           PO_VENDORS.VENDOR_ID%TYPE;
+      L_VENDOR_COUNT        NUMBER := 0;
+      L_ORG_ID              HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_ORG_COUNT           NUMBER := 0;
+      L_VENDOR_SITE_COUNT   NUMBER := 0;
+      L_BANK_COUNT          NUMBER := 0;
+      L_BRANCH_COUNT        NUMBER := 0;
+      L_BRANCH_NUMBER_COUNT NUMBER := 0;
+      L_BANK_MATCH_COUNT    NUMBER := 0;
+   BEGIN
+      LOG_MSG('开始校验应付发票头业务主数据，INVOICE_INTERFACE_ID=' ||
+              P_HEADER_REC.INVOICE_INTERFACE_ID,
+              'VALIDATE_REIMB_INVOICE_MASTER');
+
+      -- 1. 全场景强制校验 HEC 应付发票头业务字段必填，补齐表约束之外的接收要求。
+      ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_NUM, 'VENDOR_NUM', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_SITE_ID, 'VENDOR_SITE_ID', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.OPP_NAME, 'OPP_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_CODE, 'OPP_ACCOUNT_CODE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.ERP_BANK_PARTY_ID, 'ERP_BANK_PARTY_ID', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.ERP_BRANCH_PARTY_ID, 'ERP_BRANCH_PARTY_ID', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_BANK, 'OPP_ACCOUNT_BANK', X_RETURN_MESG);
+
+      -- 2. 校验发票类型白名单，口径限定为 HEC 当前允许接收的三类 AP 发票类型。
+      IF P_HEADER_REC.INVOICE_TYPE_LOOKUP_CODE IS NOT NULL
+         AND UPPER(TRIM(P_HEADER_REC.INVOICE_TYPE_LOOKUP_CODE)) NOT IN
+             ('MIXED', 'EXPENSE REPORT', 'CREDIT') THEN
+         APPEND_RETURN_MSG('字段【INVOICE_TYPE_LOOKUP_CODE】取值无效，当前值=' ||
+                           P_HEADER_REC.INVOICE_TYPE_LOOKUP_CODE ||
+                           '，允许值为 MIXED、EXPENSE REPORT、CREDIT;',
+                           X_RETURN_MESG);
+      END IF;
+
+      -- 3. 校验供应商编码存在且当前有效；如已回填 VENDOR_ID，同时校验编码与 ID 一致。
+      IF P_HEADER_REC.VENDOR_NUM IS NOT NULL THEN
+         SELECT COUNT(DISTINCT PV.VENDOR_ID),
+                MAX(PV.VENDOR_ID)
+           INTO L_VENDOR_COUNT,
+                L_VENDOR_ID
+           FROM PO_VENDORS PV
+          WHERE PV.SEGMENT1 = P_HEADER_REC.VENDOR_NUM
+            AND NVL(PV.ENABLED_FLAG, 'Y') = 'Y'
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PV.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(PV.END_DATE_ACTIVE), TRUNC(SYSDATE));
+
+         IF L_VENDOR_COUNT = 0 THEN
+            APPEND_RETURN_MSG('供应商编码【VENDOR_NUM=' ||
+                              P_HEADER_REC.VENDOR_NUM || '】不存在或已失效;',
+                              X_RETURN_MESG);
+         ELSIF L_VENDOR_COUNT > 1 THEN
+            APPEND_RETURN_MSG('供应商编码【VENDOR_NUM=' ||
+                              P_HEADER_REC.VENDOR_NUM || '】匹配到多个有效供应商;',
+                              X_RETURN_MESG);
+         ELSIF P_HEADER_REC.VENDOR_ID IS NOT NULL
+               AND P_HEADER_REC.VENDOR_ID <> L_VENDOR_ID THEN
+            APPEND_RETURN_MSG('供应商编码【VENDOR_NUM=' ||
+                              P_HEADER_REC.VENDOR_NUM ||
+                              '】与 VENDOR_ID=' || P_HEADER_REC.VENDOR_ID ||
+                              '不匹配;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 4. 校验公司编码存在且当前有效；ORG_ID 在当前中间表中保存 HR_OPERATING_UNITS.SHORT_CODE。
+      IF P_HEADER_REC.ORG_ID IS NOT NULL THEN
+         SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
+                MAX(HOU.ORGANIZATION_ID)
+           INTO L_ORG_COUNT,
+                L_ORG_ID
+           FROM HR_OPERATING_UNITS HOU
+          WHERE CASE
+                   WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                    TO_NUMBER(HOU.SHORT_CODE)
+                END = P_HEADER_REC.ORG_ID
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
+
+         IF L_ORG_COUNT = 0 THEN
+            APPEND_RETURN_MSG('公司编码【ORG_ID=' || P_HEADER_REC.ORG_ID ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         ELSIF L_ORG_COUNT > 1 THEN
+            APPEND_RETURN_MSG('公司编码【ORG_ID=' || P_HEADER_REC.ORG_ID ||
+                              '】匹配到多个有效 OU;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 5. 校验供应商地点 ID 与供应商、公司 OU 匹配，并且地点未失效。
+      IF P_HEADER_REC.VENDOR_SITE_ID IS NOT NULL
+         AND L_VENDOR_COUNT = 1
+         AND L_ORG_COUNT = 1 THEN
+         SELECT COUNT(1)
+           INTO L_VENDOR_SITE_COUNT
+           FROM PO_VENDOR_SITES_ALL PVSA
+          WHERE PVSA.VENDOR_SITE_ID = P_HEADER_REC.VENDOR_SITE_ID
+            AND PVSA.VENDOR_ID = L_VENDOR_ID
+            AND PVSA.ORG_ID = L_ORG_ID
+            AND (PVSA.INACTIVE_DATE IS NULL OR
+                TRUNC(PVSA.INACTIVE_DATE) > TRUNC(SYSDATE))
+            AND (PVSA.END_DATE_ACTIVE IS NULL OR
+                TRUNC(PVSA.END_DATE_ACTIVE) > TRUNC(SYSDATE));
+
+         IF L_VENDOR_SITE_COUNT = 0 THEN
+            APPEND_RETURN_MSG('供应商地点【VENDOR_SITE_ID=' ||
+                              P_HEADER_REC.VENDOR_SITE_ID ||
+                              '】不存在、已失效，或与供应商编码/公司编码不匹配;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 6. 分别校验银行、分行和对方开户行编码存在且有效，再校验三者属于同一有效支行。
+      IF P_HEADER_REC.ERP_BANK_PARTY_ID IS NOT NULL THEN
+         SELECT COUNT(1)
+           INTO L_BANK_COUNT
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BANK_PARTY_ID = P_HEADER_REC.ERP_BANK_PARTY_ID
+            AND (CBB.BANK_END_DATE IS NULL OR
+                TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE));
+
+         IF L_BANK_COUNT = 0 THEN
+            APPEND_RETURN_MSG('收款方开户银行【ERP_BANK_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BANK_PARTY_ID ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      IF P_HEADER_REC.ERP_BRANCH_PARTY_ID IS NOT NULL THEN
+         SELECT COUNT(1)
+           INTO L_BRANCH_COUNT
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BRANCH_PARTY_ID = P_HEADER_REC.ERP_BRANCH_PARTY_ID
+            AND (CBB.END_DATE IS NULL OR
+                TRUNC(CBB.END_DATE) > TRUNC(SYSDATE));
+
+         IF L_BRANCH_COUNT = 0 THEN
+            APPEND_RETURN_MSG('收款方开户分行【ERP_BRANCH_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BRANCH_PARTY_ID ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      IF P_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
+         SELECT COUNT(1)
+           INTO L_BRANCH_NUMBER_COUNT
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK
+            AND (CBB.END_DATE IS NULL OR
+                TRUNC(CBB.END_DATE) > TRUNC(SYSDATE));
+
+         IF L_BRANCH_NUMBER_COUNT = 0 THEN
+            APPEND_RETURN_MSG('对方开户行【OPP_ACCOUNT_BANK=' ||
+                              P_HEADER_REC.OPP_ACCOUNT_BANK ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      IF P_HEADER_REC.ERP_BANK_PARTY_ID IS NOT NULL
+         AND P_HEADER_REC.ERP_BRANCH_PARTY_ID IS NOT NULL
+         AND P_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL
+         AND L_BANK_COUNT > 0
+         AND L_BRANCH_COUNT > 0
+         AND L_BRANCH_NUMBER_COUNT > 0 THEN
+         SELECT COUNT(1)
+           INTO L_BANK_MATCH_COUNT
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BANK_PARTY_ID = P_HEADER_REC.ERP_BANK_PARTY_ID
+            AND CBB.BRANCH_PARTY_ID = P_HEADER_REC.ERP_BRANCH_PARTY_ID
+            AND CBB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK
+            AND (CBB.BANK_END_DATE IS NULL OR
+                TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
+            AND (CBB.END_DATE IS NULL OR
+                TRUNC(CBB.END_DATE) > TRUNC(SYSDATE));
+
+         IF L_BANK_MATCH_COUNT = 0 THEN
+            APPEND_RETURN_MSG('收款方开户银行、开户分行与对方开户行不匹配，ERP_BANK_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BANK_PARTY_ID ||
+                              '，ERP_BRANCH_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BRANCH_PARTY_ID ||
+                              '，OPP_ACCOUNT_BANK=' ||
+                              P_HEADER_REC.OPP_ACCOUNT_BANK || ';',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      IF X_RETURN_MESG IS NULL THEN
+         LOG_MSG('应付发票头业务主数据校验通过',
+                 'VALIDATE_REIMB_INVOICE_MASTER');
+      ELSE
+         LOG_MSG('应付发票头业务主数据校验失败：' || X_RETURN_MESG,
+                 'VALIDATE_REIMB_INVOICE_MASTER');
+      END IF;
+   END VALIDATE_REIMB_INVOICE_MASTER;
+
+   /*===============================================================
      Program Name:   VALIDATE_GL_PARENT_SEGMENTS
      Author      :   echizen_hua
      Created     :   2026-06-11
@@ -1208,6 +1425,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-19   echizen_hua       新增接收日期范围合理性校验：START <= END
+     V1.2      2026-06-12   echizen_hua       新增应付发票头业务主数据前置校验
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_HEADER(P_HEADER_REC    IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_STATUS OUT VARCHAR2,
@@ -1232,8 +1450,12 @@ END CUX_DOC_HEC_PCK;
       -- V1.3 2026-05-25 echizen_hua: EMS_INVOICE_ID、EMS_INVOICE_NUM 仅作来源追溯字段，生成 AP 发票不依赖，改为可不传。
       ADD_REQUIRED_MSG(P_HEADER_REC.INT_STATUS, 'INT_STATUS', X_RETURN_MESG);
 
+      -- 1.1 按 HEC 接收要求前置校验供应商、公司、供应商地点和收款银行信息。
+      VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  => P_HEADER_REC,
+                                    X_RETURN_MESG => X_RETURN_MESG);
+
       -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
-      -- 1.1 接收日期范围合理性：两端都填时必须 START <= END，
+      -- 1.2 接收日期范围合理性：两端都填时必须 START <= END，
       --     否则后续 PO 匹配 SQL 会以空集走错支，最终触发 1042 误导性报错。
       IF P_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
          AND P_HEADER_REC.RECEIVE_END_DATE IS NOT NULL
