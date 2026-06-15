@@ -1366,24 +1366,32 @@ END CUX_DOC_HEC_PCK;
      Parameters  :
                   in     P_COMPANY_CODE   -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE
                   in     P_LINE_REC       -- 发票行记录
+                  in     P_HEADER_VENDOR_ID      -- 发票头供应商 ID
+                  in     P_HEADER_VENDOR_SITE_ID -- 发票头供应商地点 ID
                   in     P_PREFIX         -- 行级错误前缀
                   in out X_RETURN_MESG    -- 返回消息
      Return      :   无
      Description :
                   当行 PO_NUMBER 有值时，按公司编码换算 OU，并校验
-                  PO_HEADERS_ALL 中存在未失效、未取消、未关闭的标准采购订单。
+                  PO_HEADERS_ALL 中存在未失效、未取消、未关闭的标准采购订单，
+                  同时校验 PO 头供应商/地点与发票头供应商/地点一致。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-15   echizen_hua       Creation
+     V1.1      2026-06-15   echizen_hua       新增 PO 供应商/地点与发票头一致性校验
     ===============================================================*/
    PROCEDURE VALIDATE_REIMB_LINE_PO(P_COMPANY_CODE IN NUMBER,
-                                    P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
-                                    P_PREFIX        IN VARCHAR2,
-                                    X_RETURN_MESG   IN OUT VARCHAR2) IS
-      L_ORG_ID    HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
-      L_ORG_COUNT NUMBER := 0;
-      L_PO_COUNT  NUMBER := 0;
+                                     P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
+                                     P_HEADER_VENDOR_ID IN NUMBER,
+                                     P_HEADER_VENDOR_SITE_ID IN NUMBER,
+                                     P_PREFIX        IN VARCHAR2,
+                                     X_RETURN_MESG   IN OUT VARCHAR2) IS
+      L_ORG_ID                 HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_ORG_COUNT              NUMBER := 0;
+      L_PO_COUNT               NUMBER := 0;
+      L_PO_VENDOR_ID           PO_HEADERS_ALL.VENDOR_ID%TYPE;
+      L_PO_VENDOR_SITE_ID      PO_HEADERS_ALL.VENDOR_SITE_ID%TYPE;
    BEGIN
       IF P_LINE_REC.PO_NUMBER IS NULL THEN
          RETURN;
@@ -1424,9 +1432,13 @@ END CUX_DOC_HEC_PCK;
          RETURN;
       END IF;
 
-      -- 2. 校验 PO 头有效性：标准采购订单、当前 OU、未失效、未取消、未关闭。
-      SELECT COUNT(DISTINCT PH.PO_HEADER_ID)
-        INTO L_PO_COUNT
+      -- 2. 校验 PO 头有效性：标准采购订单、当前 OU、未失效、未取消、未关闭，并取 PO 头供应商/地点。
+      SELECT COUNT(DISTINCT PH.PO_HEADER_ID),
+             MAX(PH.VENDOR_ID),
+             MAX(PH.VENDOR_SITE_ID)
+        INTO L_PO_COUNT,
+             L_PO_VENDOR_ID,
+             L_PO_VENDOR_SITE_ID
         FROM PO_HEADERS_ALL PH
        WHERE PH.SEGMENT1 = P_LINE_REC.PO_NUMBER
          AND PH.ORG_ID = L_ORG_ID
@@ -1456,10 +1468,34 @@ END CUX_DOC_HEC_PCK;
                  '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER ||
                  '，COUNT=' || L_PO_COUNT,
                  'VALIDATE_REIMB_LINE_PO');
+      ELSIF NVL(L_PO_VENDOR_ID, -1) <> NVL(P_HEADER_VENDOR_ID, -1)
+            OR NVL(L_PO_VENDOR_SITE_ID, -1) <> NVL(P_HEADER_VENDOR_SITE_ID, -1) THEN
+         -- 3. PO 接收匹配处理包会按 RT.VENDOR_ID/RT.VENDOR_SITE_ID 过滤，接收阶段先拦截不一致数据。
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER 取值【' ||
+                           P_LINE_REC.PO_NUMBER ||
+                           '】对应采购订单供应商/地点与发票头不一致，PO供应商ID=' ||
+                           NVL(TO_CHAR(L_PO_VENDOR_ID), '<空>') ||
+                           '，PO供应商地点ID=' ||
+                           NVL(TO_CHAR(L_PO_VENDOR_SITE_ID), '<空>') ||
+                           '，发票头供应商ID=' ||
+                           NVL(TO_CHAR(P_HEADER_VENDOR_ID), '<空>') ||
+                           '，发票头供应商地点ID=' ||
+                           NVL(TO_CHAR(P_HEADER_VENDOR_SITE_ID), '<空>') || '; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：PO供应商/地点与发票头不一致，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER ||
+                 '，PO_VENDOR_ID=' || NVL(TO_CHAR(L_PO_VENDOR_ID), '<空>') ||
+                 '，PO_VENDOR_SITE_ID=' || NVL(TO_CHAR(L_PO_VENDOR_SITE_ID), '<空>') ||
+                 '，HEADER_VENDOR_ID=' || NVL(TO_CHAR(P_HEADER_VENDOR_ID), '<空>') ||
+                 '，HEADER_VENDOR_SITE_ID=' || NVL(TO_CHAR(P_HEADER_VENDOR_SITE_ID), '<空>'),
+                 'VALIDATE_REIMB_LINE_PO');
       ELSE
          LOG_MSG('应付发票行 PO 校验通过，COMPANY_CODE=' || P_COMPANY_CODE ||
                  '，ORG_ID=' || L_ORG_ID ||
-                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER ||
+                 '，VENDOR_ID=' || NVL(TO_CHAR(L_PO_VENDOR_ID), '<空>') ||
+                 '，VENDOR_SITE_ID=' || NVL(TO_CHAR(L_PO_VENDOR_SITE_ID), '<空>'),
                  'VALIDATE_REIMB_LINE_PO');
       END IF;
    END VALIDATE_REIMB_LINE_PO;
@@ -1934,13 +1970,16 @@ END CUX_DOC_HEC_PCK;
      V1.1      2026-05-19   echizen_hua       新增 PO_NUMBER/ITEM_CODE 组合校验：必须同时填或同时为空，
                                               用于驱动处理包侧 PO 接收匹配路径
      V1.2      2026-06-12   echizen_hua       新增 SEGMENT1~SEGMENT7 有效值和父值校验
-     V1.3      2026-06-15   echizen_hua       新增 PO_NUMBER 有值时采购订单头有效性校验
+      V1.3      2026-06-15   echizen_hua       新增 PO_NUMBER 有值时采购订单头有效性校验
+      V1.4      2026-06-15   echizen_hua       新增 PO 供应商/地点与发票头供应商/地点一致性校验
     ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
-                                         P_LINE_INDEX    IN NUMBER,
-                                         P_COMPANY_CODE  IN NUMBER,
-                                         X_RETURN_STATUS OUT VARCHAR2,
-                                         X_RETURN_MESG   OUT VARCHAR2) IS
+                                          P_LINE_INDEX    IN NUMBER,
+                                          P_COMPANY_CODE  IN NUMBER,
+                                          P_HEADER_VENDOR_ID IN NUMBER,
+                                          P_HEADER_VENDOR_SITE_ID IN NUMBER,
+                                          X_RETURN_STATUS OUT VARCHAR2,
+                                          X_RETURN_MESG   OUT VARCHAR2) IS
       L_PREFIX VARCHAR2(100);
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
@@ -1975,9 +2014,11 @@ END CUX_DOC_HEC_PCK;
       --     避免无效采购订单进入中间表后才在处理包 PO 接收匹配阶段失败。
       IF P_LINE_REC.PO_NUMBER IS NOT NULL THEN
          VALIDATE_REIMB_LINE_PO(P_COMPANY_CODE => P_COMPANY_CODE,
-                                P_LINE_REC      => P_LINE_REC,
-                                P_PREFIX        => L_PREFIX,
-                                X_RETURN_MESG   => X_RETURN_MESG);
+                                 P_LINE_REC      => P_LINE_REC,
+                                 P_HEADER_VENDOR_ID => P_HEADER_VENDOR_ID,
+                                 P_HEADER_VENDOR_SITE_ID => P_HEADER_VENDOR_SITE_ID,
+                                 P_PREFIX        => L_PREFIX,
+                                 X_RETURN_MESG   => X_RETURN_MESG);
       END IF;
 
       -- 1.3 7 段科目字段都已传值时，接收阶段前置校验值集有效性和父值口径，
@@ -2546,11 +2587,13 @@ END CUX_DOC_HEC_PCK;
          END;
 
          IF NOT L_HAS_LINE_ERROR THEN
-            VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
-                                        P_LINE_INDEX    => I,
-                                        P_COMPANY_CODE  => L_HEADER_REC.ORG_ID,
-                                        X_RETURN_STATUS => X_RETURN_STATUS,
-                                        X_RETURN_MESG   => L_LINE_MSG);
+             VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
+                                         P_LINE_INDEX    => I,
+                                         P_COMPANY_CODE  => L_HEADER_REC.ORG_ID,
+                                         P_HEADER_VENDOR_ID => L_HEADER_REC.VENDOR_ID,
+                                         P_HEADER_VENDOR_SITE_ID => L_HEADER_REC.VENDOR_SITE_ID,
+                                         X_RETURN_STATUS => X_RETURN_STATUS,
+                                         X_RETURN_MESG   => L_LINE_MSG);
 
             IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
                L_HAS_LINE_ERROR := TRUE;
