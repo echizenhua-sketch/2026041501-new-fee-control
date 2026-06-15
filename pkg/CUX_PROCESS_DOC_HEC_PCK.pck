@@ -5041,7 +5041,30 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       L_LOCK_REQUEST_ID := GET_REIMB_LOCK_REQUEST_ID;
 
-      -- 2. 先锁定当前请求可处理的 NEW 数据，后续主游标只读取本请求 REQUEST_ID 锁定的数据。
+      -- 2. 输出本次请求的完整参数块；即使后续存在可处理数据，也能从并发日志追溯请求范围。
+      BEGIN
+         SELECT NAME
+           INTO L_OU_NAME
+           FROM HR_OPERATING_UNITS HOU
+          -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
+          WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = P_COMPANY_CODE;
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_OU_NAME := NULL;
+      END;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数如下', P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求ID：' || TO_CHAR(L_LOCK_REQUEST_ID), P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '批名：' || NVL(P_BATCH_NAME, '空'), P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '公司编码：' || NVL(TO_CHAR(P_COMPANY_CODE), '全部'), P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '业务实体：' || NVL(L_OU_NAME, '按单据公司编码自动匹配'), P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'HEC来源：' || G_DOC_SOURCE, P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'GROUP_ID：' || NVL(P_GROUP_ID, '空'), P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票号码：' || NVL(P_INVOICE_NUM, '全部'), P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 3. 先锁定当前请求可处理的 NEW 数据，后续主游标只读取本请求 REQUEST_ID 锁定的数据。
       FREEZE_REIMB_INVOICE_DATA(X_RETURN_STATUS => L_LOCK_STATUS,
                                 X_MSG_DATA      => L_LOCK_MSG,
                                 X_LOCK_COUNT    => L_LOCK_COUNT,
@@ -5059,28 +5082,40 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          RETURN;
       END IF;
 
-      -- 3. 遍历本请求锁定的发票头，游标已按公司编码排序；每张发票按自身 OU 初始化职责。
+      -- 4. 遍历本请求锁定的发票头，游标已按公司编码排序；每张发票按自身 OU 初始化职责。
       FOR R_REIMB_INVOICE IN C_REIMB_INVOICE LOOP
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
+         V_RETCODE   := '0';
+
+         -- 4.1 批量处理时输出单据分隔块，避免多张发票日志混杂。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '============================================================', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始处理第 ' || TO_CHAR(L_TOTAL_CNT) || ' 张应付发票', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'INVOICE_INTERFACE_ID=' || TO_CHAR(R_REIMB_INVOICE.INVOICE_INTERFACE_ID), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'COMPANY_CODE=' || TO_CHAR(R_REIMB_INVOICE.COMPANY_CODE), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'ORG_ID=' || TO_CHAR(R_REIMB_INVOICE.ORG_ID), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '============================================================', P_PACKAGE_NAME => G_PKG_NAME);
+
          -- V1.8 2026-05-26 echizen_hua: BATCH_NAME 两边为空时使用本次请求 ID 作为 AP 导入批名，避免跳过发票。
          L_EFFECTIVE_BATCH_NAME := NVL(NVL(R_REIMB_INVOICE.BATCH_NAME,
                                            P_BATCH_NAME),
                                        TO_CHAR(L_LOCK_REQUEST_ID));
 
-         -- 3.1 AP 导入批名优先使用头表批名，其次使用参数批名；两者为空时使用本次请求 ID。
+         -- 4.2 AP 导入批名优先使用头表批名，其次使用参数批名；两者为空时使用本次请求 ID。
          IF R_REIMB_INVOICE.BATCH_NAME IS NULL AND P_BATCH_NAME IS NULL THEN
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '发票批名为空，使用请求 ID 作为 AP 导入批名，INVOICE_NUM=' ||
                     R_REIMB_INVOICE.INVOICE_NUM || '，BATCH_NAME=' ||
                     L_EFFECTIVE_BATCH_NAME, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
-         -- 3.2 按单据公司编码映射出的 OU 初始化 AP 职责，避免跨公司批量处理时上下文错用。
+         -- 4.3 按单据公司编码映射出的 OU 初始化 AP 职责，避免跨公司批量处理时上下文错用。
          INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_REIMB_INVOICE.ORG_ID,
                               X_RETURN_STATUS => L_INIT_STATUS,
                               X_MSG_DATA      => L_INIT_MSG);
 
          IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
+            V_RETCODE   := '2';
             V_ERROR_MSG := '发票职责初始化失败，INVOICE_NUM=' ||
                            R_REIMB_INVOICE.INVOICE_NUM ||
                            '，COMPANY_CODE=' || R_REIMB_INVOICE.COMPANY_CODE ||
@@ -5094,7 +5129,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_LOCK_REQUEST_ID     => L_LOCK_REQUEST_ID,
                                   P_DO_COMMIT           => 'Y');
          ELSE
-            -- 3.3 职责初始化成功的发票进入 AP 发票生成、验证、付款计划和预付款核销链路。
+            -- 4.3.1 职责初始化成功的发票进入 AP 发票生成、验证、付款计划和预付款核销链路。
             V_ERROR_MSG := '开始导入发票:' || R_REIMB_INVOICE.INVOICE_NUM;
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
 
@@ -5109,34 +5144,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                L_ERROR_CNT := L_ERROR_CNT + 1;
             END IF;
          END IF;
+
+         -- 4.4 单张发票处理结束分隔，保留本张单据返回状态，便于并发日志定位问题单据。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '------------------------------------------------------------', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '结束处理第 ' || TO_CHAR(L_TOTAL_CNT) ||
+                                                       ' 张应付发票，INVOICE_NUM=' ||
+                                                       R_REIMB_INVOICE.INVOICE_NUM ||
+                                                       '，RETCODE=' || NVL(V_RETCODE, '0'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '------------------------------------------------------------', P_PACKAGE_NAME => G_PKG_NAME);
       END LOOP;
 
-      -- 4. 没有可处理数据时输出本次请求参数，方便并发日志中定位是条件无数据还是已被其他请求锁定。
+      -- 5. 没有可处理数据时补充锁定结果，方便并发日志中定位是条件无数据还是已被其他请求锁定。
       IF L_TOTAL_CNT = 0 THEN
-         BEGIN
-            SELECT NAME
-              INTO L_OU_NAME
-              FROM HR_OPERATING_UNITS HOU
-             -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
-             WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = P_COMPANY_CODE;
-         EXCEPTION
-            WHEN OTHERS THEN
-               L_OU_NAME := NULL;
-         END;
-
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数如下', P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '批名：' || P_BATCH_NAME, P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '公司编码：' || NVL(TO_CHAR(P_COMPANY_CODE), '全部'), P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '业务实体：' || NVL(L_OU_NAME, '按单据公司编码自动匹配'), P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'HEC来源：' || G_DOC_SOURCE, P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票号码：' || P_INVOICE_NUM, P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '锁定记录数：' || TO_CHAR(L_LOCK_COUNT), P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '接口无满足条件的数据可供处理，或数据已被其他请求锁定', P_PACKAGE_NAME => G_PKG_NAME);
       END IF;
 
-      -- 5. 汇总本次请求成功/失败数量，单张失败时并发请求整体返回错误状态。
+      -- 6. 汇总本次请求成功/失败数量，单张失败时并发请求整体返回错误状态。
       IF L_ERROR_CNT > 0 THEN
          RETCODE := '2';
          ERRBUF  := 'HEC 应付发票处理完成，成功=' ||
@@ -5147,7 +5173,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          ERRBUF  := 'HEC 应付发票处理完成，处理数=' || TO_CHAR(L_TOTAL_CNT);
       END IF;
 
-      -- 6. 正常结束统一释放本请求剩余锁定记录，已处理完成的业务状态不在解锁方法中覆盖。
+      -- 7. 正常结束统一释放本请求剩余锁定记录，已处理完成的业务状态不在解锁方法中覆盖。
       RELEASE_REIMB_INVOICE_LOCK(P_INVOICE_INTERFACE_ID => NULL,
                                   P_RELEASE_MSG          => 'HEC 应付发票流程结束，释放本请求锁定');
 
@@ -5155,7 +5181,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
    EXCEPTION
       WHEN OTHERS THEN
-         -- 7. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
+         -- 8. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
          RETCODE := '2';
          ERRBUF  := 'HEC 应付发票处理异常：' || SQLCODE || SQLERRM;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
