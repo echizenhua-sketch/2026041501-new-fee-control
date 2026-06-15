@@ -1677,6 +1677,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-12   echizen_hua       增加采购订单号和物料编码解析
+     V1.2      2026-06-15   echizen_hua       增加 PO 匹配数量解析
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_LINE(P_LINE_JSON  IN JSON,
                                       P_HEADER_ID  IN NUMBER,
@@ -1692,9 +1693,10 @@ END CUX_DOC_HEC_PCK;
       X_LINE_REC.LINE_NUMBER         := NVL(GET_NUMBER_VALUE(P_LINE_JSON, 'LINE_NUMBER'), P_LINE_INDEX);
       X_LINE_REC.DESCRIPTION         := JSON_EXT.GET_STRING(P_LINE_JSON, 'DESCRIPTION');
       X_LINE_REC.ENTERED_AMOUNT      := GET_NUMBER_VALUE(P_LINE_JSON, 'ENTERED_AMOUNT');
-      -- 1.3 解析采购订单号和物料编码，按发票行原始业务信息落入中间表。
+      -- 1.3 解析采购订单号、物料编码和 PO 匹配数量，按发票行原始业务信息落入中间表。
       X_LINE_REC.PO_NUMBER           := JSON_EXT.GET_STRING(P_LINE_JSON, 'PO_NUMBER');
       X_LINE_REC.ITEM_CODE           := JSON_EXT.GET_STRING(P_LINE_JSON, 'ITEM_CODE');
+      X_LINE_REC.MATCH_QUANTITY      := GET_NUMBER_VALUE(P_LINE_JSON, 'MATCH_QUANTITY');
       X_LINE_REC.ATTRIBUTE1          := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE1');
       X_LINE_REC.ATTRIBUTE2          := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE2');
       X_LINE_REC.ATTRIBUTE3          := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE3');
@@ -2699,6 +2701,7 @@ END CUX_DOC_HEC_PCK;
                 ENTERED_AMOUNT,
                 PO_NUMBER,
                 ITEM_CODE,
+                MATCH_QUANTITY,
                 LAST_UPDATE_DATE,
                 LAST_UPDATED_BY,
                 LAST_UPDATE_LOGIN,
@@ -2744,6 +2747,7 @@ END CUX_DOC_HEC_PCK;
                 L_LINE_TBL(I).ENTERED_AMOUNT,
                 L_LINE_TBL(I).PO_NUMBER,
                 L_LINE_TBL(I).ITEM_CODE,
+                L_LINE_TBL(I).MATCH_QUANTITY,
                 L_LINE_TBL(I).LAST_UPDATE_DATE,
                 L_LINE_TBL(I).LAST_UPDATED_BY,
                 L_LINE_TBL(I).LAST_UPDATE_LOGIN,
