@@ -2487,9 +2487,12 @@ END CUX_DOC_HEC_PCK;
          END IF;
       END;
 
-      -- 3.1 校验应付发票头行金额一致性，避免金额不一致单据进入中间表。
-      --     前提：头金额和所有行金额均不为 NULL 时才做校验；任一为 NULL 则跳过。
-      IF L_HEADER_REC.ENTERED_AMOUNT IS NOT NULL AND NOT L_LINE_HAS_NULL_AMOUNT THEN
+      -- 3.1 校验应付发票头行金额一致性，避免非接收期间单据金额不一致进入中间表。
+      --     前提：接收起止日期均为空，且头金额和所有行金额均不为 NULL；存在接收期间时允许头金额与行合计不一致。
+      IF L_HEADER_REC.RECEIVE_START_DATE IS NULL
+         AND L_HEADER_REC.RECEIVE_END_DATE IS NULL
+         AND L_HEADER_REC.ENTERED_AMOUNT IS NOT NULL
+         AND NOT L_LINE_HAS_NULL_AMOUNT THEN
          IF ROUND(L_HEADER_REC.ENTERED_AMOUNT, 2) <> ROUND(L_LINE_AMOUNT_TOTAL, 2) THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
             X_RETURN_MESG   := '发票头金额与行金额合计不一致，头金额=' ||
@@ -2498,6 +2501,15 @@ END CUX_DOC_HEC_PCK;
             LOG_MSG(X_RETURN_MESG, L_API_NAME);
             RAISE FND_API.G_EXC_ERROR;
          END IF;
+      ELSIF L_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
+            OR L_HEADER_REC.RECEIVE_END_DATE IS NOT NULL THEN
+         LOG_MSG('存在接收期间，跳过发票头金额与行金额合计一致性校验，RECEIVE_START_DATE=' ||
+                 NVL(TO_CHAR(L_HEADER_REC.RECEIVE_START_DATE, 'YYYY-MM-DD'), '<空>') ||
+                 '，RECEIVE_END_DATE=' ||
+                 NVL(TO_CHAR(L_HEADER_REC.RECEIVE_END_DATE, 'YYYY-MM-DD'), '<空>') ||
+                 '，头金额=' || TO_CHAR(L_HEADER_REC.ENTERED_AMOUNT) ||
+                 '，行金额合计=' || TO_CHAR(L_LINE_AMOUNT_TOTAL),
+                 L_API_NAME);
       END IF;
 
       LOG_MSG('开始校验应付发票来源头ID幂等性，SOURCE=' ||
