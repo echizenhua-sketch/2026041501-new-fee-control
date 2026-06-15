@@ -2795,6 +2795,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_AMOUNT_OUT         NUMBER;            -- 写入接口行的 AMOUNT
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
       L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
+      L_SKIPPED_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配未生成接口行的 HEC 行数
+      L_SKIPPED_PO_LINE_MSG   VARCHAR2(4000); -- PO 跳过行摘要，便于日志和最终错误提示
+      L_CURRENT_SKIP_MSG      VARCHAR2(1000); -- 当前 PO 跳过行原因
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -3487,19 +3490,30 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   RAISE ERROR1_EXP;
                END IF;
 
-               -- 1042：未找到候选接收事务（PO/物料/接收日期/OU/供应商/币种组合不匹配）
+               -- 12.A.1.1 未找到候选接收事务时仅跳过当前 PO 行。
+               --         多行 PO 单据只要后续存在成功生成接口行的记录，即允许继续生成发票。
                IF L_RECEIPT_LINES.COUNT = 0 THEN
-                  V_RETCODE    := G_STATUS_ERROR;
-                  V_ERROR_CODE := '1042';
-                  V_ERROR_MSG  := SUBSTRB('未找到可开票接收事务，行号=' ||
-                                  R_INVOICES_L.LINE_NUMBER ||
-                                  '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                                  '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
-                                  '，接收日期范围=' ||
-                                  TO_CHAR(R_INVOICES_H.RECEIVE_START_DATE, 'YYYY-MM-DD') ||
-                                  '~' ||
-                                  TO_CHAR(R_INVOICES_H.RECEIVE_END_DATE, 'YYYY-MM-DD'), 1, 1000);
-                  RAISE ERROR1_EXP;
+                  L_CURRENT_SKIP_MSG := SUBSTRB('未匹配到可开票接收事务，行号=' ||
+                                        R_INVOICES_L.LINE_NUMBER ||
+                                        '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                        '，接收日期范围=' ||
+                                        TO_CHAR(R_INVOICES_H.RECEIVE_START_DATE, 'YYYY-MM-DD') ||
+                                        '~' ||
+                                        TO_CHAR(R_INVOICES_H.RECEIVE_END_DATE, 'YYYY-MM-DD'), 1, 1000);
+                  L_SKIPPED_PO_LINE_COUNT := L_SKIPPED_PO_LINE_COUNT + 1;
+                  L_SKIPPED_PO_LINE_MSG := SUBSTRB(L_SKIPPED_PO_LINE_MSG || CASE
+                                                  WHEN L_SKIPPED_PO_LINE_MSG IS NULL THEN NULL
+                                                  ELSE '；'
+                                               END || L_CURRENT_SKIP_MSG, 1, 4000);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CONTINUE;
                END IF;
 
                -- 12.A.2 遍历候选事务，按 MATCHING_BASIS 分支算 QTY/UNIT_PRICE/AMOUNT，
@@ -3635,15 +3649,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_LINE_AMOUNT_TOTAL := V_LINE_AMOUNT_TOTAL + L_AMOUNT_OUT;
                END LOOP;
 
-               -- 1043：所有候选接收事务均已全部开票（可开票数量/金额都 <= 0）
+               -- 12.A.3 候选接收事务均不可开票时仅跳过当前 PO 行，等待其它行继续生成。
                IF L_VALID_RT_COUNT = 0 THEN
-                  V_RETCODE    := G_STATUS_ERROR;
-                  V_ERROR_CODE := '1043';
-                  V_ERROR_MSG  := SUBSTRB('所有候选接收事务均已全部开票，行号=' ||
-                                  R_INVOICES_L.LINE_NUMBER ||
-                                  '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                                  '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE, 1, 1000);
-                  RAISE ERROR1_EXP;
+                  L_CURRENT_SKIP_MSG := SUBSTRB('候选接收事务均已全部开票或无可开票数量金额，行号=' ||
+                                        R_INVOICES_L.LINE_NUMBER ||
+                                        '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE, 1, 1000);
+                  L_SKIPPED_PO_LINE_COUNT := L_SKIPPED_PO_LINE_COUNT + 1;
+                  L_SKIPPED_PO_LINE_MSG := SUBSTRB(L_SKIPPED_PO_LINE_MSG || CASE
+                                                  WHEN L_SKIPPED_PO_LINE_MSG IS NULL THEN NULL
+                                                  ELSE '；'
+                                               END || L_CURRENT_SKIP_MSG, 1, 4000);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CONTINUE;
                END IF;
 
             ELSE
@@ -3742,9 +3766,36 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
                V_LINE_AMOUNT_TOTAL := V_LINE_AMOUNT_TOTAL + NVL(R_INVOICES_L.ENTERED_AMOUNT, 0);
             END IF;
-         END LOOP;
+          END LOOP;
 
-         -- V1.5 2026-05-19 echizen_hua: 头循环结束后差额信息日志（方案 A：不报错）
+          -- 12.1 若全部 HEC 行均未生成 AP 接口行，则禁止写入空发票头。
+          IF V_LINE_NO = 0 THEN
+             V_RETCODE    := G_STATUS_ERROR;
+             V_ERROR_CODE := '1042';
+             V_ERROR_MSG  := SUBSTRB('所有发票行均未生成 AP 接口行，无法生成应付发票。未匹配 PO 行数=' ||
+                             L_SKIPPED_PO_LINE_COUNT || '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
+                             1,
+                             1000);
+             RAISE ERROR1_EXP;
+          END IF;
+
+          -- 12.2 存在 PO 行被跳过但已有其它行生成接口时，仅打印汇总日志并继续生成发票。
+          IF L_SKIPPED_PO_LINE_COUNT > 0 THEN
+             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                P_MSG => '部分 PO 行未匹配接收事务，已跳过并继续生成发票，' ||
+                         'INVOICE_INTERFACE_ID=' || R_INVOICES_H.INVOICE_INTERFACE_ID ||
+                         '，跳过行数=' || L_SKIPPED_PO_LINE_COUNT ||
+                         '，已生成接口行数=' || V_LINE_NO ||
+                         '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
+                P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                P_PACKAGE_NAME => G_PKG_NAME);
+             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                P_MSG => '部分 PO 行未匹配接收事务，已跳过并继续生成发票，跳过行数=' ||
+                         L_SKIPPED_PO_LINE_COUNT || '，已生成接口行数=' || V_LINE_NO,
+                P_PACKAGE_NAME => G_PKG_NAME);
+          END IF;
+
+          -- V1.5 2026-05-19 echizen_hua: 头循环结束后差额信息日志（方案 A：不报错）
          -- 当 PO 匹配路径动态计算金额与 HEC 传入头金额不一致时，仅记录日志，
          -- 不阻塞流程；上线后头一周观察日志关键字以决定是否切换方案 B。
          IF V_LINE_AMOUNT_TOTAL <> NVL(R_INVOICES_H.ENTERED_AMOUNT, 0) THEN
