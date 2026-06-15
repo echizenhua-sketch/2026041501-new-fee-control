@@ -2968,6 +2968,12 @@ END CUX_DOC_HEC_PCK;
                LOG_MSG('行[' || I || '] PAYMENT_AMOUNT 为空，按 AMOUNT 回填=' ||
                        L_LINE_REC.PAYMENT_AMOUNT, L_API_NAME);
             END IF;
+            -- ORG_ID 为空时，按头 ORG_ID 回填，保持与头组织一致。
+            IF L_LINE_REC.ORG_ID IS NULL AND L_HEADER_REC.ORG_ID IS NOT NULL THEN
+               L_LINE_REC.ORG_ID := L_HEADER_REC.ORG_ID;
+               LOG_MSG('行[' || I || '] ORG_ID 为空，按头 ORG_ID 回填=' ||
+                       L_LINE_REC.ORG_ID, L_API_NAME);
+            END IF;
 
             VALIDATE_PREPAY_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
                                          P_LINE_INDEX    => I,
