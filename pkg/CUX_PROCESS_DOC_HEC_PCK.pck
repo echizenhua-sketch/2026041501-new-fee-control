@@ -2230,7 +2230,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 V_DOC_CATEGORY_CODE,
                 R_PREPAY_H.ATTRIBUTE1,
                 TO_CHAR(R_PREPAY_H.ERP_BANK_PARTY_ID),
-                R_PREPAY_H.ATTRIBUTE3,
+                TO_CHAR(R_PREPAY_H.ERP_BRANCH_PARTY_ID),
                 R_PREPAY_H.ATTRIBUTE4,
                 R_PREPAY_H.ATTRIBUTE5,
                 NULL,
