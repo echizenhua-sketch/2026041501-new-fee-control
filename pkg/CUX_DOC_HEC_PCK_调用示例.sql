@@ -90,6 +90,7 @@ BEGIN
       "ENTERED_AMOUNT": 100,                          -- 行金额（必填）
       "PO_NUMBER": "PO-DEMO-202604300001",            -- 采购订单号（可选）
       "ITEM_CODE": "ITEM-DEMO-001",                   -- 物料编码（可选）
+      "MATCH_QUANTITY": 1,                             -- PO匹配数量（可选）
       "ATTRIBUTE1": null,                             -- 行弹性域备用字段1（可选）
       "ATTRIBUTE2": null,                             -- 行弹性域备用字段2（可选）
       "ATTRIBUTE3": null,                             -- 行弹性域备用字段3（可选）
