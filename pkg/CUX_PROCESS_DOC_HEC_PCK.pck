@@ -3286,17 +3286,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             RAISE ERROR1_EXP;
          END IF;
 
-         -- 8. 校验发票头金额必须等于行金额汇总，防止 AP 接口生成头行不平。
+         -- 8. 记录发票头金额与 HEC 行金额汇总差异；PO 匹配路径后续按实际可开票行金额生成 AP 头金额。
          SELECT SUM(NVL(L.ENTERED_AMOUNT, 0))
            INTO V_AMOUNT_SUM
            FROM CUX_REIMB_INVOICE_L L
           WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
 
          IF V_AMOUNT_SUM != R_INVOICES_H.ENTERED_AMOUNT THEN
-            V_RETCODE    := G_STATUS_ERROR;
-            V_ERROR_CODE := '1015';
-            V_ERROR_MSG  := '发票头金额与行汇总金额不相等.';
-            RAISE ERROR1_EXP;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '生成应付发票不再按 HEC 传入头行金额差异阻断，' ||
+                        'INVOICE_INTERFACE_ID=' || R_INVOICES_H.INVOICE_INTERFACE_ID ||
+                        '，头金额=' || TO_CHAR(R_INVOICES_H.ENTERED_AMOUNT) ||
+                        '，行汇总金额=' || TO_CHAR(V_AMOUNT_SUM) ||
+                        '，差额=' || TO_CHAR(V_AMOUNT_SUM - NVL(R_INVOICES_H.ENTERED_AMOUNT, 0)),
+               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+               P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
          -- 9. 处理外币汇率信息：本位币不传汇率，外币按 HEC 汇率类型转换为 AP 标准值。
@@ -3881,7 +3885,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                      P_BATCH_ERROR_FLAG     => V_BATCH_ERROR_FLAG,
                                                                      P_INVOICES_FETCHED     => V_INVOICES_FETCHED,
                                                                      P_INVOICES_CREATED     => V_INVOICES_CREATED,
-                                                                     P_TOTAL_INVOICE_AMOUNT => R_INVOICES_H.ENTERED_AMOUNT,
+                                                                     -- 13.1 AP 导入总金额与接口头 INVOICE_AMOUNT 保持一致，均使用实际生成的行金额合计。
+                                                                     P_TOTAL_INVOICE_AMOUNT => V_LINE_AMOUNT_TOTAL,
                                                                      P_PRINT_BATCH          => V_PRINT_BATCH,
                                                                      P_CALLING_SEQUENCE     => NULL);
 
