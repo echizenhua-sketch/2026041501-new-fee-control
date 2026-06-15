@@ -2796,6 +2796,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
       L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
       L_SKIPPED_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配未生成接口行的 HEC 行数
+      L_SUCCESS_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配成功生成接口行的 HEC 行数
       L_SKIPPED_PO_LINE_MSG   VARCHAR2(4000); -- PO 跳过行摘要，便于日志和最终错误提示
       L_CURRENT_SKIP_MSG      VARCHAR2(1000); -- 当前 PO 跳过行原因
       ERROR1_EXP EXCEPTION;
@@ -3670,6 +3671,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   CONTINUE;
                END IF;
 
+               L_SUCCESS_PO_LINE_COUNT := L_SUCCESS_PO_LINE_COUNT + 1;
+
             ELSE
                -- ===== 12.B 原有费用报销路径（保持业务逻辑不变）=====
 
@@ -3773,25 +3776,45 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
              V_RETCODE    := G_STATUS_ERROR;
              V_ERROR_CODE := '1042';
              V_ERROR_MSG  := SUBSTRB('所有发票行均未生成 AP 接口行，无法生成应付发票。未匹配 PO 行数=' ||
-                             L_SKIPPED_PO_LINE_COUNT || '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
+                             L_SKIPPED_PO_LINE_COUNT ||
+                             '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
+                             '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
                              1,
                              1000);
              RAISE ERROR1_EXP;
           END IF;
 
-          -- 12.2 存在 PO 行被跳过但已有其它行生成接口时，仅打印汇总日志并继续生成发票。
+          -- 12.2 若所有 PO 行均未生成接口行，则禁止继续写入发票头。
+          --      避免 PO 全失败时被非 PO 费用行误放行。
+          IF L_SKIPPED_PO_LINE_COUNT > 0 AND L_SUCCESS_PO_LINE_COUNT = 0 THEN
+             V_RETCODE    := G_STATUS_ERROR;
+             V_ERROR_CODE := '1042';
+             V_ERROR_MSG  := SUBSTRB('所有 PO 行均未成功匹配接收并生成 AP 接口行，无法生成应付发票。未匹配 PO 行数=' ||
+                             L_SKIPPED_PO_LINE_COUNT ||
+                             '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
+                             '，已生成接口行数=' || V_LINE_NO ||
+                             '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
+                             1,
+                             1000);
+             RAISE ERROR1_EXP;
+          END IF;
+
+          -- 12.3 存在 PO 行被跳过但已有其它 PO 行生成接口时，仅打印汇总日志并继续生成发票。
           IF L_SKIPPED_PO_LINE_COUNT > 0 THEN
              CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                 P_MSG => '部分 PO 行未匹配接收事务，已跳过并继续生成发票，' ||
                          'INVOICE_INTERFACE_ID=' || R_INVOICES_H.INVOICE_INTERFACE_ID ||
                          '，跳过行数=' || L_SKIPPED_PO_LINE_COUNT ||
+                         '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
                          '，已生成接口行数=' || V_LINE_NO ||
                          '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
                 P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                 P_PACKAGE_NAME => G_PKG_NAME);
              CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
                 P_MSG => '部分 PO 行未匹配接收事务，已跳过并继续生成发票，跳过行数=' ||
-                         L_SKIPPED_PO_LINE_COUNT || '，已生成接口行数=' || V_LINE_NO,
+                         L_SKIPPED_PO_LINE_COUNT ||
+                         '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
+                         '，已生成接口行数=' || V_LINE_NO,
                 P_PACKAGE_NAME => G_PKG_NAME);
           END IF;
 
