@@ -5550,7 +5550,10 @@ END CUX_DOC_HEC_PCK;
                                  X_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
-      -- 1.2 根据处理结果更新日志状态
+      -- 1.2 预付款接口一次只接收一张单，将预付款编号写入日志来源引用，便于按单号追踪接口日志。
+      L_CUX_ERP_2_HEC_LOG.SOURCE_REFERENCE := L_SOURCE_NUM;
+
+      -- 1.3 根据处理结果更新日志状态
       IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => L_RETURN_MESG);
