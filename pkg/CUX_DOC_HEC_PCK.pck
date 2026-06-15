@@ -1359,6 +1359,112 @@ END CUX_DOC_HEC_PCK;
    END VALIDATE_REIMB_LINE_SEGMENTS;
 
    /*===============================================================
+     Program Name:   VALIDATE_REIMB_LINE_PO
+     Author      :   echizen_hua
+     Created     :   2026-06-15
+     Purpose     :   校验应付发票行 PO 号是否为当前公司有效标准采购订单
+     Parameters  :
+                  in     P_COMPANY_CODE   -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_LINE_REC       -- 发票行记录
+                  in     P_PREFIX         -- 行级错误前缀
+                  in out X_RETURN_MESG    -- 返回消息
+     Return      :   无
+     Description :
+                  当行 PO_NUMBER 有值时，按公司编码换算 OU，并校验
+                  PO_HEADERS_ALL 中存在未失效、未取消、未关闭的标准采购订单。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-15   echizen_hua       Creation
+    ===============================================================*/
+   PROCEDURE VALIDATE_REIMB_LINE_PO(P_COMPANY_CODE IN NUMBER,
+                                    P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
+                                    P_PREFIX        IN VARCHAR2,
+                                    X_RETURN_MESG   IN OUT VARCHAR2) IS
+      L_ORG_ID    HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_ORG_COUNT NUMBER := 0;
+      L_PO_COUNT  NUMBER := 0;
+   BEGIN
+      IF P_LINE_REC.PO_NUMBER IS NULL THEN
+         RETURN;
+      END IF;
+
+      LOG_MSG('开始校验应付发票行 PO 有效性，COMPANY_CODE=' ||
+              P_COMPANY_CODE || '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+              'VALIDATE_REIMB_LINE_PO');
+
+      -- 1. ORG_ID 接收的是公司编码，先按 HR_OPERATING_UNITS.SHORT_CODE 换算 OU。
+      SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
+             MAX(HOU.ORGANIZATION_ID)
+        INTO L_ORG_COUNT,
+             L_ORG_ID
+        FROM HR_OPERATING_UNITS HOU
+       WHERE CASE
+                WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                 TO_NUMBER(HOU.SHORT_CODE)
+             END = P_COMPANY_CODE
+         AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
+                                AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
+
+      IF L_ORG_COUNT = 0 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER: 公司编码【ORG_ID=' ||
+                           P_COMPANY_CODE || '】不存在或已失效，无法校验 PO 归属; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：公司编码无有效 OU，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 'VALIDATE_REIMB_LINE_PO');
+         RETURN;
+      ELSIF L_ORG_COUNT > 1 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER: 公司编码【ORG_ID=' ||
+                           P_COMPANY_CODE || '】匹配到多个有效 OU，无法校验 PO 归属; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：公司编码匹配多个 OU，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 'VALIDATE_REIMB_LINE_PO');
+         RETURN;
+      END IF;
+
+      -- 2. 校验 PO 头有效性：标准采购订单、当前 OU、未失效、未取消、未关闭。
+      SELECT COUNT(DISTINCT PH.PO_HEADER_ID)
+        INTO L_PO_COUNT
+        FROM PO_HEADERS_ALL PH
+       WHERE PH.SEGMENT1 = P_LINE_REC.PO_NUMBER
+         AND PH.ORG_ID = L_ORG_ID
+         AND PH.TYPE_LOOKUP_CODE = 'STANDARD'
+         AND NVL(PH.ENABLED_FLAG, 'Y') = 'Y'
+         AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PH.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                AND NVL(TRUNC(PH.END_DATE_ACTIVE), TRUNC(SYSDATE))
+         AND NVL(PH.CANCEL_FLAG, 'N') = 'N'
+         AND NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED');
+
+      IF L_PO_COUNT = 0 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER 取值【' ||
+                           P_LINE_REC.PO_NUMBER ||
+                           '】不存在、已失效、已取消/关闭，或不属于当前公司; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败，COMPANY_CODE=' || P_COMPANY_CODE ||
+                 '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 'VALIDATE_REIMB_LINE_PO');
+      ELSIF L_PO_COUNT > 1 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER 取值【' ||
+                           P_LINE_REC.PO_NUMBER ||
+                           '】在当前公司匹配到多个有效标准采购订单; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：匹配到多个有效标准采购订单，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER ||
+                 '，COUNT=' || L_PO_COUNT,
+                 'VALIDATE_REIMB_LINE_PO');
+      ELSE
+         LOG_MSG('应付发票行 PO 校验通过，COMPANY_CODE=' || P_COMPANY_CODE ||
+                 '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 'VALIDATE_REIMB_LINE_PO');
+      END IF;
+   END VALIDATE_REIMB_LINE_PO;
+
+   /*===============================================================
      Program Name:   RAISE_EXCEPTION
      Author      :   echizen_hua
      Created     :   2026-04-28
@@ -1828,6 +1934,7 @@ END CUX_DOC_HEC_PCK;
      V1.1      2026-05-19   echizen_hua       新增 PO_NUMBER/ITEM_CODE 组合校验：必须同时填或同时为空，
                                               用于驱动处理包侧 PO 接收匹配路径
      V1.2      2026-06-12   echizen_hua       新增 SEGMENT1~SEGMENT7 有效值和父值校验
+     V1.3      2026-06-15   echizen_hua       新增 PO_NUMBER 有值时采购订单头有效性校验
     ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
                                          P_LINE_INDEX    IN NUMBER,
@@ -1864,7 +1971,16 @@ END CUX_DOC_HEC_PCK;
                            X_RETURN_MESG);
       END IF;
 
-      -- 1.2 7 段科目字段都已传值时，接收阶段前置校验值集有效性和父值口径，
+      -- 1.2 PO_NUMBER 有值时，接收阶段前置校验 PO 头在当前公司下存在且有效，
+      --     避免无效采购订单进入中间表后才在处理包 PO 接收匹配阶段失败。
+      IF P_LINE_REC.PO_NUMBER IS NOT NULL THEN
+         VALIDATE_REIMB_LINE_PO(P_COMPANY_CODE => P_COMPANY_CODE,
+                                P_LINE_REC      => P_LINE_REC,
+                                P_PREFIX        => L_PREFIX,
+                                X_RETURN_MESG   => X_RETURN_MESG);
+      END IF;
+
+      -- 1.3 7 段科目字段都已传值时，接收阶段前置校验值集有效性和父值口径，
       --     避免无效科目组合拖到处理包生成 CCID 时才报 1029。
       IF P_LINE_REC.SEGMENT1 IS NOT NULL
          AND P_LINE_REC.SEGMENT2 IS NOT NULL
