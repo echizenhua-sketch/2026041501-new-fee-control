@@ -12,6 +12,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06  echizen_hua      Created
+   *     V1.9     2026-05-26  echizen_hua      注释掉 REFRESH_AP_INV_HEAD_AMOUNT 调用，标准发票头金额直接使用接口头表金额
+   *     V2.0     2026-05-28  vinsion          新增 PROCESS_PREPAY_UNAPPLY 取消核销方法，调用 AP_PREPAY_PKG.UNAPPLY_PREPAY
    *===============================================================*/
 
    /*===============================================================
@@ -141,8 +143,49 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
      ===============================================================*/
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
-                                  RETCODE OUT NOCOPY VARCHAR2);
+   -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
+                                  RETCODE          OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+   *    Program Name:   PROCESS_PREPAY_UNAPPLY
+   *    Author      :   vinsion
+   *    Date        :   2026-05-28
+   *    Purpose     :   处理 HEC 预付款取消核销中间表数据，调用 EBS 标准 API 取消预付款核销
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+                        P_COMPANY_CODE                 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_APPLY_NUM                    标准发票号码，传入时只处理单张取消核销
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-28   vinsion         Creation
+     ===============================================================*/
+   PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF       OUT NOCOPY VARCHAR2,
+                                    RETCODE      OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE IN NUMBER DEFAULT NULL,
+                                    P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
+
+   -- vinsion@2026-05-28 新增：取消核销内部辅助方法声明
+   PROCEDURE FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                         X_MSG_DATA      OUT NOCOPY VARCHAR2,
+                                         X_LOCK_COUNT    OUT NOCOPY NUMBER,
+                                         P_COMPANY_CODE  IN NUMBER,
+                                         P_APPLY_NUM     IN VARCHAR2,
+                                         P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
+
+   PROCEDURE RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID IN NUMBER,
+                                          P_RELEASE_MSG  IN VARCHAR2);
+
+   PROCEDURE UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID IN NUMBER,
+                                           P_RETURN_STA  IN VARCHAR2,
+                                           P_RETURN_CODE IN VARCHAR2,
+                                           P_RETURN_MES  IN VARCHAR2,
+                                           P_PREPAY_NUM  IN VARCHAR2 DEFAULT NULL,
+                                           P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
+                                           P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y');
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /
@@ -1208,6 +1251,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_REIMB_COUNT     NUMBER := 0;
       L_PREPAY_COUNT    NUMBER := 0;
       L_APPLY_COUNT     NUMBER := 0;
+      -- vinsion@2026-05-28 新增：取消核销锁释放计数
+      L_UNAPPLY_COUNT   NUMBER := 0;
       L_PAY_COUNT       NUMBER := 0;
       PRAGMA AUTONOMOUS_TRANSACTION;
    BEGIN
@@ -1308,6 +1353,34 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                  AND FCR.PHASE_CODE IN ('P', 'R'));
       L_APPLY_COUNT := SQL%ROWCOUNT;
 
+      -- vinsion@2026-05-28 新增：预付款取消核销锁释放
+      -- 3.1 取消核销锁释放：NEW/ERROR 状态的超时锁需要释放，COMPLETE/ERROR 业务结果保留原处理信息
+      UPDATE CUX_ERP_PREPAY_NUM_UPAPPLY U
+         SET U.OBJECT_VERSION_NUMBER = 1,
+             U.INT_MES               = CASE
+                                          WHEN U.INT_STATUS = G_STATUS_NEW THEN
+                                           SUBSTRB('超时锁已释放，原请求ID=' || U.REQUEST_ID,
+                                                   1,
+                                                   1000)
+                                          ELSE
+                                           U.INT_MES
+                                       END,
+             U.LAST_UPDATE_DATE      = SYSDATE,
+             U.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
+             U.LAST_UPDATE_LOGIN     = FND_GLOBAL.LOGIN_ID
+       WHERE U.OBJECT_VERSION_NUMBER = 2
+         AND U.INT_STATUS IN
+             (G_STATUS_NEW,
+              G_STATUS_ERROR,
+              G_STATUS_COMPLETE)
+         AND U.LAST_UPDATE_DATE < SYSDATE - L_TIMEOUT_MINUTES / 1440
+         AND NOT EXISTS
+       (SELECT 1
+                FROM FND_CONCURRENT_REQUESTS FCR
+               WHERE FCR.REQUEST_ID = U.REQUEST_ID
+                 AND FCR.PHASE_CODE IN ('P', 'R'));
+      L_UNAPPLY_COUNT := SQL%ROWCOUNT;
+
       -- 4. 付款计划锁释放：COMPLETED/ERROR 的处理结果不覆盖，只释放异常残留的处理中标识。
       UPDATE CUX_PAYMENT_SCHEDULES CPS
          SET CPS.OBJECT_VERSION_NUMBER = 1,
@@ -1346,6 +1419,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 超时中间表锁完成，应付发票=' || L_REIMB_COUNT ||
               '，预付款发票=' || L_PREPAY_COUNT ||
               '，预付款核销=' || L_APPLY_COUNT ||
+              '，预付款取消核销=' || L_UNAPPLY_COUNT ||
               '，付款计划=' || L_PAY_COUNT, P_MODULE => 'RELEASE_STALE_INTERFACE_LOCKS', P_PACKAGE_NAME => G_PKG_NAME);
    EXCEPTION
       -- 6. 释放失败时回滚自治事务并记录调用栈，主流程后续仍可继续按业务异常处理。
@@ -2155,8 +2229,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 R_PREPAY_H.CHECK_DATE,
                 V_DOC_CATEGORY_CODE,
                 R_PREPAY_H.ATTRIBUTE1,
-                R_PREPAY_H.ATTRIBUTE2,
-                R_PREPAY_H.ATTRIBUTE3,
+                TO_CHAR(R_PREPAY_H.ERP_BANK_PARTY_ID),
+                TO_CHAR(R_PREPAY_H.ERP_BRANCH_PARTY_ID),
                 R_PREPAY_H.ATTRIBUTE4,
                 R_PREPAY_H.ATTRIBUTE5,
                 NULL,
@@ -2508,10 +2582,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Program Name:   GET_PO_RECEIPT_LINES
      Author      :   echizen_hua
      Created     :   2026-05-19
-     Purpose     :   按 PO 号 + 物料编码 + OU + 供应商 + 币种 + 接收日期范围查找候选接收事务
+     Purpose     :   按可选 PO 号 + 可选物料编码 + OU + 供应商 + 币种 + 接收日期范围查找候选接收事务
      Parameters  :
-                  in     P_PO_NUMBER          -- 行上 PO 号（PO_HEADERS_ALL.SEGMENT1）
-                  in     P_ITEM_CODE          -- 行上物料编码（MTL_SYSTEM_ITEMS_B.SEGMENT1，主组织维度）
+                  in     P_PO_NUMBER          -- 行上 PO 号（PO_HEADERS_ALL.SEGMENT1）；为空时不限定 PO 号
+                  in     P_ITEM_CODE          -- 行上物料编码（MTL_SYSTEM_ITEMS_B.SEGMENT1，主组织维度）；为空时不限定物料
                   in     P_VENDOR_ID          -- 供应商 ID（与 RT.VENDOR_ID 一致过滤）
                   in     P_VENDOR_SITE_ID     -- 供应商地点 ID（与 RT.VENDOR_SITE_ID 一致过滤）
                   in     P_ORG_ID             -- OU（EBS ORGANIZATION_ID）
@@ -2529,11 +2603,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     2. 物料关联走主组织（MTL_PARAMETERS.MASTER_ORGANIZATION_ID），子库存组织未必维护。
                     3. 仅 VENDOR 来源接收 + 标准 PO + 已审批发运行 + 未关闭/未取消 + 币种一致。
                   本方法不做"可开票数量过滤"，由调用方按事务调 GET_RCV_INVOICE_QTY 进一步过滤。
+                  V2.1 2026-06-16 支持 PO 号为空时按接收日期范围匹配全部可开票接收事务，
+                  但仍保留供应商、供应商地点、OU、币种和接收日期范围过滤。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
-     V1.0      2026-05-19   echizen_hua       Creation
+      V1.0      2026-05-19   echizen_hua       Creation
+      V2.1      2026-06-16   echizen_hua       PO 号支持为空时按接收日期范围匹配
    ===============================================================*/
    PROCEDURE GET_PO_RECEIPT_LINES(P_PO_NUMBER          IN  VARCHAR2,
                                   P_ITEM_CODE          IN  VARCHAR2,
@@ -2554,7 +2631,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       X_RECEIPT_LINES.DELETE;
 
       -- 1. 候选接收事务查询：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 第 1182 行过滤口径一致，
-      --    通过 PO 号 + 物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
+      --    通过可选 PO 号 + 可选物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
       FOR R IN (
          SELECT RT.TRANSACTION_ID         RCV_TRANSACTION_ID,
                 RT.PO_HEADER_ID,
@@ -2596,8 +2673,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND NVL(PS.CANCEL_FLAG, 'N')    = 'N'
             -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
-            AND PH.SEGMENT1              = P_PO_NUMBER
-            AND MSI.SEGMENT1             = P_ITEM_CODE
+            AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
+            AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
             -- V1.6 2026-05-20 echizen_hua: 补供应商地点过滤，避免同供应商不同地点的接收事务被误匹配。
             AND RT.VENDOR_ID             = P_VENDOR_ID
             AND RT.VENDOR_SITE_ID        = P_VENDOR_SITE_ID
@@ -2711,7 +2788,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_PREPAY_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
       -- V1.5 2026-05-19 echizen_hua: PO 接收匹配路径新增局部变量
       V_LINE_NO            NUMBER;            -- 跨 HEC 行连续递增的 AP 接口行号
-      V_LINE_AMOUNT_TOTAL  NUMBER;            -- 累计行金额，写头接口 INVOICE_AMOUNT 用
+      V_LINE_AMOUNT_TOTAL  NUMBER;            -- 累计行金额，用于记录头行差异和判断是否生成接口行
       L_CCY_PRECISION      NUMBER;            -- 当前发票币种精度（FND_CURRENCIES.PRECISION）
       L_VALID_RT_COUNT     NUMBER;            -- 当前 HEC 行成功 INSERT 的接口行数
       L_QTY_INVOICED       NUMBER;            -- GET_RCV_INVOICE_QTY OUT：可开票净数量
@@ -2719,8 +2796,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_QTY_INVOICED_OUT   NUMBER;            -- 写入接口行的 QUANTITY_INVOICED（AMOUNT 分支为 NULL）
       L_UNIT_PRICE_OUT     NUMBER;            -- 写入接口行的 UNIT_PRICE（AMOUNT 分支为 NULL）
       L_AMOUNT_OUT         NUMBER;            -- 写入接口行的 AMOUNT
+      L_REMAIN_MATCH_QTY   NUMBER;            -- 当前 HEC PO 行剩余可匹配数量；为空表示 MATCH_QUANTITY 未传、不限制匹配总量
+      L_MATCH_QTY_OUT      NUMBER;            -- 当前接收事务实际匹配数量
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
       L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
+      L_LINE_VARIANCE_HOLD_COUNT  NUMBER := 0;-- 验证后未释放 LINE VARIANCE 挂起数量，用于识别头行金额不一致暂挂
+      L_AP_HEAD_AMOUNT            NUMBER;      -- 正式 AP 发票头金额，用于识别头行金额不一致暂挂
+      L_AP_LINE_AMOUNT_SUM        NUMBER;      -- 正式 AP 发票行合计，用于识别头行金额不一致暂挂
+      L_SKIPPED_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配未生成接口行的 HEC 行数
+      L_SUCCESS_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配成功生成接口行的 HEC 行数
+      L_SKIPPED_PO_LINE_MSG   VARCHAR2(4000); -- PO 跳过行摘要，便于日志和最终错误提示
+      L_CURRENT_SKIP_MSG      VARCHAR2(1000); -- 当前 PO 跳过行原因
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -2835,7 +2921,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 L.SEGMENT15,
                 -- V1.5 2026-05-19 echizen_hua: PO 接收匹配新增字段，行上同时存在 PO_NUMBER 与 ITEM_CODE 时走 PO 匹配路径
                 L.PO_NUMBER,
-                L.ITEM_CODE
+                L.ITEM_CODE,
+                L.MATCH_QUANTITY
            FROM CUX_REIMB_INVOICE_L L
           WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
 
@@ -2938,6 +3025,125 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
             P_PACKAGE_NAME => G_PKG_NAME);
       END CLEAR_LINE_VARIANCE_HOLD;
+
+      /*===============================================================
+        Program Name:   UPDATE_REIMB_LINE_STATUS
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   回写报销发票行处理状态
+        Parameters  :
+                     in     P_INVOICE_LINE_ID -- 报销发票行 ID
+                     in     P_PROCESS_STATUS  -- 行处理状态
+                     in     P_PROCESS_MSG     -- 行处理信息
+        Return      :   无
+        Description :   在当前事务中回写成功状态；主事务异常回滚时一并回滚，
+                        避免失败单据误保留成功行状态。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID IN NUMBER,
+                                         P_PROCESS_STATUS  IN VARCHAR2,
+                                         P_PROCESS_MSG     IN VARCHAR2) IS
+      BEGIN
+         -- 1. 回写当前发票行状态，成功状态随主事务提交，失败状态使用自治事务单独保留。
+         UPDATE CUX_REIMB_INVOICE_L L
+            SET L.PROCESS_STATUS    = P_PROCESS_STATUS,
+                L.PROCESS_MSG       = SUBSTRB(P_PROCESS_MSG, 1, 4000),
+                L.LAST_UPDATE_DATE  = SYSDATE,
+                L.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                L.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+          WHERE L.INVOICE_LINE_ID = P_INVOICE_LINE_ID;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => '回写报销发票行处理状态，INVOICE_LINE_ID=' ||
+                     P_INVOICE_LINE_ID || '，PROCESS_STATUS=' ||
+                     P_PROCESS_STATUS || '，更新行数=' || SQL%ROWCOUNT,
+            P_MODULE => 'UPDATE_REIMB_LINE_STATUS',
+            P_PACKAGE_NAME => G_PKG_NAME);
+      END UPDATE_REIMB_LINE_STATUS;
+
+      /*===============================================================
+        Program Name:   SAVE_REIMB_LINE_ERROR
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   独立保存报销发票行级处理错误
+        Parameters  :
+                     in     P_INVOICE_LINE_ID -- 报销发票行 ID
+                     in     P_PROCESS_MSG     -- 行级错误信息
+        Return      :   无
+        Description :   行级校验或接口写入失败后，主事务会 ROLLBACK；
+                        本过程使用自治事务保留 PROCESS_STATUS/PROCESS_MSG。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID IN NUMBER,
+                                      P_PROCESS_MSG     IN VARCHAR2) IS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         -- 1. 独立回写错误行，保证生成应付发票主流程回滚后仍能追溯行级失败原因。
+         UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID => P_INVOICE_LINE_ID,
+                                  P_PROCESS_STATUS  => G_STATUS_ERROR,
+                                  P_PROCESS_MSG     => P_PROCESS_MSG);
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '回写报销发票行错误失败，INVOICE_LINE_ID=' ||
+                        P_INVOICE_LINE_ID || '，错误：' || SQLCODE || SQLERRM,
+               P_MODULE => 'SAVE_REIMB_LINE_ERROR',
+               P_PACKAGE_NAME => G_PKG_NAME);
+      END SAVE_REIMB_LINE_ERROR;
+
+      /*===============================================================
+        Program Name:   SAVE_REIMB_LINES_ERROR
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   独立保存整张报销发票未成功行的错误
+        Parameters  :
+                     in     P_INVOICE_INTERFACE_ID -- 报销发票头接口 ID
+                     in     P_PROCESS_MSG          -- 行级错误信息
+        Return      :   无
+        Description :   当整张发票未生成任何 AP 接口行时，批量回写仍未完成的行；
+                        使用自治事务避免主流程回滚导致行级错误丢失。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE SAVE_REIMB_LINES_ERROR(P_INVOICE_INTERFACE_ID IN NUMBER,
+                                       P_PROCESS_MSG          IN VARCHAR2) IS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         -- 1. 仅回写未成功行，避免覆盖已确认生成 AP 接口行的 COMPLETE 状态。
+         UPDATE CUX_REIMB_INVOICE_L L
+            SET L.PROCESS_STATUS    = G_STATUS_ERROR,
+                L.PROCESS_MSG       = SUBSTRB(P_PROCESS_MSG, 1, 4000),
+                L.LAST_UPDATE_DATE  = SYSDATE,
+                L.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                L.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+          WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID
+            AND NVL(L.PROCESS_STATUS, G_STATUS_NEW) <> G_STATUS_COMPLETE;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => '批量回写报销发票行错误，INVOICE_INTERFACE_ID=' ||
+                     P_INVOICE_INTERFACE_ID || '，更新行数=' || SQL%ROWCOUNT,
+            P_MODULE => 'SAVE_REIMB_LINES_ERROR',
+            P_PACKAGE_NAME => G_PKG_NAME);
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '批量回写报销发票行错误失败，INVOICE_INTERFACE_ID=' ||
+                        P_INVOICE_INTERFACE_ID || '，错误：' || SQLCODE || SQLERRM,
+               P_MODULE => 'SAVE_REIMB_LINES_ERROR',
+               P_PACKAGE_NAME => G_PKG_NAME);
+      END SAVE_REIMB_LINES_ERROR;
    -- PROCESS_ONE_REIMB_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       RETCODE := '0';
@@ -3069,9 +3275,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             -- 执行当前业务步骤，后续根据返回结果继续处理。
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            /**
+             * @Description
+                v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+             * @Author echizen_hua
+             * @Date 2026-05-26
+             **/
             -- 4.1 已导入续跑时也刷新头金额，避免历史旧金额影响本次验证和后续处理。
-            REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                       P_ACTION_DESC => '已导入应付发票续跑验证前');
+            -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+            --                            P_ACTION_DESC => '已导入应付发票续跑验证前');
 
             -- 4.2 续跑验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
@@ -3206,17 +3418,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             RAISE ERROR1_EXP;
          END IF;
 
-         -- 8. 校验发票头金额必须等于行金额汇总，防止 AP 接口生成头行不平。
+         -- 8. 记录发票头金额与 HEC 行金额汇总差异；AP 头金额后续保留 HEC 传入头金额。
          SELECT SUM(NVL(L.ENTERED_AMOUNT, 0))
            INTO V_AMOUNT_SUM
            FROM CUX_REIMB_INVOICE_L L
           WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
 
          IF V_AMOUNT_SUM != R_INVOICES_H.ENTERED_AMOUNT THEN
-            V_RETCODE    := G_STATUS_ERROR;
-            V_ERROR_CODE := '1015';
-            V_ERROR_MSG  := '发票头金额与行汇总金额不相等.';
-            RAISE ERROR1_EXP;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '生成应付发票不再按 HEC 传入头行金额差异阻断，' ||
+                        'INVOICE_INTERFACE_ID=' || R_INVOICES_H.INVOICE_INTERFACE_ID ||
+                        '，头金额=' || TO_CHAR(R_INVOICES_H.ENTERED_AMOUNT) ||
+                        '，行汇总金额=' || TO_CHAR(V_AMOUNT_SUM) ||
+                        '，差额=' || TO_CHAR(V_AMOUNT_SUM - NVL(R_INVOICES_H.ENTERED_AMOUNT, 0)),
+               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+               P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
          -- 9. 处理外币汇率信息：本位币不传汇率，外币按 HEC 汇率类型转换为 AP 标准值。
@@ -3366,17 +3582,47 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          FOR R_INVOICES_L IN C_INVOICES_L(R_INVOICES_H.INVOICE_INTERFACE_ID) LOOP
 
             -- V1.5 2026-05-19 echizen_hua: PO 接收匹配路径分支判断
-            -- 当行上 PO_NUMBER 与 ITEM_CODE 同时不为空时走 PO 接收匹配，
+            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER 与可选 ITEM_CODE 走 PO 接收匹配；
+            -- PO_NUMBER、ITEM_CODE、MATCH_QUANTITY 均为空且头上接收日期范围完整时，按接收日期范围匹配全部可开票接收记录，
             -- 一条 HEC 行可能展开为多条 AP 接口行（按命中 RCV_TRANSACTIONS 数量）；
-            -- 否则保持原费用报销路径不变。
+            -- MATCH_QUANTITY 为空时匹配全部可开票接收记录，有正数时作为匹配数量上限；
+            -- ITEM_CODE 为空且 MATCH_QUANTITY 为空时，按 PO 号匹配接收日期范围内全部可开票接收记录；
+            -- 采购匹配信息不完整或无可匹配接收时仅跳过当前 PO 行并打印日志，后续统一判断是否允许生成发票。
             IF R_INVOICES_L.PO_NUMBER IS NOT NULL
-               AND R_INVOICES_L.ITEM_CODE IS NOT NULL THEN
+               OR (R_INVOICES_L.PO_NUMBER IS NULL AND R_INVOICES_L.ITEM_CODE IS NULL
+                   AND R_INVOICES_L.MATCH_QUANTITY IS NULL
+                   AND R_INVOICES_H.RECEIVE_START_DATE IS NOT NULL
+                   AND R_INVOICES_H.RECEIVE_END_DATE IS NOT NULL) THEN
+               IF R_INVOICES_L.MATCH_QUANTITY <= 0
+                  OR (R_INVOICES_L.ITEM_CODE IS NULL AND R_INVOICES_L.MATCH_QUANTITY IS NOT NULL) THEN
+                  L_CURRENT_SKIP_MSG := SUBSTRB('PO 匹配信息不完整，行号=' ||
+                                        R_INVOICES_L.LINE_NUMBER ||
+                                        '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                        '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY, 1, 1000);
+                  L_SKIPPED_PO_LINE_COUNT := L_SKIPPED_PO_LINE_COUNT + 1;
+                  L_SKIPPED_PO_LINE_MSG := SUBSTRB(L_SKIPPED_PO_LINE_MSG || CASE
+                                                  WHEN L_SKIPPED_PO_LINE_MSG IS NULL THEN NULL
+                                                  ELSE '；'
+                                               END || L_CURRENT_SKIP_MSG, 1, 4000);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => L_CURRENT_SKIP_MSG);
+                  CONTINUE;
+               END IF;
 
                -- ===== 12.A PO 接收匹配路径 =====
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                   P_MSG => '行 ' || R_INVOICES_L.LINE_NUMBER ||
-                           ' 走 PO 匹配路径，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                           '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE,
+                           ' 走 PO 接收匹配路径，PO_NUMBER=' || NVL(R_INVOICES_L.PO_NUMBER, '未传') ||
+                           '，ITEM_CODE=' || NVL(R_INVOICES_L.ITEM_CODE, '未传') ||
+                           '，MATCH_QUANTITY=' || NVL(TO_CHAR(R_INVOICES_L.MATCH_QUANTITY), '未限制'),
                   P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                   P_PACKAGE_NAME => G_PKG_NAME);
 
@@ -3400,28 +3646,62 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '1041';
                   V_ERROR_MSG  := SUBSTRB('查询 PO 接收事务失败，行号=' ||
                                   R_INVOICES_L.LINE_NUMBER || '：' || X_RETURN_MSG, 1, 1000);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => V_ERROR_MSG);
                   RAISE ERROR1_EXP;
                END IF;
 
-               -- 1042：未找到候选接收事务（PO/物料/接收日期/OU/供应商/币种组合不匹配）
+               -- 12.A.1.1 未找到候选接收事务时仅跳过当前 PO 行。
+               --         多行 PO 单据只要后续存在成功生成接口行的记录，即允许继续生成发票。
                IF L_RECEIPT_LINES.COUNT = 0 THEN
-                  V_RETCODE    := G_STATUS_ERROR;
-                  V_ERROR_CODE := '1042';
-                  V_ERROR_MSG  := SUBSTRB('未找到可开票接收事务，行号=' ||
-                                  R_INVOICES_L.LINE_NUMBER ||
-                                  '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                                  '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
-                                  '，接收日期范围=' ||
-                                  TO_CHAR(R_INVOICES_H.RECEIVE_START_DATE, 'YYYY-MM-DD') ||
-                                  '~' ||
-                                  TO_CHAR(R_INVOICES_H.RECEIVE_END_DATE, 'YYYY-MM-DD'), 1, 1000);
-                  RAISE ERROR1_EXP;
+                  L_CURRENT_SKIP_MSG := SUBSTRB('未匹配到可开票接收事务，行号=' ||
+                                        R_INVOICES_L.LINE_NUMBER ||
+                                        '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                        '，接收日期范围=' ||
+                                        TO_CHAR(R_INVOICES_H.RECEIVE_START_DATE, 'YYYY-MM-DD') ||
+                                        '~' ||
+                                        TO_CHAR(R_INVOICES_H.RECEIVE_END_DATE, 'YYYY-MM-DD'), 1, 1000);
+                  L_SKIPPED_PO_LINE_COUNT := L_SKIPPED_PO_LINE_COUNT + 1;
+                  L_SKIPPED_PO_LINE_MSG := SUBSTRB(L_SKIPPED_PO_LINE_MSG || CASE
+                                                  WHEN L_SKIPPED_PO_LINE_MSG IS NULL THEN NULL
+                                                  ELSE '；'
+                                               END || L_CURRENT_SKIP_MSG, 1, 4000);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => L_CURRENT_SKIP_MSG);
+                  CONTINUE;
                END IF;
 
                -- 12.A.2 遍历候选事务，按 MATCHING_BASIS 分支算 QTY/UNIT_PRICE/AMOUNT，
                --        可开票数量/金额 <= 0 的事务跳过，其余生成 AP 接口行。
+               --        MATCH_QUANTITY 为空时不设置剩余数量上限，匹配全部可开票接收事务。
                L_VALID_RT_COUNT := 0;
+               L_REMAIN_MATCH_QTY := CASE
+                                        WHEN R_INVOICES_L.MATCH_QUANTITY > 0 THEN R_INVOICES_L.MATCH_QUANTITY
+                                        ELSE NULL
+                                      END;
                FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
+                  -- 12.A.2.0 当前 HEC 行匹配数量已用完时，停止继续匹配后续接收事务。
+                  IF L_REMAIN_MATCH_QTY IS NOT NULL
+                     AND L_REMAIN_MATCH_QTY <= 0 THEN
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => 'HEC PO 行匹配数量已用完，停止继续匹配接收事务，行号=' ||
+                                 R_INVOICES_L.LINE_NUMBER ||
+                                 '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                 '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                 '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY,
+                        P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                        P_PACKAGE_NAME => G_PKG_NAME);
+                     EXIT;
+                  END IF;
+
                   -- 12.A.2.1 调标准 API 取可开票净数量（含 OU 上下文切换 + 还原）
                   GET_RCV_INVOICE_QTY(
                      P_ORG_ID                => P_ORG_ID,
@@ -3450,7 +3730,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         CONTINUE;
                      END IF;
                   ELSE
-                     -- QUANTITY 匹配：按可开票数量 × PO 单价计算
+                     -- QUANTITY 匹配：MATCH_QUANTITY 为空时匹配全部可开票数量；有值时按剩余数量截断，防止超额匹配。
                      IF NVL(L_QTY_INVOICED, 0) <= 0 THEN
                         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                            P_MSG => '跳过 QTY 已全部开票事务，RT_ID=' ||
@@ -3460,10 +3740,37 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                            P_PACKAGE_NAME => G_PKG_NAME);
                         CONTINUE;
                      END IF;
-                     L_QTY_INVOICED_OUT := L_QTY_INVOICED;
+                     L_MATCH_QTY_OUT := CASE
+                                           WHEN L_REMAIN_MATCH_QTY IS NULL THEN L_QTY_INVOICED
+                                           ELSE LEAST(L_QTY_INVOICED, L_REMAIN_MATCH_QTY)
+                                        END;
+                     IF NVL(L_MATCH_QTY_OUT, 0) <= 0 THEN
+                        CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                           P_MSG => '跳过 QTY 匹配数量为 0 的事务，RT_ID=' ||
+                                    L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                    '，QTY_INVOICED=' || L_QTY_INVOICED ||
+                                    '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
+                           P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                           P_PACKAGE_NAME => G_PKG_NAME);
+                        CONTINUE;
+                     END IF;
+                     L_QTY_INVOICED_OUT := L_MATCH_QTY_OUT;
                      L_UNIT_PRICE_OUT   := L_RECEIPT_LINES(I).UNIT_PRICE;
-                     L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED * L_RECEIPT_LINES(I).UNIT_PRICE,
+                     L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED_OUT * L_RECEIPT_LINES(I).UNIT_PRICE,
                                                  L_CCY_PRECISION);
+                     IF L_REMAIN_MATCH_QTY IS NOT NULL THEN
+                        L_REMAIN_MATCH_QTY := L_REMAIN_MATCH_QTY - L_QTY_INVOICED_OUT;
+                     END IF;
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => 'PO 接收事务匹配数量确认，RT_ID=' ||
+                                 L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，可开票数量=' || L_QTY_INVOICED ||
+                                 '，本次匹配数量=' || L_QTY_INVOICED_OUT ||
+                                 '，剩余 MATCH_QUANTITY=' || NVL(TO_CHAR(L_REMAIN_MATCH_QTY), '未限制') ||
+                                 '，单价=' || L_UNIT_PRICE_OUT ||
+                                 '，金额=' || L_AMOUNT_OUT,
+                        P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                        P_PACKAGE_NAME => G_PKG_NAME);
                   END IF;
 
                   -- 12.A.2.3 写入 AP 发票行开放接口（MATCH_OPTION='R'）。
@@ -3545,22 +3852,42 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         V_ERROR_MSG  := '在写入PO匹配行到AP_INVOICE_LINES_INTERFACE时出错，RT_ID=' ||
                                         L_RECEIPT_LINES(I).RCV_TRANSACTION_ID || '，' ||
                                         SQLCODE || SQLERRM;
+                        SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                              P_PROCESS_MSG     => V_ERROR_MSG);
                         RAISE ERROR1_EXP;
                   END;
 
                   V_LINE_AMOUNT_TOTAL := V_LINE_AMOUNT_TOTAL + L_AMOUNT_OUT;
                END LOOP;
 
-               -- 1043：所有候选接收事务均已全部开票（可开票数量/金额都 <= 0）
+               -- 12.A.3 候选接收事务均不可开票时仅跳过当前 PO 行，等待其它行继续生成。
                IF L_VALID_RT_COUNT = 0 THEN
-                  V_RETCODE    := G_STATUS_ERROR;
-                  V_ERROR_CODE := '1043';
-                  V_ERROR_MSG  := SUBSTRB('所有候选接收事务均已全部开票，行号=' ||
-                                  R_INVOICES_L.LINE_NUMBER ||
-                                  '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                                  '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE, 1, 1000);
-                  RAISE ERROR1_EXP;
+                  L_CURRENT_SKIP_MSG := SUBSTRB('候选接收事务均已全部开票或无可开票数量金额，行号=' ||
+                                        R_INVOICES_L.LINE_NUMBER ||
+                                        '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE, 1, 1000);
+                  L_SKIPPED_PO_LINE_COUNT := L_SKIPPED_PO_LINE_COUNT + 1;
+                  L_SKIPPED_PO_LINE_MSG := SUBSTRB(L_SKIPPED_PO_LINE_MSG || CASE
+                                                  WHEN L_SKIPPED_PO_LINE_MSG IS NULL THEN NULL
+                                                  ELSE '；'
+                                               END || L_CURRENT_SKIP_MSG, 1, 4000);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => L_CURRENT_SKIP_MSG);
+                  CONTINUE;
                END IF;
+
+               L_SUCCESS_PO_LINE_COUNT := L_SUCCESS_PO_LINE_COUNT + 1;
+               UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_STATUS  => G_STATUS_COMPLETE,
+                                        P_PROCESS_MSG     => 'PO 匹配行已生成 AP 接口行，生成接口行数=' ||
+                                                             L_VALID_RT_COUNT);
 
             ELSE
                -- ===== 12.B 原有费用报销路径（保持业务逻辑不变）=====
@@ -3577,6 +3904,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                      V_ERROR_CODE := '1017';
                      V_ERROR_MSG  := R_INVOICES_L.INVOICE_LINE_ID ||
                                      '发票接口行组合科目段失败，错误：' || SQLERRM;
+                     SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                           P_PROCESS_MSG     => V_ERROR_MSG);
                      RAISE ERROR1_EXP;
                END;
 
@@ -3592,6 +3921,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '1029';
                   V_ERROR_MSG  := FND_MESSAGE.GET || '|' || V_CHART_OF_ACCOUNTS_ID ||
                                   '|' || V_ACCOUNT_VALUE || '|系统生成帐户组合错误.';
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => V_ERROR_MSG);
                   RAISE ERROR1_EXP;
                END IF;
 
@@ -3653,16 +3984,71 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                      V_ERROR_CODE := '1030';
                      V_ERROR_MSG  := '在写入记录到AP_INVOICE_LINES_INTERFACE中时出错.' ||
                                      SQLCODE || SQLERRM;
+                     SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                           P_PROCESS_MSG     => V_ERROR_MSG);
                      RAISE ERROR1_EXP;
                END;
 
                V_LINE_AMOUNT_TOTAL := V_LINE_AMOUNT_TOTAL + NVL(R_INVOICES_L.ENTERED_AMOUNT, 0);
+               UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_STATUS  => G_STATUS_COMPLETE,
+                                        P_PROCESS_MSG     => '费用行已生成 AP 接口行，AP接口行号=' ||
+                                                             V_LINE_NO);
             END IF;
-         END LOOP;
+          END LOOP;
 
-         -- V1.5 2026-05-19 echizen_hua: 头循环结束后差额信息日志（方案 A：不报错）
-         -- 当 PO 匹配路径动态计算金额与 HEC 传入头金额不一致时，仅记录日志，
-         -- 不阻塞流程；上线后头一周观察日志关键字以决定是否切换方案 B。
+          -- 12.1 若全部 HEC 行均未生成 AP 接口行，则禁止写入空发票头。
+          IF V_LINE_NO = 0 THEN
+             V_RETCODE    := G_STATUS_ERROR;
+             V_ERROR_CODE := '1042';
+             V_ERROR_MSG  := SUBSTRB('所有发票行均未生成 AP 接口行，无法生成应付发票。未匹配 PO 行数=' ||
+                             L_SKIPPED_PO_LINE_COUNT ||
+                             '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
+                             '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
+                             1,
+                             1000);
+             SAVE_REIMB_LINES_ERROR(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                                    P_PROCESS_MSG          => V_ERROR_MSG);
+             RAISE ERROR1_EXP;
+          END IF;
+
+          -- 12.2 若所有 PO 行均未生成接口行，则禁止继续写入发票头。
+          --      避免 PO 全失败时被非 PO 费用行误放行。
+          IF L_SKIPPED_PO_LINE_COUNT > 0 AND L_SUCCESS_PO_LINE_COUNT = 0 THEN
+             V_RETCODE    := G_STATUS_ERROR;
+             V_ERROR_CODE := '1042';
+             V_ERROR_MSG  := SUBSTRB('所有 PO 行均未成功匹配接收并生成 AP 接口行，无法生成应付发票。未匹配 PO 行数=' ||
+                             L_SKIPPED_PO_LINE_COUNT ||
+                             '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
+                             '，已生成接口行数=' || V_LINE_NO ||
+                             '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
+                             1,
+                             1000);
+             RAISE ERROR1_EXP;
+          END IF;
+
+          -- 12.3 存在 PO 行被跳过但已有其它 PO 行生成接口时，仅打印汇总日志并继续生成发票。
+          IF L_SKIPPED_PO_LINE_COUNT > 0 THEN
+             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                P_MSG => '部分 PO 行未匹配接收事务，已跳过并继续生成发票，' ||
+                         'INVOICE_INTERFACE_ID=' || R_INVOICES_H.INVOICE_INTERFACE_ID ||
+                         '，跳过行数=' || L_SKIPPED_PO_LINE_COUNT ||
+                         '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
+                         '，已生成接口行数=' || V_LINE_NO ||
+                         '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
+                P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                P_PACKAGE_NAME => G_PKG_NAME);
+             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                P_MSG => '部分 PO 行未匹配接收事务，已跳过并继续生成发票，跳过行数=' ||
+                         L_SKIPPED_PO_LINE_COUNT ||
+                         '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT ||
+                         '，已生成接口行数=' || V_LINE_NO,
+                P_PACKAGE_NAME => G_PKG_NAME);
+          END IF;
+
+          -- V1.5 2026-05-19 echizen_hua: 头循环结束后差额信息日志（方案 A：不报错）
+         -- 当 PO 匹配路径动态计算金额与 HEC 传入头金额不一致时，仅记录日志；
+         -- AP 头金额保留 HEC 传入金额，由 AP 验证产生头行金额不一致暂挂。
          IF V_LINE_AMOUNT_TOTAL <> NVL(R_INVOICES_H.ENTERED_AMOUNT, 0) THEN
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                P_MSG => 'PO 匹配后行金额合计与 HEC 传入金额不一致，' ||
@@ -3734,10 +4120,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 V_VENDOR_NAME,
                 L_VENDOR_SITE_ID,
                 V_VENDOR_SITE_CODE,
-                -- V1.5 2026-05-19 echizen_hua: PO 匹配路径下行金额按接收数量×单价计算，
-                -- AP 头 INVOICE_AMOUNT 必须等于行金额合计；这里改为 V_LINE_AMOUNT_TOTAL，
-                -- 与 HEC 传入的 R_INVOICES_H.ENTERED_AMOUNT 可能不一致（差异在头循环结束时已写日志）。
-                V_LINE_AMOUNT_TOTAL,
+                -- V2.0 2026-06-16 echizen_hua: AP 头金额保留 HEC 传入头金额，
+                -- 行金额按实际 PO 可匹配数量生成；差异交由 AP 验证产生头行金额不一致暂挂。
+                R_INVOICES_H.ENTERED_AMOUNT,
                 R_INVOICES_H.ENTERED_CURRENCY_CODE,
                 V_EXCHANGE_RATE,
                 V_EXCHANGE_RATE_TYPE,
@@ -3801,7 +4186,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                      P_BATCH_ERROR_FLAG     => V_BATCH_ERROR_FLAG,
                                                                      P_INVOICES_FETCHED     => V_INVOICES_FETCHED,
                                                                      P_INVOICES_CREATED     => V_INVOICES_CREATED,
-                                                                     P_TOTAL_INVOICE_AMOUNT => R_INVOICES_H.ENTERED_AMOUNT,
+                                                                      -- 13.1 AP 导入总金额与接口头 INVOICE_AMOUNT 保持一致，使用 HEC 传入头金额。
+                                                                      P_TOTAL_INVOICE_AMOUNT => R_INVOICES_H.ENTERED_AMOUNT,
                                                                      P_PRINT_BATCH          => V_PRINT_BATCH,
                                                                      P_CALLING_SEQUENCE     => NULL);
 
@@ -3847,9 +4233,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     '，BATCH_ID=' || NVL(TO_CHAR(V_AP_BATCH_ID), 'NULL') ||
                     '，ORG_ID=' || P_ORG_ID, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            /**
+             * @Description
+                v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+             * @Author echizen_hua
+             * @Date 2026-05-26
+             **/
             -- 14.1 标准发票生成成功后自动计税可能已生成税行，按正式 AP 行金额刷新头金额。
-            REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                       P_ACTION_DESC => '应付发票导入回查成功后');
+            -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+            --                            P_ACTION_DESC => '应付发票导入回查成功后');
 
             -- 14.2 验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
@@ -3923,9 +4315,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                  P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
                                  P_CALLING_SEQUENCE   => NULL);
 
+         /**
+          * @Description
+             v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+          * @Author echizen_hua
+          * @Date 2026-05-26
+          **/
          -- 16.1 发票验证后如税额再次调整，按 AP 行金额二次刷新头金额。
-         REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                    P_ACTION_DESC => '应付发票验证后');
+         -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+         --                            P_ACTION_DESC => '应付发票验证后');
 
          -- 16.2 AP 验证可能在头金额刷新前产生 LINE VARIANCE；清理过期挂起后重新验证一次。
          IF NOT (V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED') THEN
@@ -3956,8 +4354,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                        P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
                                        P_CALLING_SEQUENCE   => NULL);
 
-               REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-                                          P_ACTION_DESC => '应付发票二次验证后');
+               /**
+                * @Description
+                   v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
+                * @Author echizen_hua
+                * @Date 2026-05-26
+                **/
+               -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
+               --                            P_ACTION_DESC => '应付发票二次验证后');
             END IF;
          END IF;
 
@@ -3965,17 +4369,64 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票验证成功.', P_PACKAGE_NAME => G_PKG_NAME);
          ELSE
             V_RETCODE    := G_STATUS_VALIDATE_FAILED;
-            V_ERROR_CODE := 'VALIDATE_FAILED';
-            V_ERROR_MSG  := '应付发票已生成但验证失败，AP发票ID=' || V_AP_INVOICE_ID ||
-                            '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
-                            '，HOLDS_COUNT=' || V_HOLDS_COUNT;
+            -- 16.3 识别“头行金额不一致且暂挂”场景：发票已生成，但保留 VALIDATE_FAILED 阶段状态供后续人工处理。
+            BEGIN
+               SELECT NVL(AIA.INVOICE_AMOUNT, 0),
+                      (SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
+                         FROM AP_INVOICE_LINES_ALL AIL
+                        WHERE AIL.INVOICE_ID = AIA.INVOICE_ID),
+                      (SELECT COUNT(1)
+                         FROM AP_HOLDS_ALL AHA
+                        WHERE AHA.INVOICE_ID = AIA.INVOICE_ID
+                          AND AHA.HOLD_LOOKUP_CODE = 'LINE VARIANCE'
+                          AND AHA.RELEASE_LOOKUP_CODE IS NULL)
+                 INTO L_AP_HEAD_AMOUNT,
+                      L_AP_LINE_AMOUNT_SUM,
+                      L_LINE_VARIANCE_HOLD_COUNT
+                 FROM AP_INVOICES_ALL AIA
+                WHERE AIA.INVOICE_ID = V_AP_INVOICE_ID;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_AP_HEAD_AMOUNT           := NULL;
+                  L_AP_LINE_AMOUNT_SUM       := NULL;
+                  L_LINE_VARIANCE_HOLD_COUNT := 0;
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '识别头行金额不一致暂挂失败，回退通用验证失败消息，INVOICE_ID=' ||
+                              V_AP_INVOICE_ID || '，错误：' || SQLCODE || SQLERRM,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+            END;
+
+            IF L_LINE_VARIANCE_HOLD_COUNT > 0
+               AND NVL(L_AP_HEAD_AMOUNT, 0) <> NVL(L_AP_LINE_AMOUNT_SUM, 0) THEN
+               V_ERROR_CODE := 'HEAD_LINE_MISMATCH_HOLD';
+               V_ERROR_MSG  := '应付发票头行金额不一致，发票已生成并暂挂，AP发票ID=' || V_AP_INVOICE_ID ||
+                               '，头金额=' || TO_CHAR(L_AP_HEAD_AMOUNT) ||
+                               '，行合计=' || TO_CHAR(L_AP_LINE_AMOUNT_SUM) ||
+                               '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
+                               '，HOLDS_COUNT=' || V_HOLDS_COUNT;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '识别到头行金额不一致暂挂，INVOICE_ID=' || V_AP_INVOICE_ID ||
+                           '，头金额=' || TO_CHAR(L_AP_HEAD_AMOUNT) ||
+                           '，行合计=' || TO_CHAR(L_AP_LINE_AMOUNT_SUM) ||
+                           '，LINE_VARIANCE_HOLDS=' || L_LINE_VARIANCE_HOLD_COUNT,
+                  P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
+            ELSE
+               V_ERROR_CODE := 'VALIDATE_FAILED';
+               V_ERROR_MSG  := '应付发票已生成但验证失败，AP发票ID=' || V_AP_INVOICE_ID ||
+                               '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
+                               '，HOLDS_COUNT=' || V_HOLDS_COUNT;
+            END IF;
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_VALIDATE_FAILED,
                                   P_RETURN_CODE          => V_ERROR_CODE,
                                   P_RETURN_MES           => V_ERROR_MSG,
                                   P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
                                   P_DO_COMMIT            => 'Y');
-            RAISE ERROR1_EXP;
+            RETCODE := '2';
+            ERRBUF  := V_ERROR_MSG;
+            RETURN;
          END IF;
 
           -- 17. HEC 报销发票需要生成付款计划，其他代理来源按原逻辑不创建付款计划。
@@ -4483,6 +4934,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_LOCK_MSG    VARCHAR2(4000);
       L_LOCK_COUNT  NUMBER := 0;
       L_LOCK_REQUEST_ID NUMBER;
+      L_EFFECTIVE_BATCH_NAME VARCHAR2(50);
 
       -- 主处理只读取本请求已锁定、且公司编码能映射到 EBS OU 的预付款发票头。
       -- H.ORG_ID 是 SHORT_CODE；HOU.ORGANIZATION_ID 才是 AP 接口和职责初始化需要的 ORG_ID。
@@ -4566,8 +5018,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       FOR R_PREPAY_INVOICE IN C_PREPAY_INVOICE LOOP
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
 
-         -- 3.1 未导入状态 AP 导入批名为标准接口必需参数；已导入状态可直接继续验证。
+         -- 3.1 AP 导入批名优先使用参数；参数为空时沿用原 EMS 预付款程序口径自动生成批名。
+         L_EFFECTIVE_BATCH_NAME := NVL(P_BATCH_NAME,
+                                       TO_CHAR(SYSDATE, 'YYYYMM') ||
+                                       TO_CHAR(R_PREPAY_INVOICE.COMPANY_CODE) ||
+                                       R_PREPAY_INVOICE.ATTRIBUTE15);
+
+         -- 3.2 未导入状态仍需要有效 AP 导入批名；为空时直接拦截，避免标准导入收到空批名。
          IF P_BATCH_NAME IS NULL AND
+            L_EFFECTIVE_BATCH_NAME IS NULL AND
             R_PREPAY_INVOICE.INT_STATUS NOT IN
             (G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED) THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
@@ -4582,7 +5041,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_DO_COMMIT        => 'Y');
          -- 处理上一个条件未命中的替代分支，保持不同业务状态的处理口径一致。
          ELSE
-            -- 3.2 按当前预付款单据公司编码映射出的 OU 初始化 AP 职责上下文。
+            IF P_BATCH_NAME IS NULL THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '预付款发票批名为空，使用自动批名，CHECK_REQUEST_NUMBER=' ||
+                       R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER || '，BATCH_NAME=' ||
+                       L_EFFECTIVE_BATCH_NAME, P_MODULE => 'PROCESS_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
+            END IF;
+
+            -- 3.3 按当前预付款单据公司编码映射出的 OU 初始化 AP 职责上下文。
             INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_PREPAY_INVOICE.ORG_ID,
                                  X_RETURN_STATUS => L_INIT_STATUS,
                                  X_MSG_DATA      => L_INIT_MSG);
@@ -4603,7 +5068,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_DO_COMMIT        => 'Y');
             -- 处理上一个条件未命中的替代分支，保持不同业务状态的处理口径一致。
             ELSE
-               -- 3.3 职责初始化成功后进入原单张预付款发票生成和验证主逻辑。
+               -- 3.4 职责初始化成功后进入原单张预付款发票生成和验证主逻辑。
                V_ERROR_MSG := '开始导入预付款发票:' ||
                               R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
@@ -4612,7 +5077,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           ERRBUF             => V_ERROR_MSG,
                                           P_ORG_ID           => R_PREPAY_INVOICE.ORG_ID,
                                           P_CHECK_REQUEST_ID => R_PREPAY_INVOICE.CHECK_REQUEST_ID,
-                                          P_BATCH_NAME       => P_BATCH_NAME,
+                                          P_BATCH_NAME       => L_EFFECTIVE_BATCH_NAME,
                                           P_LOCK_REQUEST_ID  => L_LOCK_REQUEST_ID);
 
                -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
@@ -4731,8 +5196,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND H.SOURCE = G_DOC_SOURCE
             AND H.INT_STATUS IN
                 (G_STATUS_NEW, G_STATUS_ERROR, G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED)
-            -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
-            AND ((P_GROUP_ID IS NULL AND H.GROUP_ID IS NOT NULL) OR H.GROUP_ID = P_GROUP_ID)
+            -- V1.7 2026-05-25 echizen_hua: GROUP_ID 改为可不传；参数为空时不再排除 H.GROUP_ID 为空的应付发票。
+            AND (P_GROUP_ID IS NULL OR H.GROUP_ID = P_GROUP_ID)
             -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
             AND ((P_INVOICE_NUM IS NULL AND H.INVOICE_NUM IS NOT NULL) OR H.INVOICE_NUM = P_INVOICE_NUM)
             AND NVL(H.OBJECT_VERSION_NUMBER, 1) <> 2
@@ -4883,6 +5348,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_INIT_STATUS VARCHAR2(1);
       L_INIT_MSG    VARCHAR2(4000);
       L_LOCK_REQUEST_ID NUMBER;
+      L_EFFECTIVE_BATCH_NAME VARCHAR2(50);
+      L_DEBUG_FLAG VARCHAR2(1);
 
       -- 主处理只读取本请求已锁定、且公司编码能映射到 EBS OU 的发票头。
       -- H.ORG_ID 是 SHORT_CODE；HOU.ORGANIZATION_ID 才是 AP 接口和职责初始化需要的 ORG_ID。
@@ -4903,8 +5370,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 (G_STATUS_NEW, G_STATUS_ERROR, G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED)
             AND H.OBJECT_VERSION_NUMBER = 2
             AND H.REQUEST_ID = L_LOCK_REQUEST_ID
-            -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
-            AND ((P_GROUP_ID IS NULL AND H.GROUP_ID IS NOT NULL) OR H.GROUP_ID = P_GROUP_ID)
+            -- V1.7 2026-05-25 echizen_hua: GROUP_ID 改为可不传；参数为空时不再排除 H.GROUP_ID 为空的应付发票。
+            AND (P_GROUP_ID IS NULL OR H.GROUP_ID = P_GROUP_ID)
             -- V1.4 2026-05-10 echizen_hua: 可空参数过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
             AND ((P_INVOICE_NUM IS NULL AND H.INVOICE_NUM IS NOT NULL) OR H.INVOICE_NUM = P_INVOICE_NUM)
           ORDER BY H.ORG_ID,
@@ -4941,8 +5408,46 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       END IF;
 
       L_LOCK_REQUEST_ID := GET_REIMB_LOCK_REQUEST_ID;
+      L_DEBUG_FLAG := CASE
+                         WHEN UPPER(NVL(FND_PROFILE.VALUE('CUX_HEC_PROCESS_DEBUG'), 'N')) = 'Y' THEN
+                          'Y'
+                         ELSE
+                          'N'
+                      END;
 
-      -- 2. 先锁定当前请求可处理的 NEW 数据，后续主游标只读取本请求 REQUEST_ID 锁定的数据。
+      -- 2. 按调试开关输出请求参数；默认精简日志，调试开启时输出完整参数块。
+      IF L_DEBUG_FLAG = 'Y' THEN
+         BEGIN
+            SELECT NAME
+              INTO L_OU_NAME
+              FROM HR_OPERATING_UNITS HOU
+             -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
+             WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = P_COMPANY_CODE;
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_OU_NAME := NULL;
+         END;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数如下', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求ID：' || TO_CHAR(L_LOCK_REQUEST_ID), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '批名：' || NVL(P_BATCH_NAME, '空'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '公司编码：' || NVL(TO_CHAR(P_COMPANY_CODE), '全部'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '业务实体：' || NVL(L_OU_NAME, '按单据公司编码自动匹配'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'HEC来源：' || G_DOC_SOURCE, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'GROUP_ID：' || NVL(P_GROUP_ID, '空'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票号码：' || NVL(P_INVOICE_NUM, '全部'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
+      ELSE
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数摘要：REQUEST_ID=' || TO_CHAR(L_LOCK_REQUEST_ID) ||
+                                                      '，公司编码=' || NVL(TO_CHAR(P_COMPANY_CODE), '全部') ||
+                                                      '，批名=' || NVL(P_BATCH_NAME, '空') ||
+                                                      '，GROUP_ID=' || NVL(P_GROUP_ID, '空') ||
+                                                      '，发票号码=' || NVL(P_INVOICE_NUM, '全部') ||
+                                                      '，DEBUG=N', P_PACKAGE_NAME => G_PKG_NAME);
+      END IF;
+
+      -- 3. 先锁定当前请求可处理的 NEW 数据，后续主游标只读取本请求 REQUEST_ID 锁定的数据。
       FREEZE_REIMB_INVOICE_DATA(X_RETURN_STATUS => L_LOCK_STATUS,
                                 X_MSG_DATA      => L_LOCK_MSG,
                                 X_LOCK_COUNT    => L_LOCK_COUNT,
@@ -4960,39 +5465,60 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          RETURN;
       END IF;
 
-      -- 3. 遍历本请求锁定的发票头，游标已按公司编码排序；每张发票按自身 OU 初始化职责。
+      -- 4. 遍历本请求锁定的发票头，游标已按公司编码排序；每张发票按自身 OU 初始化职责。
       FOR R_REIMB_INVOICE IN C_REIMB_INVOICE LOOP
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
+         V_RETCODE   := '0';
 
-         -- 3.1 未导入状态 AP 导入批名为标准接口必需参数；已导入状态可直接继续验证。
-         IF R_REIMB_INVOICE.BATCH_NAME IS NULL AND P_BATCH_NAME IS NULL AND
-            R_REIMB_INVOICE.INT_STATUS NOT IN
-            (G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED) THEN
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票批名为空，跳过发票:' || R_REIMB_INVOICE.INVOICE_NUM, P_PACKAGE_NAME => G_PKG_NAME);
-            RELEASE_REIMB_INVOICE_LOCK(P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
-                                        P_RELEASE_MSG          => '发票批名为空，释放锁定，待补充批名后重新处理');
+         -- 4.1 批量处理时按调试开关输出单据边界；默认只保留单据摘要。
+         IF L_DEBUG_FLAG = 'Y' THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '============================================================', P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始处理第 ' || TO_CHAR(L_TOTAL_CNT) || ' 张应付发票', P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'INVOICE_INTERFACE_ID=' || TO_CHAR(R_REIMB_INVOICE.INVOICE_INTERFACE_ID), P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM, P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'COMPANY_CODE=' || TO_CHAR(R_REIMB_INVOICE.COMPANY_CODE), P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'ORG_ID=' || TO_CHAR(R_REIMB_INVOICE.ORG_ID), P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '============================================================', P_PACKAGE_NAME => G_PKG_NAME);
          ELSE
-            -- 3.2 按单据公司编码映射出的 OU 初始化 AP 职责，避免跨公司批量处理时上下文错用。
-            INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_REIMB_INVOICE.ORG_ID,
-                                 X_RETURN_STATUS => L_INIT_STATUS,
-                                 X_MSG_DATA      => L_INIT_MSG);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '处理应付发票：第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                         '张，INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM,
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+         END IF;
 
-            IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-               L_ERROR_CNT := L_ERROR_CNT + 1;
-               V_ERROR_MSG := '发票职责初始化失败，INVOICE_NUM=' ||
-                              R_REIMB_INVOICE.INVOICE_NUM ||
-                              '，COMPANY_CODE=' || R_REIMB_INVOICE.COMPANY_CODE ||
-                              '，ORG_ID=' || R_REIMB_INVOICE.ORG_ID ||
-                              '，错误：' || L_INIT_MSG;
-               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
-               UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
-                                     P_RETURN_STA          => G_STATUS_ERROR,
-                                     P_RETURN_CODE         => 'INIT_RESP_ERROR',
-                                     P_RETURN_MES          => V_ERROR_MSG,
-                                     P_LOCK_REQUEST_ID     => L_LOCK_REQUEST_ID,
-                                     P_DO_COMMIT           => 'Y');
-            ELSE
-               -- 3.3 有批名且职责初始化成功的发票进入 AP 发票生成、验证、付款计划和预付款核销链路。
+         -- V1.8 2026-05-26 echizen_hua: BATCH_NAME 两边为空时使用本次请求 ID 作为 AP 导入批名，避免跳过发票。
+         L_EFFECTIVE_BATCH_NAME := NVL(NVL(R_REIMB_INVOICE.BATCH_NAME,
+                                           P_BATCH_NAME),
+                                       TO_CHAR(L_LOCK_REQUEST_ID));
+
+         -- 4.2 AP 导入批名优先使用头表批名，其次使用参数批名；两者为空时使用本次请求 ID。
+         IF R_REIMB_INVOICE.BATCH_NAME IS NULL AND P_BATCH_NAME IS NULL THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '发票批名为空，使用请求 ID 作为 AP 导入批名，INVOICE_NUM=' ||
+                    R_REIMB_INVOICE.INVOICE_NUM || '，BATCH_NAME=' ||
+                    L_EFFECTIVE_BATCH_NAME, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
+         END IF;
+
+         -- 4.3 按单据公司编码映射出的 OU 初始化 AP 职责，避免跨公司批量处理时上下文错用。
+         INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_REIMB_INVOICE.ORG_ID,
+                              X_RETURN_STATUS => L_INIT_STATUS,
+                              X_MSG_DATA      => L_INIT_MSG);
+
+         IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            V_RETCODE   := '2';
+            V_ERROR_MSG := '发票职责初始化失败，INVOICE_NUM=' ||
+                           R_REIMB_INVOICE.INVOICE_NUM ||
+                           '，COMPANY_CODE=' || R_REIMB_INVOICE.COMPANY_CODE ||
+                           '，ORG_ID=' || R_REIMB_INVOICE.ORG_ID ||
+                           '，错误：' || L_INIT_MSG;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
+                                  P_RETURN_STA          => G_STATUS_ERROR,
+                                  P_RETURN_CODE         => 'INIT_RESP_ERROR',
+                                  P_RETURN_MES          => V_ERROR_MSG,
+                                  P_LOCK_REQUEST_ID     => L_LOCK_REQUEST_ID,
+                                  P_DO_COMMIT           => 'Y');
+         ELSE
+            -- 4.3.1 职责初始化成功的发票进入 AP 发票生成、验证、付款计划和预付款核销链路。
             V_ERROR_MSG := '开始导入发票:' || R_REIMB_INVOICE.INVOICE_NUM;
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
 
@@ -5000,43 +5526,39 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                       ERRBUF                 => V_ERROR_MSG,
                                       P_ORG_ID               => R_REIMB_INVOICE.ORG_ID,
                                       P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
-                                      P_BATCH_NAME           => NVL(R_REIMB_INVOICE.BATCH_NAME,
-                                                                    P_BATCH_NAME),
+                                      P_BATCH_NAME           => L_EFFECTIVE_BATCH_NAME,
                                       P_LOCK_REQUEST_ID      => L_LOCK_REQUEST_ID);
 
             IF NVL(V_RETCODE, '0') <> '0' THEN
                L_ERROR_CNT := L_ERROR_CNT + 1;
             END IF;
-            END IF;
+         END IF;
+
+         -- 4.4 单张发票处理结束日志；调试开启时输出分隔块，默认输出重点摘要。
+         IF L_DEBUG_FLAG = 'Y' THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '------------------------------------------------------------', P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '结束处理第 ' || TO_CHAR(L_TOTAL_CNT) ||
+                                                          ' 张应付发票，INVOICE_NUM=' ||
+                                                          R_REIMB_INVOICE.INVOICE_NUM ||
+                                                          '，RETCODE=' || NVL(V_RETCODE, '0'), P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '------------------------------------------------------------', P_PACKAGE_NAME => G_PKG_NAME);
+         ELSE
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '应付发票处理结束：第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                         '张，INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM ||
+                                                         '，RETCODE=' || NVL(V_RETCODE, '0'),
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
       END LOOP;
 
-      -- 4. 没有可处理数据时输出本次请求参数，方便并发日志中定位是条件无数据还是已被其他请求锁定。
+      -- 5. 没有可处理数据时补充锁定结果，方便并发日志中定位是条件无数据还是已被其他请求锁定。
       IF L_TOTAL_CNT = 0 THEN
-         BEGIN
-            SELECT NAME
-              INTO L_OU_NAME
-              FROM HR_OPERATING_UNITS HOU
-             -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
-             WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = P_COMPANY_CODE;
-         EXCEPTION
-            WHEN OTHERS THEN
-               L_OU_NAME := NULL;
-         END;
-
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数如下', P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '批名：' || P_BATCH_NAME, P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '公司编码：' || NVL(TO_CHAR(P_COMPANY_CODE), '全部'), P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '业务实体：' || NVL(L_OU_NAME, '按单据公司编码自动匹配'), P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'HEC来源：' || G_DOC_SOURCE, P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票号码：' || P_INVOICE_NUM, P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '锁定记录数：' || TO_CHAR(L_LOCK_COUNT), P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '接口无满足条件的数据可供处理，或数据已被其他请求锁定', P_PACKAGE_NAME => G_PKG_NAME);
       END IF;
 
-      -- 5. 汇总本次请求成功/失败数量，单张失败时并发请求整体返回错误状态。
+      -- 6. 汇总本次请求成功/失败数量，单张失败时并发请求整体返回错误状态。
       IF L_ERROR_CNT > 0 THEN
          RETCODE := '2';
          ERRBUF  := 'HEC 应付发票处理完成，成功=' ||
@@ -5047,7 +5569,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          ERRBUF  := 'HEC 应付发票处理完成，处理数=' || TO_CHAR(L_TOTAL_CNT);
       END IF;
 
-      -- 6. 正常结束统一释放本请求剩余锁定记录，已处理完成的业务状态不在解锁方法中覆盖。
+      -- 7. 正常结束统一释放本请求剩余锁定记录，已处理完成的业务状态不在解锁方法中覆盖。
       RELEASE_REIMB_INVOICE_LOCK(P_INVOICE_INTERFACE_ID => NULL,
                                   P_RELEASE_MSG          => 'HEC 应付发票流程结束，释放本请求锁定');
 
@@ -5055,7 +5577,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
    EXCEPTION
       WHEN OTHERS THEN
-         -- 7. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
+         -- 8. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
          RETCODE := '2';
          ERRBUF  := 'HEC 应付发票处理异常：' || SQLCODE || SQLERRM;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
@@ -5926,6 +6448,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_PAYMENT_METHOD_NAME       VARCHAR2(50);
       L_PAYED                     VARCHAR2(1);
       L_MSG                       VARCHAR2(500);
+      L_DEBUG_MSG                 VARCHAR2(4000);
       L_SAFE_STATUS               VARCHAR2(1);
       L_SAFE_MSG                  VARCHAR2(4000);
       L_EXCEPTION EXCEPTION;
@@ -6080,6 +6603,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   BEGIN
                      --检查付款方式
                      BEGIN
+                        L_DEBUG_MSG := '校验付款方式，INVOICE_ID=' || L_INVOICE_ID ||
+                                       '，INTERFACE_ID=' || REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                       '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                       '，PAYMENT_METHOD=' ||
+                                       NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
+                                       '，PAYMENT_AMOUNT=' ||
+                                       REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                       '，FROZEN_FLAG=' ||
+                                       NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
+                                       '，DUE_DATE=' ||
+                                       TO_CHAR(REC_INS_SCHEDULE_LINES.DUE_DATE,
+                                               'YYYY-MM-DD');
+                        LOG_PAY_SCHEDULE(L_DEBUG_MSG);
                         SELECT PM.PAYMENT_METHOD_NAME
                           INTO L_PAYMENT_METHOD_NAME
                           FROM IBY_PAYMENT_METHODS_VL PM
@@ -6088,7 +6624,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK');
                       EXCEPTION
                          WHEN OTHERS THEN
-                            L_MSG       := '付款方式错误';
+                            L_MSG       := '付款方式错误，INTERFACE_ID=' ||
+                                           REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                           '，PAYMENT_METHOD=' ||
+                                           NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
+                                               'CHECK') ||
+                                           '，SQLCODE=' || SQLCODE ||
+                                           '，SQLERRM=' || SUBSTR(SQLERRM, 1, 300) ||
+                                           '，Backtrace=' ||
+                                           DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
+                            LOG_PAY_SCHEDULE(L_MSG);
                             X_ERR_COUNT := X_ERR_COUNT + 1;
                             RAISE L_EXCEPTION;
                       END;
@@ -6098,11 +6643,31 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           P_PAYMENT_NUM => L_PAYMENT_NUM,
                                           P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                           P_CONTEXT     => 'CREATE_PAY_SCHEDULE');
+                     L_DEBUG_MSG := '插入付款计划前准备快照，INVOICE_ID=' || L_INVOICE_ID ||
+                                    '，INTERFACE_ID=' ||
+                                    REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                    '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                    '，PAYMENT_AMOUNT=' ||
+                                    REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                    '，FROZEN_FLAG=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
+                                    '，PAYMENT_METHOD=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
+                                    '，REQUEST_NO=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO, '<NULL>') ||
+                                    '，PLANNED_PAYMENT_ID=' ||
+                                    NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
+                                        '<NULL>');
+                     LOG_PAY_SCHEDULE(L_DEBUG_MSG);
                      BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_CREATE',
                                                     P_CONTEXT     => 'CREATE_PAY_SCHEDULE',
                                                     P_INVOICE_ID  => L_INVOICE_ID,
                                                     P_PAYMENT_NUM => L_PAYMENT_NUM,
                                                     P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                     LOG_PAY_SCHEDULE('插入付款计划前快照成功，INVOICE_ID=' || L_INVOICE_ID ||
+                                      '，INTERFACE_ID=' ||
+                                      REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                      '，PAYMENT_NUM=' || L_PAYMENT_NUM);
                       INSERT INTO AP_PAYMENT_SCHEDULES_ALL
                         (INVOICE_ID,
                          PAYMENT_NUM,
@@ -6192,7 +6757,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                        L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
                   EXCEPTION
                      WHEN OTHERS THEN
-                        L_MSG        := SUBSTR(SQLERRM, 1, 500);
+                        L_MSG        := SUBSTR('创建付款计划插入阶段异常，INVOICE_ID=' ||
+                                               L_INVOICE_ID ||
+                                               '，INTERFACE_ID=' ||
+                                               REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                               '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                               '，PAYMENT_AMOUNT=' ||
+                                               REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                               '，FROZEN_FLAG=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG,
+                                                   'N') ||
+                                               '，PAYMENT_METHOD=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
+                                                   'CHECK') ||
+                                               '，REQUEST_NO=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO,
+                                                   '<NULL>') ||
+                                               '，PLANNED_PAYMENT_ID=' ||
+                                               NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
+                                                   '<NULL>') ||
+                                               '，SQLCODE=' || SQLCODE ||
+                                               '，SQLERRM=' ||
+                                               SUBSTR(SQLERRM, 1, 500) ||
+                                               '，Backtrace=' ||
+                                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                               1,
+                                               500);
+                        LOG_PAY_SCHEDULE(L_MSG);
                         X_RETURN_MSG := X_RETURN_MSG || SQLERRM || SQLCODE;
                         X_ERR_COUNT  := X_ERR_COUNT + 1;
                         RAISE L_EXCEPTION;
@@ -6364,6 +6955,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_MSG                       VARCHAR2(500);
       L_SAFE_STATUS               VARCHAR2(1);
       L_SAFE_MSG                  VARCHAR2(4000);
+      L_FROZEN_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
+      L_SPECIAL_PAY_LINE_HANDLED  BOOLEAN;
       L_EXCEPTION EXCEPTION;
    -- UPDATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -6438,6 +7031,185 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                     P_UPDATE_FLAG    => L_UPDATE_FLAG)
                LOOP
                   BEGIN
+                     L_SPECIAL_PAY_LINE_HANDLED := FALSE;
+
+                     -- 1.0 UPDATE_FLAG=Y 且 FROZEN_FLAG=N、付款申请号不为空时，
+                     --     当前接口行表示付款行；需从同发票原冻结行扣减金额，再生成新的付款行。
+                     IF NVL(REC_UPD_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'N' AND
+                        REC_UPD_SCHEDULE_LINES.REQUEST_NO IS NOT NULL THEN
+                        BEGIN
+                           SELECT PAYMENT_NUM
+                             INTO L_FROZEN_PAYMENT_NUM
+                             FROM (SELECT APS.PAYMENT_NUM
+                                     FROM AP_PAYMENT_SCHEDULES_ALL APS
+                                    WHERE APS.INVOICE_ID = L_INVOICE_ID
+                                      AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
+                                      AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                                      AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
+                                      AND APS.AMOUNT_REMAINING >=
+                                          REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                                      AND APS.AMOUNT_REMAINING > 0
+                                    ORDER BY APS.PAYMENT_NUM)
+                            WHERE ROWNUM = 1;
+                        EXCEPTION
+                           WHEN NO_DATA_FOUND THEN
+                              L_MSG       := '未找到可扣减的冻结付款计划行，发票号=' ||
+                                             L_INVOICE_NUMBER ||
+                                             '，付款申请号=' ||
+                                             REC_UPD_SCHEDULE_LINES.REQUEST_NO;
+                              X_ERR_COUNT := X_ERR_COUNT + 1;
+                              LOG_PAY_SCHEDULE(L_MSG);
+                              RAISE L_EXCEPTION;
+                        END;
+
+                        VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => L_INVOICE_ID,
+                                                   P_PAYMENT_NUM   => L_FROZEN_PAYMENT_NUM,
+                                                   P_ACTION_CODE   => 'SPLIT_FROZEN_PAY_LINE',
+                                                   P_HANDLE_AMOUNT => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                   X_RETURN_STATUS => L_SAFE_STATUS,
+                                                   X_MSG_DATA      => L_SAFE_MSG);
+                        IF L_SAFE_STATUS <> 'S' THEN
+                           L_MSG       := L_SAFE_MSG;
+                           X_ERR_COUNT := X_ERR_COUNT + 1;
+                           RAISE L_EXCEPTION;
+                        END IF;
+
+                        LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                             P_INVOICE_ID  => L_INVOICE_ID,
+                                             P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
+                                             P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                             P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID  => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
+                                                       P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+
+                        -- 1.1 保留 0 金额冻结行：即使本次扣减后余额为 0，也不删除原冻结付款计划行。
+                        UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                           SET APS.GROSS_AMOUNT          = APS.GROSS_AMOUNT -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.INV_CURR_GROSS_AMOUNT = APS.INV_CURR_GROSS_AMOUNT -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.AMOUNT_REMAINING      = APS.AMOUNT_REMAINING -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.HOLD_FLAG             = 'Y'
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID
+                           AND APS.PAYMENT_NUM = L_FROZEN_PAYMENT_NUM;
+
+                        LOG_PAY_SCHEDULE('扣减原冻结付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，PAYMENT_NUM=' || L_FROZEN_PAYMENT_NUM ||
+                                         '，扣减金额=' ||
+                                         REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+
+                        SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
+                          INTO L_PAYMENT_NUM
+                          FROM AP_PAYMENT_SCHEDULES_ALL APS
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID;
+
+                        LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_FROZEN_PAY_LINE',
+                                             P_INVOICE_ID  => L_INVOICE_ID,
+                                             P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                             P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                             P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_FROZEN_PAY_LINE',
+                                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID  => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                       P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+
+                        INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                           (INVOICE_ID,
+                            PAYMENT_NUM,
+                            DUE_DATE,
+                            DISCOUNT_DATE,
+                            SECOND_DISCOUNT_DATE,
+                            THIRD_DISCOUNT_DATE,
+                            LAST_UPDATE_DATE,
+                            LAST_UPDATED_BY,
+                            LAST_UPDATE_LOGIN,
+                            CREATION_DATE,
+                            CREATED_BY,
+                            PAYMENT_CROSS_RATE,
+                            GROSS_AMOUNT,
+                            INV_CURR_GROSS_AMOUNT,
+                            DISCOUNT_AMOUNT_AVAILABLE,
+                            SECOND_DISC_AMT_AVAILABLE,
+                            THIRD_DISC_AMT_AVAILABLE,
+                            AMOUNT_REMAINING,
+                            DISCOUNT_AMOUNT_REMAINING,
+                            PAYMENT_PRIORITY,
+                            HOLD_FLAG,
+                            PAYMENT_STATUS_FLAG,
+                            BATCH_ID,
+                            PAYMENT_METHOD_CODE,
+                            EXTERNAL_BANK_ACCOUNT_ID,
+                            ORG_ID,
+                            REMITTANCE_MESSAGE1,
+                            REMITTANCE_MESSAGE2,
+                            REMITTANCE_MESSAGE3,
+                            REMIT_TO_SUPPLIER_NAME,
+                            REMIT_TO_SUPPLIER_ID,
+                            REMIT_TO_SUPPLIER_SITE,
+                            REMIT_TO_SUPPLIER_SITE_ID,
+                            RELATIONSHIP_ID,
+                            ATTRIBUTE2,
+                            ATTRIBUTE3,
+                            ATTRIBUTE4)
+                        VALUES
+                           (L_INVOICE_ID,
+                            L_PAYMENT_NUM,
+                            REC_UPD_SCHEDULE_LINES.DUE_DATE,
+                            NULL,
+                            NULL,
+                            NULL,
+                            SYSDATE,
+                            FND_GLOBAL.USER_ID,
+                            FND_GLOBAL.LOGIN_ID,
+                            SYSDATE,
+                            FND_GLOBAL.USER_ID,
+                            1,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            NULL,
+                            NULL,
+                            NULL,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            0,
+                            NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_PRIORITY, 99),
+                            'N',
+                            'N',
+                            L_BATCH_ID,
+                            NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK'),
+                            L_EXTERNAL_BANK_ACCOUNT_ID,
+                            REC_UPD_SCHEDULE_HEADERS.ORG_ID,
+                            L_REMITTANCE_MESSAGE1,
+                            L_REMITTANCE_MESSAGE2,
+                            L_REMITTANCE_MESSAGE3,
+                            L_REMIT_TO_SUPPLIER_NAME,
+                            L_REMIT_TO_SUPPLIER_ID,
+                            L_REMIT_TO_SUPPLIER_SITE,
+                            L_REMIT_TO_SUPPLIER_SITE_ID,
+                            L_RELATIONSHIP_ID,
+                            REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                            REC_UPD_SCHEDULE_LINES.REQUEST_NO,
+                            REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
+
+                        LOG_PAY_SCHEDULE('插入冻结转付款行完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_FROZEN_PAY_LINE',
+                                                       P_CONTEXT        => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID     => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                       P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                       P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+
+                        L_SPECIAL_PAY_LINE_HANDLED := TRUE;
+                     END IF;
+
+                     IF NOT L_SPECIAL_PAY_LINE_HANDLED THEN
 
                      --1.首先检查需要更新的付款计划行是否有创建
                      SELECT COUNT(1)
@@ -6650,10 +7422,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                            P_PAYMENT_NUM    => L_PAYMENT_NUM,
                                                            P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                                            P_SNAPSHOT_STAGE => 'AFTER_INSERT');
-                          END LOOP;
+                           END LOOP;
+                      END IF;
                      END IF;
-                  EXCEPTION
-                     WHEN OTHERS THEN
+                   EXCEPTION
+                      WHEN OTHERS THEN
                         L_MSG       := SUBSTR(SQLERRM, 1, 500);
                         X_ERR_COUNT := X_ERR_COUNT + 1;
                         RAISE L_EXCEPTION;
@@ -7911,12 +8684,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
      ===============================================================*/
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF  OUT NOCOPY VARCHAR2,
-                                  RETCODE OUT NOCOPY VARCHAR2) IS
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
+                                  RETCODE          OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL) IS
       -- vinsion@2026-05-21 新增：付款确认回传HEC主方法
       L_API_NAME CONSTANT VARCHAR2(30) := 'SYNC_PAYMENT_CONFIRM';
       -- vinsion@2026-05-22 协议改为 HTTP
-      L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm';
+      -- vinsion@2026-06-02 修改：接口地址追加 clientId 参数
+      L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm?clientId=2ebd1696f0493126';
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
@@ -7951,6 +8726,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                          WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
                     )
+                    -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
+                    AND (P_BUSINESS_CODE IS NULL OR
+                         NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = P_BUSINESS_CODE)
                   GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
                            PF.ATTRIBUTE2,
                            HOU.SHORT_CODE,
@@ -7965,16 +8743,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_RECORD_COUNT  NUMBER := 0;
       -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
       L_CUX_ERP_2_HEC_LOG CUX_ERP_2_HEC_LOG%ROWTYPE;
+      -- vinsion@2026-06-02 新增：解析第三方接口返回 JSON 所需变量
+      L_RESP_JSON     JSON;
+      L_DATA_LIST     JSON_LIST;
+      L_DATA_ITEM     JSON;
+      L_BIZ_CODE      VARCHAR2(500);
+      L_IS_SUCCESS    VARCHAR2(10);
+      L_ERROR_MESSAGE VARCHAR2(4000);
+      L_RESULT_STATUS VARCHAR2(30);
+      L_UPDATE_COUNT  NUMBER := 0;
    BEGIN
       -- 2. 初始化返回值
       ERRBUF  := NULL;
       RETCODE := '0';
-
-      -- 2.1 初始化接口调用日志，记录请求报文和初始状态
-      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
-                   P_REQ_MSG     => NULL,
-                   P_SOURCE_CODE => 'PAYMENT_CONFIRM',
-                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
 
       -- 3. 拼接JSON数组请求体
       L_JSON_BODY := '[';
@@ -8004,6 +8785,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       L_JSON_BODY := L_JSON_BODY || ']';
 
+      -- 3.3 vinsion@2026-06-02 修改：拼接完请求参数后再新增日志，同时将请求参数写入 REQ_MSG
+      -- 原因：原逻辑先新增日志再UPDATE回写REQ_MSG，改为拼接完参数后一次性写入，
+      --       减少一次UPDATE操作，且日志新增时即包含完整请求报文
+      IF L_RECORD_COUNT = 0 THEN
+         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                      P_REQ_MSG     => NULL,
+                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+      ELSE
+         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                      P_REQ_MSG     => L_JSON_BODY,
+                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+      END IF;
+
       -- 4. 判断是否有数据需要推送
       IF L_RECORD_COUNT = 0 THEN
          ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
@@ -8012,11 +8808,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         P_RETURN_DATA => ERRBUF);
          RETURN;
       END IF;
-
-      -- vinsion@2026-05-22 推送前将请求报文回写日志表
-      UPDATE CUX_ERP_2_HEC_LOG
-         SET REQ_MSG = L_JSON_BODY
-       WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
 
       -- 5. 调用HTTP POST接口推送JSON数据
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
@@ -8042,19 +8833,63 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       -- 6. 根据接口返回状态处理结果
       IF L_RETURN_STATUS = 'S' THEN
-         ERRBUF  := L_API_NAME || ' 推送成功，记录数=' || L_RECORD_COUNT || '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+         -- 6.1 vinsion@2026-06-02 新增：解析第三方接口返回 JSON，按 businessCode 回写 CUX_PAYMENT_SCHEDULES
+         -- 原因：接口返回每条记录的 isSuccess 和 errorMessage，需逐条回写到付款计划表
+         -- 使用 PLJSON 库：JSON=PLJSON, JSON_LIST=PLJSON_LIST, JSON_EXT 解析字段
+         BEGIN
+            L_RESP_JSON := JSON(L_RETURN_MSG);
+            L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
+
+            FOR I IN 1 .. L_DATA_LIST.COUNT LOOP
+               -- vinsion@2026-06-02 修正：PLJSON_LIST.GET 返回 PLJSON_VALUE，需用 JSON() 构造器转为对象
+               L_DATA_ITEM    := JSON(L_DATA_LIST.GET(I));
+               L_BIZ_CODE     := JSON_EXT.GET_STRING(L_DATA_ITEM, 'businessCode');
+               -- vinsion@2026-06-02 修正：isSuccess 为布尔类型，GET_STRING 返回空，改用 .GET().TO_CHAR
+               L_IS_SUCCESS   := NVL(L_DATA_ITEM.GET('isSuccess').TO_CHAR, 'false');
+               L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
+
+               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR
+               IF L_IS_SUCCESS = 'true' THEN
+                  L_RESULT_STATUS := 'SUCCESS';
+               ELSE
+                  L_RESULT_STATUS := 'ERROR';
+               END IF;
+
+               -- 6.1.2 按 businessCode 关联 CUX_PAYMENT_SCHEDULES 回写处理结果
+               UPDATE CUX_PAYMENT_SCHEDULES CPS
+                  SET CPS.PAYMENT_RESULT_STATUS  = L_RESULT_STATUS,
+                      CPS.PAYMENT_RESULT_MESSAGE = L_ERROR_MESSAGE,
+                      CPS.LAST_UPDATE_DATE       = SYSDATE
+                WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
+                  AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
+
+               L_UPDATE_COUNT := L_UPDATE_COUNT + SQL%ROWCOUNT;
+
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '付款确认回写，businessCode=' || L_BIZ_CODE ||
+                           '，isSuccess=' || L_IS_SUCCESS ||
+                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<无>') ||
+                           '，更新行数=' || SQL%ROWCOUNT,
+                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            END LOOP;
+         EXCEPTION
+            WHEN OTHERS THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM,
+                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+
+         ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
+                    '，回写行数=' || L_UPDATE_COUNT ||
+                    '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
          RETCODE := '0';
-         -- 6.1 推送成功时更新日志
+         -- 6.2 推送成功时更新日志
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => ERRBUF);
       ELSE
-         -- vinsion@2026-05-22 推送失败时将请求报文和错误响应合并记录到 REQ_MSG（CLOB 不受长度限制）
-         UPDATE CUX_ERP_2_HEC_LOG
-            SET REQ_MSG = '【请求报文】' || CHR(10) || L_JSON_BODY || CHR(10) ||
-                          '【HTTP返回状态】' || L_RETURN_STATUS || CHR(10) ||
-                          '【错误响应】' || CHR(10) || NVL(L_RETURN_MSG, '<HTTP接口未返回错误详情>')
-          WHERE LOG_ID = L_CUX_ERP_2_HEC_LOG.LOG_ID;
-
+         -- vinsion@2026-06-02 修改：推送失败时错误信息写入 ERR_MSG，STATUS 设为 E
+         -- 原逻辑把错误信息写到 REQ_MSG 且没有更新 STATUS；改为通过 HANDLE_EXCEPTION
+         -- 统一写入 ERR_MSG 和 STATUS=E，REQ_MSG 保留请求报文不变
          ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT ||
                     '，HTTP返回状态=' || L_RETURN_STATUS ||
                     '，错误消息=' || NVL(SUBSTR(L_RETURN_MSG, 1, 1000), '<HTTP接口未返回错误详情>');
@@ -8075,6 +8910,789 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                           P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
                           P_RETURN_MESG   => ERRBUF);
    END SYNC_PAYMENT_CONFIRM;
+
+   /*===============================================================
+   *    Program Name:   FREEZE_PREPAY_UNAPPLY_DATA
+   *    Author      :   vinsion
+   *    Date        :   2026-05-28
+   *    Purpose     :   锁定 CUX_ERP_PREPAY_NUM_UPAPPLY 取消核销接口数据，
+   *                    设置 OBJECT_VERSION_NUMBER=2 和 REQUEST_ID 防止并发处理
+   *    Parameters :
+                 in     P_COMPANY_CODE  公司编码
+                 in     P_APPLY_NUM     标准发票号码
+                 in     P_ONLY_NEW      仅锁定 NEW 状态，默认 N
+                 out    X_RETURN_STATUS 返回状态
+                 out    X_MSG_DATA      返回消息
+                 out    X_LOCK_COUNT    锁定记录数
+   *    Return      :   无
+   *    Description :   参考 FREEZE_PREPAY_APPLY_DATA 实现模式，
+   *                    使用 AUTONOMOUS_TRANSACTION 保证锁操作独立提交
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-28   vinsion         Creation
+   ================================================================*/
+   PROCEDURE FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                         X_MSG_DATA      OUT NOCOPY VARCHAR2,
+                                         X_LOCK_COUNT    OUT NOCOPY NUMBER,
+                                         P_COMPANY_CODE  IN NUMBER,
+                                         P_APPLY_NUM     IN VARCHAR2,
+                                         P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N') IS
+      L_API_NAME        CONSTANT VARCHAR2(30) := 'FREEZE_PREPAY_UNAPPLY_DATA';
+      L_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+      L_ROWID_TBL       DBMS_SQL.VARCHAR2_TABLE;
+      L_LOCK_ARRAY_SIZE NUMBER := 200;
+      L_LOCK_LOOP_BOOL  BOOLEAN;
+      PRAGMA AUTONOMOUS_TRANSACTION;
+
+      -- 1. 锁定当前请求参数范围内仍可处理的取消核销记录
+      CURSOR CUR_LOCK_UNAPPLY IS
+         SELECT CUA.ROWID ROW_ID
+           FROM CUX_ERP_PREPAY_NUM_UPAPPLY CUA,
+                HR_OPERATING_UNITS HOU
+          WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = CUA.ORG_ID
+            AND (P_COMPANY_CODE IS NULL OR
+                CUA.ORG_ID = P_COMPANY_CODE)
+            AND (CUA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
+            AND ((NVL(P_ONLY_NEW, 'N') = 'Y' AND
+                 CUA.INT_STATUS = G_STATUS_NEW)
+              OR (NVL(P_ONLY_NEW, 'N') <> 'Y' AND
+                 CUA.INT_STATUS IN (G_STATUS_NEW, G_STATUS_ERROR)))
+            AND NVL(CUA.OBJECT_VERSION_NUMBER, 1) <> 2
+          ORDER BY CUA.ORG_ID,
+                   CUA.APPLY_NUM,
+                   CUA.INTERFACE_ID
+          FOR UPDATE NOWAIT;
+   -- FREEZE_PREPAY_UNAPPLY_DATA 主处理开始
+   BEGIN
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_MSG_DATA      := NULL;
+      X_LOCK_COUNT    := 0;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始锁定 HEC 预付款取消核销数据，P_COMPANY_CODE=' || P_COMPANY_CODE ||
+              '，P_APPLY_NUM=' || P_APPLY_NUM ||
+              '，P_ONLY_NEW=' || P_ONLY_NEW ||
+              '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 2. 分批读取并批量处理锁定数据，控制大批量请求的 PGA 和锁持有范围
+      OPEN CUR_LOCK_UNAPPLY;
+      LOOP
+         FETCH CUR_LOCK_UNAPPLY BULK COLLECT
+            INTO L_ROWID_TBL LIMIT L_LOCK_ARRAY_SIZE;
+
+         IF L_ROWID_TBL.COUNT = 0 THEN
+            L_LOCK_LOOP_BOOL := TRUE;
+            EXIT;
+         END IF;
+
+         -- 2.1 批量更新锁定标识
+         FORALL I IN L_ROWID_TBL.FIRST .. L_ROWID_TBL.LAST
+            UPDATE CUX_ERP_PREPAY_NUM_UPAPPLY A
+               SET A.OBJECT_VERSION_NUMBER = 2,
+                   A.REQUEST_ID            = L_LOCK_REQUEST_ID,
+                   A.INT_MES           = SUBSTRB('锁定处理中，请求ID=' || L_LOCK_REQUEST_ID, 1, 1000),
+                   A.LAST_UPDATE_DATE  = SYSDATE,
+                   A.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                   A.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+             WHERE A.ROWID = L_ROWID_TBL(I);
+
+          X_LOCK_COUNT := X_LOCK_COUNT + SQL%ROWCOUNT;
+          L_LOCK_LOOP_BOOL := CUR_LOCK_UNAPPLY%NOTFOUND;
+
+          EXIT WHEN L_LOCK_LOOP_BOOL;
+       END LOOP;
+       -- 2.2 FOR UPDATE 游标关闭后再统一提交，避免循环内提交导致后续 FETCH 触发 ORA-01002
+       CLOSE CUR_LOCK_UNAPPLY;
+       COMMIT;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '锁定 HEC 预付款取消核销数据完成，锁定记录数=' || X_LOCK_COUNT, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         IF CUR_LOCK_UNAPPLY%ISOPEN THEN
+            CLOSE CUR_LOCK_UNAPPLY;
+         END IF;
+         ROLLBACK;
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := CASE
+                               WHEN SQLCODE = -54 THEN
+                                '锁定 HEC 预付款取消核销数据失败：数据正在被其他请求处理，请稍后重试，错误：' || SQLERRM
+                               ELSE
+                                '锁定 HEC 预付款取消核销数据失败：' || SQLCODE || SQLERRM
+                            END;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+   END FREEZE_PREPAY_UNAPPLY_DATA;
+
+   /*===============================================================
+   *    Program Name:   RELEASE_PREPAY_UNAPPLY_LOCK
+   *    Author      :   vinsion
+   *    Date        :   2026-05-28
+   *    Purpose     :   释放当前请求仍处于 OBJECT_VERSION_NUMBER=2 的取消核销记录。
+   *                    已处理成 COMPLETE/ERROR 的业务结果不在释放方法中覆盖
+   *    Parameters :
+                 in     P_INTERFACE_ID  接口ID，为空时释放当前请求全部锁定
+                 in     P_RELEASE_MSG   释放原因说明
+   *    Return      :   无
+   *    Description :   参考 RELEASE_PREPAY_APPLY_LOCK 实现
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-28   vinsion         Creation
+   ================================================================*/
+   PROCEDURE RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID IN NUMBER,
+                                          P_RELEASE_MSG  IN VARCHAR2) IS
+      L_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+      PRAGMA AUTONOMOUS_TRANSACTION;
+   -- RELEASE_PREPAY_UNAPPLY_LOCK 主处理开始
+   BEGIN
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 预付款取消核销锁定，INTERFACE_ID=' ||
+              NVL(TO_CHAR(P_INTERFACE_ID), 'ALL') ||
+              '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID, P_MODULE => 'RELEASE_PREPAY_UNAPPLY_LOCK', P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 1. 只释放当前请求 REQUEST_ID 锁定的记录；已处理成 COMPLETE/ERROR 的业务结果不被解锁信息覆盖
+      UPDATE CUX_ERP_PREPAY_NUM_UPAPPLY A
+         SET A.OBJECT_VERSION_NUMBER = 1,
+             A.INT_MES               = CASE
+                                          WHEN A.INT_STATUS IN
+                                               (G_STATUS_COMPLETE, G_STATUS_ERROR) THEN
+                                           A.INT_MES
+                                          ELSE
+                                           SUBSTRB(P_RELEASE_MSG, 1, 1000)
+                                       END,
+             A.LAST_UPDATE_DATE      = SYSDATE,
+             A.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
+             A.LAST_UPDATE_LOGIN     = FND_GLOBAL.LOGIN_ID
+       WHERE (P_INTERFACE_ID IS NULL OR A.INTERFACE_ID = P_INTERFACE_ID)
+         AND A.OBJECT_VERSION_NUMBER = 2
+         AND A.REQUEST_ID = L_LOCK_REQUEST_ID;
+
+      COMMIT;
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 预付款取消核销锁失败：' || SQLCODE || SQLERRM ||
+                 '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'RELEASE_PREPAY_UNAPPLY_LOCK', P_PACKAGE_NAME => G_PKG_NAME);
+   END RELEASE_PREPAY_UNAPPLY_LOCK;
+
+   /*===============================================================
+   *    Program Name:   UPDATE_PREPAY_UNAPPLY_STATUS
+   *    Author      :   vinsion
+   *    Date        :   2026-05-28
+   *    Purpose     :   回写 CUX_ERP_PREPAY_NUM_UPAPPLY 取消核销处理中间表状态
+   *    Parameters :
+                 in     P_INTERFACE_ID     接口记录ID
+                 in     P_RETURN_STA       返回状态
+                 in     P_RETURN_CODE      返回代码
+                 in     P_RETURN_MES       返回消息
+                 in     P_PREPAY_NUM       预付款发票号码
+                 in     P_LOCK_REQUEST_ID  锁定请求ID
+                 in     P_DO_COMMIT        是否提交，默认 Y
+   *    Return      :   无
+   *    Description :   参考 UPDATE_PREPAY_APPLY_STATUS 实现
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-28   vinsion         Creation
+   ================================================================*/
+   PROCEDURE UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID IN NUMBER,
+                                           P_RETURN_STA  IN VARCHAR2,
+                                           P_RETURN_CODE IN VARCHAR2,
+                                           P_RETURN_MES  IN VARCHAR2,
+                                           P_PREPAY_NUM  IN VARCHAR2 DEFAULT NULL,
+                                           P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
+                                           P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y') IS
+      L_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PREPAY_APPLY_LOCK_REQUEST_ID);
+      L_ROW_COUNT  NUMBER := 0;
+   -- UPDATE_PREPAY_UNAPPLY_STATUS 主处理开始
+   BEGIN
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '回写取消核销处理中间表状态，INTERFACE_ID=' || P_INTERFACE_ID ||
+              '，状态=' || P_RETURN_STA || '，代码=' || P_RETURN_CODE ||
+              '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'), P_MODULE => 'UPDATE_PREPAY_UNAPPLY_STATUS', P_PACKAGE_NAME => G_PKG_NAME);
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.ASSERT_HEC_STATUS(P_DOMAIN => 'PREPAY_UNAPPLY',
+                        P_STATUS => P_RETURN_STA,
+                        P_MODULE => 'UPDATE_PREPAY_UNAPPLY_STATUS');
+
+      UPDATE CUX_ERP_PREPAY_NUM_UPAPPLY A
+         SET A.INT_STATUS       = P_RETURN_STA,
+             A.INT_MES          = SUBSTRB(P_RETURN_MES, 1, 1000),
+             A.INT_CODE         = P_RETURN_CODE,
+             A.REQUEST_ID       = L_REQUEST_ID,
+             A.LAST_UPDATE_DATE = SYSDATE,
+             A.LAST_UPDATED_BY  = FND_GLOBAL.USER_ID,
+             A.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID,
+             A.PREPAY_NUM       = NVL(P_PREPAY_NUM, A.PREPAY_NUM)
+       WHERE A.INTERFACE_ID = P_INTERFACE_ID
+         AND (P_LOCK_REQUEST_ID IS NULL OR
+             (A.OBJECT_VERSION_NUMBER = 2 AND A.REQUEST_ID = L_REQUEST_ID));
+
+      L_ROW_COUNT := SQL%ROWCOUNT;
+
+      -- 1. 记录回写影响行数
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销状态回写完成，影响行数=' || L_ROW_COUNT ||
+              '，INTERFACE_ID=' || P_INTERFACE_ID, P_MODULE => 'UPDATE_PREPAY_UNAPPLY_STATUS', P_PACKAGE_NAME => G_PKG_NAME);
+
+      IF L_ROW_COUNT = 0 THEN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销状态回写未命中记录，可能原因：记录非本请求锁定、已被释放或状态已变化；INTERFACE_ID=' ||
+                 P_INTERFACE_ID ||
+                 '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'), P_MODULE => 'UPDATE_PREPAY_UNAPPLY_STATUS', P_PACKAGE_NAME => G_PKG_NAME);
+      END IF;
+
+      -- 2. 按需提交
+      IF NVL(P_DO_COMMIT, 'Y') = 'Y' THEN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.COMMIT_STATUS(P_MODULE => 'UPDATE_PREPAY_UNAPPLY_STATUS',
+                       P_REASON => '预付款取消核销状态回写');
+      END IF;
+   END UPDATE_PREPAY_UNAPPLY_STATUS;
+
+   /*===============================================================
+   *    Program Name:   PROCESS_ONE_PREPAY_UNAPPLY
+   *    Author      :   vinsion
+   *    Date        :   2026-05-28
+   *    Purpose     :   单张标准发票的预付款取消核销处理，调用 EBS 标准 API
+   *                    AP_PREPAY_PKG.UNAPPLY_PREPAY 逐一取消核销分布行
+   *    Parameters :
+                 in     P_ORG_ID           业务实体ID
+                 in     P_INVOICE_NUM      标准发票号码/APPLY_NUM
+                 in     P_LOCK_REQUEST_ID  锁定请求ID
+                 out    RETCODE            返回状态
+                 out    ERRBUF             返回消息
+   *    Return      :   无
+   *    Description :   参考 PROCESS_ONE_PREPAY_APPLY 实现，
+   *                    校验发票和会计期后，查询 AP_INVOICE_DISTRIBUTIONS_ALL
+   *                    找到标准发票上来自指定预付款发票的核销分布行，
+   *                    逐一调用 AP_PREPAY_PKG.UNAPPLY_PREPAY 取消核销
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-28   vinsion         Creation
+   ================================================================*/
+   PROCEDURE PROCESS_ONE_PREPAY_UNAPPLY(RETCODE       OUT VARCHAR2,
+                                         ERRBUF        OUT VARCHAR2,
+                                         P_ORG_ID      IN NUMBER,
+                                         P_INVOICE_NUM IN VARCHAR2,
+                                         P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+      V_ERROR_MSG             VARCHAR2(1000);
+      V_ERROR_CODE            VARCHAR2(50);
+      V_RETCODE               VARCHAR2(100);
+      V_SET_OF_BOOKS_ID       NUMBER;
+      V_INVOICE_ID            NUMBER;
+      V_PREPAY_INVOICE_ID     NUMBER;
+      V_RETURN_RESULT         BOOLEAN;
+      L_VENDOR_ID             NUMBER;
+      L_VENDOR_SITE_ID        NUMBER;
+      V_UNAPPLY_AMOUNT        NUMBER;
+      V_TOTAL_UNAPPLIED       NUMBER;
+      V_PERIOD_NAME           VARCHAR2(30);
+      V_PREPAY_INCLUDED       VARCHAR2(1);
+      V_API_ERROR_MSG         VARCHAR2(2000);
+      ERROR1_EXP EXCEPTION;
+
+      -- 1. 主游标：读取当前标准发票号下待取消核销的接口记录
+      CURSOR C_UNAPPLY IS
+         SELECT CUA.INTERFACE_ID,
+                CUA.PROXY_USER,
+                P_ORG_ID ORG_ID,
+                CUA.APPLY_DATE,
+                CUA.VENDOR_ID,
+                CUA.PREPAY_NUM,
+                CUA.AMOUNT,
+                CUA.CURRENCY_CODE,
+                CUA.APPLY_NUM,
+                CUA.INT_STATUS,
+                CUA.VENDOR_SITE_ID,
+                CUA.CHECK_REQUEST_NUMBER
+           FROM CUX_ERP_PREPAY_NUM_UPAPPLY CUA
+          WHERE ((CUA.PROXY_USER IN (G_FK_PROXY_CODE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
+                 EXISTS (SELECT 1
+                            FROM HR_OPERATING_UNITS HOU
+                           WHERE HOU.SHORT_CODE = CUA.ORG_ID
+                             AND HOU.ORGANIZATION_ID = P_ORG_ID))
+              OR (NVL(CUA.PROXY_USER, '#NULL#') NOT IN
+                 (G_FK_PROXY_CODE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
+                 CUA.ORG_ID = P_ORG_ID))
+            AND CUA.APPLY_NUM = P_INVOICE_NUM
+            AND ((P_LOCK_REQUEST_ID IS NOT NULL AND
+                 CUA.OBJECT_VERSION_NUMBER = 2 AND
+                 CUA.REQUEST_ID = P_LOCK_REQUEST_ID)
+              OR (P_LOCK_REQUEST_ID IS NULL AND
+                 CUA.INT_STATUS IN (G_STATUS_NEW, G_STATUS_ERROR) AND
+                 NVL(CUA.OBJECT_VERSION_NUMBER, 1) <> 2));
+
+      -- 2. 核销分布游标：查询标准发票上来自指定预付款发票的核销分布行，
+      --    获取标准发票行号 STD_LINE_NUM 和预付款发票行号 PREPAY_LINE_NUM 供 UNAPPLY_PREPAY_LINE 使用
+      CURSOR C_PREPAY_DISTS(P_STD_INV_ID IN NUMBER, P_PREPAY_INV_NUM IN VARCHAR2) IS
+         SELECT AID.INVOICE_DISTRIBUTION_ID,
+                ABS(AID.AMOUNT) AS APPLIED_AMOUNT,
+                AID.INVOICE_LINE_NUMBER AS STD_LINE_NUM,
+                AID2.INVOICE_LINE_NUMBER AS PREPAY_LINE_NUM
+           FROM AP_INVOICE_DISTRIBUTIONS_ALL AID,
+                AP_INVOICE_DISTRIBUTIONS_ALL AID2,
+                AP_INVOICES_ALL AI2
+          WHERE AID.INVOICE_ID = P_STD_INV_ID
+            AND AID.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+            AND NVL(AID.REVERSAL_FLAG, 'N') != 'Y'
+            AND AID.AMOUNT < 0
+            AND AID.PREPAY_DISTRIBUTION_ID = AID2.INVOICE_DISTRIBUTION_ID
+            AND AID2.INVOICE_ID = AI2.INVOICE_ID
+            AND AI2.INVOICE_NUM = P_PREPAY_INV_NUM
+            AND AI2.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
+            AND AI2.ORG_ID = P_ORG_ID
+          ORDER BY AID.INVOICE_DISTRIBUTION_ID;
+   -- PROCESS_ONE_PREPAY_UNAPPLY 主处理开始
+   BEGIN
+      RETCODE := '0';
+      ERRBUF  := NULL;
+
+      FOR R_UNAPPLY IN C_UNAPPLY LOOP
+         -- 逐条取消核销记录处理
+         BEGIN
+            L_VENDOR_ID      := R_UNAPPLY.VENDOR_ID;
+            L_VENDOR_SITE_ID := R_UNAPPLY.VENDOR_SITE_ID;
+            V_RETCODE        := G_STATUS_NEW;
+            V_ERROR_MSG      := '准备取消核销预付款发票:' || R_UNAPPLY.PREPAY_NUM;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+
+            -- 3. 员工报销来源如果取消核销中间表未带供应商，需反查原 HEC 发票员工编号并转换为 EBS 员工供应商
+            IF R_UNAPPLY.PROXY_USER = G_FK_PROXY_CODE AND L_VENDOR_ID IS NULL THEN
+               BEGIN
+                  SELECT RIH.VENDOR_NUM
+                    INTO V_ERROR_MSG
+                    FROM CUX_REIMB_INVOICE_H RIH
+                   WHERE RIH.INVOICE_NUM = R_UNAPPLY.APPLY_NUM
+                     AND RIH.SOURCE = G_DOC_SOURCE
+                     AND ROWNUM = 1;
+                  L_VENDOR_ID := TO_NUMBER(V_ERROR_MSG);
+               EXCEPTION
+                  WHEN OTHERS THEN
+                     V_RETCODE    := G_STATUS_ERROR;
+                     V_ERROR_CODE := '2000';
+                     V_ERROR_MSG  := '获取发票员工编号失败！';
+                     RAISE ERROR1_EXP;
+               END;
+
+               GET_VENDOR_INFO(X_VENDOR_ID      => L_VENDOR_ID,
+                               X_VENDOR_SITE_ID => L_VENDOR_SITE_ID,
+                               P_EMPLOYEE_NO    => V_ERROR_MSG,
+                               P_ORG_ID         => P_ORG_ID);
+
+               IF L_VENDOR_ID IS NULL THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '2000';
+                  V_ERROR_MSG  := '获取员工供应商失败！';
+                  RAISE ERROR1_EXP;
+               END IF;
+            END IF;
+
+            -- 4. 获取 ERP 帐套信息
+            BEGIN
+               SELECT HOU.SET_OF_BOOKS_ID
+                 INTO V_SET_OF_BOOKS_ID
+                 FROM HR_OPERATING_UNITS HOU
+                WHERE HOU.ORGANIZATION_ID = P_ORG_ID;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '2001';
+                  V_ERROR_MSG  := '获取ERP帐套信息错误.';
+                  RAISE ERROR1_EXP;
+            END;
+
+            -- 5. 校验标准发票必须存在
+            BEGIN
+               SELECT A.INVOICE_ID
+                 INTO V_INVOICE_ID
+                 FROM AP_INVOICES_ALL A
+                WHERE A.INVOICE_NUM = R_UNAPPLY.APPLY_NUM
+                  AND A.VENDOR_ID = L_VENDOR_ID
+                  AND A.INVOICE_CURRENCY_CODE = R_UNAPPLY.CURRENCY_CODE
+                  AND A.ORG_ID = R_UNAPPLY.ORG_ID;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '2010';
+                  V_ERROR_MSG  := '找不到费用发票对应的ERP发票，无法取消核销.';
+                  RAISE ERROR1_EXP;
+            END;
+
+            -- 6. 校验预付款发票必须存在
+            BEGIN
+               SELECT AIA.INVOICE_ID
+                 INTO V_PREPAY_INVOICE_ID
+                 FROM AP_INVOICES_ALL AIA
+                WHERE AIA.VENDOR_ID = L_VENDOR_ID
+                  AND AIA.INVOICE_NUM = R_UNAPPLY.PREPAY_NUM
+                  AND AIA.ORG_ID = R_UNAPPLY.ORG_ID
+                  AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
+                  AND AIA.INVOICE_CURRENCY_CODE = R_UNAPPLY.CURRENCY_CODE;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '2004';
+                  V_ERROR_MSG  := '该供应商、该币种对应的预付款发票不存在ERP系统.';
+                  RAISE ERROR1_EXP;
+            END;
+
+            -- 7. 校验 AP 会计期必须打开
+            BEGIN
+               SELECT GPS.PERIOD_NAME
+                 INTO V_PERIOD_NAME
+                 FROM GL_PERIOD_STATUSES GPS,
+                      FND_APPLICATION FA
+                WHERE GPS.SET_OF_BOOKS_ID = V_SET_OF_BOOKS_ID
+                  AND GPS.APPLICATION_ID = FA.APPLICATION_ID
+                  AND GPS.CLOSING_STATUS = 'O'
+                  AND FA.APPLICATION_SHORT_NAME = 'SQLAP'
+                  AND TRUNC(R_UNAPPLY.APPLY_DATE) BETWEEN GPS.START_DATE AND GPS.END_DATE;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '2006';
+                  V_ERROR_MSG  := 'AP 会计期没有打开.';
+                  RAISE ERROR1_EXP;
+            END;
+
+            -- 8. 校验标准发票与预付款发票之间是否存在核销关系
+            V_TOTAL_UNAPPLIED := 0;
+            FOR R_DIST IN C_PREPAY_DISTS(V_INVOICE_ID, R_UNAPPLY.PREPAY_NUM) LOOP
+               V_TOTAL_UNAPPLIED := V_TOTAL_UNAPPLIED + R_DIST.APPLIED_AMOUNT;
+            END LOOP;
+
+            IF V_TOTAL_UNAPPLIED = 0 THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '2008';
+               V_ERROR_MSG  := '标准发票' || R_UNAPPLY.APPLY_NUM || '与预付款发票' ||
+                               R_UNAPPLY.PREPAY_NUM || '之间不存在核销关系，无法取消核销.';
+               RAISE ERROR1_EXP;
+            END IF;
+
+            -- 9. 校验取消核销金额与已核销金额是否一致
+            IF R_UNAPPLY.AMOUNT <> V_TOTAL_UNAPPLIED THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '2009';
+               V_ERROR_MSG  := '取消核销金额(' || R_UNAPPLY.AMOUNT ||
+                               ')与已核销金额(' || V_TOTAL_UNAPPLIED ||
+                               ')不一致，请确认取消核销金额.';
+               RAISE ERROR1_EXP;
+            END IF;
+
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '数据合法性验证成功，开始取消核销！', P_PACKAGE_NAME => G_PKG_NAME);
+
+            -- 10. 逐一调用 EBS 标准 API 取消核销分布行
+            V_TOTAL_UNAPPLIED := 0;
+            -- vinsion@2026-05-29 修复：UNAPPLY_PREPAY 不存在，改用 UNAPPLY_PREPAY_LINE
+            V_PREPAY_INCLUDED := 'Y';
+            FOR R_DIST IN C_PREPAY_DISTS(V_INVOICE_ID, R_UNAPPLY.PREPAY_NUM) LOOP
+               V_RETURN_RESULT := AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE(
+                                           P_PREPAY_INVOICE_ID => V_PREPAY_INVOICE_ID,
+                                           P_PREPAY_LINE_NUM   => R_DIST.PREPAY_LINE_NUM,
+                                           P_INVOICE_ID        => V_INVOICE_ID,
+                                           P_LINE_NUM          => R_DIST.STD_LINE_NUM,
+                                           P_UNAPPLY_AMOUNT    => R_DIST.APPLIED_AMOUNT,
+                                           P_GL_DATE           => R_UNAPPLY.APPLY_DATE,
+                                           P_PERIOD_NAME       => V_PERIOD_NAME,
+                                           P_PREPAY_INCLUDED   => V_PREPAY_INCLUDED,
+                                           P_USER_ID           => -1,
+                                           P_LAST_UPDATE_LOGIN => -1,
+                                           P_CALLING_SEQUENCE  => '',
+                                           P_ERROR_MESSAGE     => V_API_ERROR_MSG);
+
+               IF NOT V_RETURN_RESULT THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '2012';
+                  V_ERROR_MSG  := '标准发票' || R_UNAPPLY.APPLY_NUM || '与预付款发票' ||
+                                  R_UNAPPLY.PREPAY_NUM || '取消核销分布行失败，分布ID=' ||
+                                  R_DIST.INVOICE_DISTRIBUTION_ID;
+                  RAISE ERROR1_EXP;
+               END IF;
+
+               V_TOTAL_UNAPPLIED := V_TOTAL_UNAPPLIED + R_DIST.APPLIED_AMOUNT;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销分布行成功，分布ID=' || R_DIST.INVOICE_DISTRIBUTION_ID ||
+                       '，金额=' || R_DIST.APPLIED_AMOUNT, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+            END LOOP;
+
+            -- 10.1 vinsion@2026-06-02 修复：取消核销后手动回减标准发票已付金额
+            -- 原因: AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 不更新 AP_INVOICES_ALL.AMOUNT_PAID
+            --       和 AP_PAYMENT_SCHEDULES_ALL，导致取消核销后发票已付金额未减少，
+            --       付款计划 AMOUNT_REMAINING 未恢复，与发票头状态不一致
+            UPDATE AP_INVOICES_ALL
+               SET AMOUNT_PAID         = AMOUNT_PAID - V_TOTAL_UNAPPLIED,
+                   PAYMENT_STATUS_FLAG = CASE
+                     WHEN (AMOUNT_PAID - V_TOTAL_UNAPPLIED) >= INVOICE_AMOUNT THEN 'Y'
+                     WHEN (AMOUNT_PAID - V_TOTAL_UNAPPLIED) > 0 THEN 'P'
+                     ELSE 'N'
+                   END,
+                   LAST_UPDATE_DATE    = SYSDATE,
+                   LAST_UPDATED_BY     = NVL(FND_GLOBAL.USER_ID, -1),
+                   LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+             WHERE INVOICE_ID = V_INVOICE_ID;
+
+            -- 10.2 vinsion@2026-06-02 修复：同步恢复付款计划 AMOUNT_REMAINING 和 PAYMENT_STATUS_FLAG
+            UPDATE AP_PAYMENT_SCHEDULES_ALL
+               SET AMOUNT_REMAINING    = AMOUNT_REMAINING + V_TOTAL_UNAPPLIED,
+                   PAYMENT_STATUS_FLAG = CASE
+                     WHEN (AMOUNT_REMAINING + V_TOTAL_UNAPPLIED) >= GROSS_AMOUNT THEN 'N'
+                     ELSE 'P'
+                   END,
+                   LAST_UPDATE_DATE    = SYSDATE,
+                   LAST_UPDATED_BY     = NVL(FND_GLOBAL.USER_ID, -1),
+                   LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+             WHERE INVOICE_ID = V_INVOICE_ID;
+
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销后更新标准发票已付金额和付款计划，INVOICE_ID=' || V_INVOICE_ID ||
+                    '，减少金额=' || V_TOTAL_UNAPPLIED ||
+                    '，预付款发票=' || R_UNAPPLY.PREPAY_NUM, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+
+            -- 11. 全部分布行取消核销成功，回写接口表完成状态
+            V_RETCODE    := G_STATUS_COMPLETE;
+            V_ERROR_CODE := '2038';
+            V_ERROR_MSG  := '标准发票' || R_UNAPPLY.APPLY_NUM || '与预付款发票' ||
+                            R_UNAPPLY.PREPAY_NUM || '取消核销成功，取消金额=' || V_TOTAL_UNAPPLIED;
+
+            UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => R_UNAPPLY.INTERFACE_ID,
+                                          P_RETURN_STA  => V_RETCODE,
+                                          P_RETURN_CODE => V_ERROR_CODE,
+                                          P_RETURN_MES  => V_ERROR_MSG,
+                                          P_PREPAY_NUM  => R_UNAPPLY.PREPAY_NUM,
+                                          P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
+                                          P_DO_COMMIT => 'Y');
+            ERRBUF := V_ERROR_MSG;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+
+         EXCEPTION
+            -- 异常分支统一记录错误并回写状态，避免失败原因丢失
+            WHEN ERROR1_EXP THEN
+               RETCODE := '2';
+               ROLLBACK;
+               UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => R_UNAPPLY.INTERFACE_ID,
+                                             P_RETURN_STA  => G_STATUS_ERROR,
+                                             P_RETURN_CODE => V_ERROR_CODE,
+                                             P_RETURN_MES  => V_ERROR_MSG,
+                                             P_PREPAY_NUM  => R_UNAPPLY.PREPAY_NUM,
+                                             P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
+                                             P_DO_COMMIT => 'Y');
+               ERRBUF := V_ERROR_MSG;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+            WHEN OTHERS THEN
+               RETCODE      := '2';
+               V_ERROR_CODE := '2011';
+               V_ERROR_MSG  := SUBSTRB(CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_ONE_PREPAY_UNAPPLY',
+                                                               P_BIZ_KEY    => 'APPLY_NUM=' || R_UNAPPLY.APPLY_NUM ||
+                                                                               ',INTERFACE_ID=' || R_UNAPPLY.INTERFACE_ID,
+                                                               P_REQUEST_ID => P_LOCK_REQUEST_ID,
+                                                               P_EXTRA_MSG  => '取消核销接口程序处理出现异常'),
+                                       1,
+                                       1000);
+               ROLLBACK;
+               UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => R_UNAPPLY.INTERFACE_ID,
+                                             P_RETURN_STA  => G_STATUS_ERROR,
+                                             P_RETURN_CODE => V_ERROR_CODE,
+                                             P_RETURN_MES  => V_ERROR_MSG,
+                                             P_PREPAY_NUM  => R_UNAPPLY.PREPAY_NUM,
+                                             P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
+                                             P_DO_COMMIT => 'Y');
+               ERRBUF := V_ERROR_MSG;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+      END LOOP;
+   END PROCESS_ONE_PREPAY_UNAPPLY;
+
+   /*===============================================================
+   *    Program Name:   PROCESS_PREPAY_UNAPPLY
+   *    Author      :   vinsion
+   *    Date        :   2026-05-28
+   *    Purpose     :   处理 HEC 预付款取消核销中间表数据，
+   *                    按公司编码和标准发票号批量处理预付款取消核销关系
+   *    Parameters :
+                 out    ERRBUF         并发程序错误信息
+                 out    RETCODE        并发程序返回状态，0成功，2错误
+                 in     P_COMPANY_CODE 公司编码，可为空
+                 in     P_APPLY_NUM    标准发票号码，传入时只处理单张取消核销
+   *    Return      :   无
+   *    Description :   参考 PROCESS_PREPAY_APPLY 实现模式，
+   *                    先锁定数据、再按 APPLY_NUM 分组逐一取消核销、
+   *                    最后释放剩余锁并汇总结果
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-28   vinsion         Creation
+   ================================================================*/
+   PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF       OUT NOCOPY VARCHAR2,
+                                    RETCODE      OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE IN NUMBER DEFAULT NULL,
+                                    P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL) IS
+      V_RETCODE        VARCHAR2(10);
+      V_ERRBUF         VARCHAR2(1000);
+      L_RUNNING_CNT    NUMBER;
+      L_TOTAL_CNT      NUMBER := 0;
+      L_ERROR_CNT      NUMBER := 0;
+      L_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+      L_LOCK_STATUS    VARCHAR2(1);
+      L_LOCK_MSG       VARCHAR2(4000);
+      L_LOCK_COUNT     NUMBER := 0;
+      L_INIT_STATUS    VARCHAR2(1);
+      L_INIT_MSG       VARCHAR2(4000);
+      L_ERROR_MSG      VARCHAR2(1000);
+      L_LAST_ORG_ID    NUMBER;
+
+      -- 1. 主游标：按 APPLY_NUM 分组，每组对应一张标准发票的取消核销处理
+      CURSOR C_UNAPPLY_NUM IS
+         SELECT CUA.APPLY_NUM,
+                HOU.ORGANIZATION_ID ORG_ID,
+                CUA.ORG_ID COMPANY_CODE
+           FROM CUX_ERP_PREPAY_NUM_UPAPPLY CUA,
+                HR_OPERATING_UNITS HOU
+          WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = CUA.ORG_ID
+            AND (P_COMPANY_CODE IS NULL OR
+                CUA.ORG_ID = P_COMPANY_CODE)
+            AND (CUA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
+            AND CUA.OBJECT_VERSION_NUMBER = 2
+            AND CUA.REQUEST_ID = L_LOCK_REQUEST_ID
+          GROUP BY CUA.APPLY_NUM,
+                   HOU.ORGANIZATION_ID,
+                   CUA.ORG_ID
+          ORDER BY CUA.ORG_ID,
+                   CUA.APPLY_NUM;
+   -- PROCESS_PREPAY_UNAPPLY 主处理开始
+   BEGIN
+      RETCODE := '0';
+      ERRBUF  := NULL;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理 HEC 预付款取消核销，P_COMPANY_CODE=' || P_COMPANY_CODE ||
+              '，P_APPLY_NUM=' || P_APPLY_NUM ||
+              '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID, P_MODULE => 'PROCESS_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+
+      RELEASE_STALE_INTERFACE_LOCKS;
+
+      -- 2. 并发保护：同一组请求参数不允许重复运行
+      SELECT COUNT(1)
+        INTO L_RUNNING_CNT
+        FROM FND_CONCURRENT_REQUESTS FCR
+       WHERE FCR.PHASE_CODE IN ('R')
+         AND FCR.CONCURRENT_PROGRAM_ID = FND_GLOBAL.CONC_PROGRAM_ID
+         AND FCR.REQUEST_ID <> FND_GLOBAL.CONC_REQUEST_ID
+         AND NVL(FCR.ARGUMENT1, '#NULL#') = NVL(TO_CHAR(P_COMPANY_CODE), '#NULL#')
+         AND NVL(FCR.ARGUMENT2, '#NULL#') = NVL(TO_CHAR(P_APPLY_NUM), '#NULL#');
+
+      IF L_RUNNING_CNT > 0 THEN
+         RETCODE := '2';
+         ERRBUF  := '同一个预付款取消核销处理请求不能并发!';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 3. 先抢占当前请求可处理的取消核销记录
+      FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS => L_LOCK_STATUS,
+                                  X_MSG_DATA      => L_LOCK_MSG,
+                                  X_LOCK_COUNT    => L_LOCK_COUNT,
+                                  P_COMPANY_CODE  => P_COMPANY_CODE,
+                                  P_APPLY_NUM     => P_APPLY_NUM);
+
+      IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+         RETCODE := '2';
+         ERRBUF  := L_LOCK_MSG;
+         RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID => NULL,
+                                      P_RELEASE_MSG  => '预付款取消核销锁定失败，释放本请求锁定');
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 4. 逐张标准发票处理取消核销关系；单张失败不影响后续发票继续处理
+      FOR R_UNAPPLY IN C_UNAPPLY_NUM LOOP
+         L_TOTAL_CNT := L_TOTAL_CNT + 1;
+
+         -- 4.1 按当前单据公司编码初始化 AP 职责，跨公司批量时避免重复初始化
+         IF L_LAST_ORG_ID IS NULL OR L_LAST_ORG_ID <> R_UNAPPLY.ORG_ID THEN
+            INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_UNAPPLY.ORG_ID,
+                                 X_RETURN_STATUS => L_INIT_STATUS,
+                                 X_MSG_DATA      => L_INIT_MSG);
+
+            IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               L_ERROR_CNT := L_ERROR_CNT + 1;
+               L_ERROR_MSG := '预付款取消核销职责初始化失败，APPLY_NUM=' ||
+                              R_UNAPPLY.APPLY_NUM ||
+                              '，COMPANY_CODE=' || R_UNAPPLY.COMPANY_CODE ||
+                              '，ORG_ID=' || R_UNAPPLY.ORG_ID ||
+                              '，错误：' || L_INIT_MSG;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => L_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+
+               -- 职责初始化失败时回写当前 APPLY_NUM 下所有锁定记录
+               UPDATE CUX_ERP_PREPAY_NUM_UPAPPLY A
+                  SET A.INT_STATUS        = G_STATUS_ERROR,
+                      A.INT_MES           = SUBSTRB(L_ERROR_MSG, 1, 1000),
+                      A.INT_CODE          = 'INIT_RESP_ERROR',
+                      A.REQUEST_ID        = L_LOCK_REQUEST_ID,
+                      A.LAST_UPDATE_DATE  = SYSDATE,
+                      A.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                      A.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+                WHERE A.APPLY_NUM = R_UNAPPLY.APPLY_NUM
+                  AND A.ORG_ID = R_UNAPPLY.COMPANY_CODE
+                  AND A.OBJECT_VERSION_NUMBER = 2
+                  AND A.REQUEST_ID = L_LOCK_REQUEST_ID;
+               COMMIT;
+               CONTINUE;
+            END IF;
+
+            L_LAST_ORG_ID := R_UNAPPLY.ORG_ID;
+         END IF;
+
+         -- 4.2 单张取消核销逻辑内部完成校验、AP 标准 API 和状态回写
+         PROCESS_ONE_PREPAY_UNAPPLY(RETCODE       => V_RETCODE,
+                                     ERRBUF        => V_ERRBUF,
+                                     P_ORG_ID      => R_UNAPPLY.ORG_ID,
+                                     P_INVOICE_NUM => R_UNAPPLY.APPLY_NUM,
+                                     P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
+
+         IF NVL(V_RETCODE, '0') <> '0' THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+         END IF;
+      END LOOP;
+
+      -- 5. 无数据时输出请求条件
+      IF L_TOTAL_CNT = 0 THEN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数如下', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '公司编码：' || NVL(TO_CHAR(P_COMPANY_CODE), '全部'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '标准发票号：' || P_APPLY_NUM, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '接口无满足条件的预付款取消核销数据可供处理，锁定记录数=' ||
+                 TO_CHAR(L_LOCK_COUNT), P_PACKAGE_NAME => G_PKG_NAME);
+      END IF;
+
+      -- 6. 正常出口释放本请求剩余锁定
+      RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID => NULL,
+                                   P_RELEASE_MSG  => 'HEC 预付款取消核销流程结束，释放本请求锁定');
+
+      -- 7. 汇总请求结果
+      IF L_ERROR_CNT > 0 THEN
+         RETCODE := '2';
+         ERRBUF  := 'HEC 预付款取消核销处理完成，成功=' ||
+                    TO_CHAR(L_TOTAL_CNT - L_ERROR_CNT) ||
+                    '，失败=' || TO_CHAR(L_ERROR_CNT);
+      ELSE
+         RETCODE := '0';
+         ERRBUF  := 'HEC 预付款取消核销处理完成，处理数=' || TO_CHAR(L_TOTAL_CNT);
+      END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         RETCODE := '2';
+         ERRBUF  := CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_PREPAY_UNAPPLY',
+                                         P_BIZ_KEY    => 'APPLY_NUM=' || NVL(P_APPLY_NUM, 'ALL'),
+                                         P_REQUEST_ID => L_LOCK_REQUEST_ID,
+                                         P_EXTRA_MSG  => 'HEC 预付款取消核销处理异常');
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+         -- 8. 异常出口也必须释放本请求锁
+         BEGIN
+            RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID => NULL,
+                                         P_RELEASE_MSG  => 'HEC 预付款取消核销异常退出，释放本请求锁定');
+         EXCEPTION
+            WHEN OTHERS THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '异常出口释放预付款取消核销锁失败：' || SQLCODE || SQLERRM, P_MODULE => 'PROCESS_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+   END PROCESS_PREPAY_UNAPPLY;
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /

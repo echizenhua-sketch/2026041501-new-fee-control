@@ -1872,6 +1872,10 @@ END CUX_DOC_HEC_PCK;
       X_LINE_REC.SEGMENT14           := JSON_EXT.GET_STRING(P_LINE_JSON, 'SEGMENT14');
       X_LINE_REC.SEGMENT15           := JSON_EXT.GET_STRING(P_LINE_JSON, 'SEGMENT15');
 
+      -- 1.4 初始化行级处理状态，后续生成 AP 发票时按行回写 COMPLETE/ERROR。
+      X_LINE_REC.PROCESS_STATUS   := G_NEW_STATUS;
+      X_LINE_REC.PROCESS_MSG      := NULL;
+
       X_LINE_REC.CREATION_DATE     := SYSDATE;
       X_LINE_REC.CREATED_BY        := GET_USER_ID;
       X_LINE_REC.LAST_UPDATE_DATE  := SYSDATE;
@@ -2945,7 +2949,9 @@ END CUX_DOC_HEC_PCK;
                 SEGMENT12,
                 SEGMENT13,
                 SEGMENT14,
-                SEGMENT15)
+                SEGMENT15,
+                PROCESS_STATUS,
+                PROCESS_MSG)
             VALUES
                (L_LINE_TBL(I).INVOICE_INTERFACE_ID,
                 L_LINE_TBL(I).INVOICE_LINE_ID,
@@ -2991,7 +2997,9 @@ END CUX_DOC_HEC_PCK;
                 L_LINE_TBL(I).SEGMENT12,
                 L_LINE_TBL(I).SEGMENT13,
                 L_LINE_TBL(I).SEGMENT14,
-                L_LINE_TBL(I).SEGMENT15);
+                L_LINE_TBL(I).SEGMENT15,
+                L_LINE_TBL(I).PROCESS_STATUS,
+                L_LINE_TBL(I).PROCESS_MSG);
       EXCEPTION
          WHEN E_BULK_ERRORS THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;

@@ -181,6 +181,7 @@ END CUX_DOC_HEC_PCK;
    TYPE T_GL_INTERFACE_TBL IS TABLE OF CUX_HEC_GL_INTERFACE%ROWTYPE INDEX BY PLS_INTEGER;
    TYPE T_INDEX_MAP IS TABLE OF PLS_INTEGER INDEX BY PLS_INTEGER;
    TYPE T_VARCHAR_FLAG_MAP IS TABLE OF VARCHAR2(1) INDEX BY VARCHAR2(500);
+   TYPE T_SEGMENT_VALUE_TBL IS TABLE OF VARCHAR2(150) INDEX BY PLS_INTEGER;
 
    /*===============================================================
      Program Name:   REPLACE_LINE_FEED
@@ -633,13 +634,14 @@ END CUX_DOC_HEC_PCK;
 
      Return      :   NUMBER                -- 解析后的数字
      Description :
-                  数字字段统一先读取原始文本并校验格式，避免非法数字
-                  被 JSON_EXT.GET_NUMBER 静默转为空值后误报必填为空。
+                  接口入参统一按字符串传递，数字字段先读取原始文本并校验格式，
+                  再按文本转换为 NUMBER，避免字符串数字被 JSON number 读取为空。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-06   echizen_hua       Creation
+     V1.1      2026-06-11   echizen_hua       接口数字字段统一按字符串解析，不再依赖 JSON number 类型
    ===============================================================*/
    FUNCTION GET_NUMBER_VALUE(P_JSON_DATA IN JSON,
                              P_KEY       IN VARCHAR2) RETURN NUMBER IS
@@ -650,21 +652,13 @@ END CUX_DOC_HEC_PCK;
       L_NUMBER_TEXT_RAW := L_NUMBER_TEXT;
 
       IF L_NUMBER_TEXT IS NULL THEN
-         BEGIN
-            RETURN JSON_EXT.GET_NUMBER(P_JSON_DATA, P_KEY);
-         EXCEPTION
-            WHEN OTHERS THEN
-               LOG_MSG('数字解析失败: KEY=' || P_KEY || ', ERR=' ||
-                       SQLERRM, 'GET_NUMBER_VALUE');
-               RAISE_APPLICATION_ERROR(-20002,
-                                       '字段【' || P_KEY ||
-                                       '】数字格式错误，请传入合法数字');
-         END;
+         -- 1.1 接口统一传字符串；字段缺失或空字符串时返回 NULL，由后续必填校验决定是否报错。
+         RETURN NULL;
       END IF;
 
       L_NUMBER_TEXT := TRIM(L_NUMBER_TEXT);
 
-      -- 1.1 校验数字字段文本格式，支持正负号、小数和科学计数法，非法文本返回明确字段错误。
+      -- 1.2 校验数字字段文本格式，支持正负号、小数和科学计数法，非法文本返回明确字段错误。
       IF NOT REGEXP_LIKE(L_NUMBER_TEXT,
                          '^[+-]?(([[:digit:]]+(\.[[:digit:]]*)?)|(\.[[:digit:]]+))([eE][+-]?[[:digit:]]+)?$') THEN
          LOG_MSG('数字格式无法识别: KEY=' || P_KEY || ', 原始值=' ||
@@ -675,7 +669,8 @@ END CUX_DOC_HEC_PCK;
       END IF;
 
       BEGIN
-         RETURN JSON_EXT.GET_NUMBER(P_JSON_DATA, P_KEY);
+         -- 1.3 接口统一传字符串，校验通过后必须按文本转换，避免字符串数字被 JSON number 读取为空。
+         RETURN TO_NUMBER(L_NUMBER_TEXT);
       EXCEPTION
          WHEN OTHERS THEN
             LOG_MSG('数字解析失败: KEY=' || P_KEY || ', 原始值=' ||
@@ -771,6 +766,741 @@ END CUX_DOC_HEC_PCK;
    END ADD_REQUIRED_MSG;
 
    /*===============================================================
+     Program Name:   VALIDATE_REIMB_INVOICE_MASTER
+     Author      :   echizen_hua
+     Created     :   2026-06-12
+     Purpose     :   校验应付发票头业务主数据
+     Parameters  :
+                  in     P_HEADER_REC      -- 应付发票头记录
+                  in out X_RETURN_MESG     -- 返回消息
+     Return      :   无
+     Description :
+                  按 HEC 接收要求前置校验供应商、发票类型、公司、
+                  供应商地点、收款户名账号和银行分行信息，避免无效
+                  主数据进入中间表后才在处理包失败。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-12   echizen_hua       Creation
+     V1.1      2026-06-12   echizen_hua       VENDOR_NUM 必填及有效性校验
+                                                仅在 ATTRIBUTE12='1'(供应商)时执行，
+                                                员工场景跳过。
+   ===============================================================*/
+   PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
+                                           X_RETURN_MESG IN OUT VARCHAR2) IS
+      L_VENDOR_ID           PO_VENDORS.VENDOR_ID%TYPE;
+      L_VENDOR_TYPE_CODE    PO_VENDORS.VENDOR_TYPE_LOOKUP_CODE%TYPE;
+      L_IS_EMPLOYEE_VENDOR  BOOLEAN := FALSE;
+      L_VENDOR_COUNT        NUMBER := 0;
+      L_ORG_ID              HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_ORG_COUNT           NUMBER := 0;
+      L_VENDOR_SITE_COUNT   NUMBER := 0;
+      L_BANK_COUNT          NUMBER := 0;
+      L_BRANCH_COUNT        NUMBER := 0;
+      L_BRANCH_NUMBER_COUNT NUMBER := 0;
+      L_BANK_ACCOUNT_COUNT  NUMBER := 0;
+      L_BANK_MATCH_COUNT    NUMBER := 0;
+   BEGIN
+      LOG_MSG('开始校验应付发票头业务主数据，INVOICE_INTERFACE_ID=' ||
+              P_HEADER_REC.INVOICE_INTERFACE_ID,
+              'VALIDATE_REIMB_INVOICE_MASTER');
+
+      -- 1. ATTRIBUTE12=0 表示员工，ATTRIBUTE12=1 表示供应商；供应商编码必填仅适用于供应商场景。
+      L_IS_EMPLOYEE_VENDOR := NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '0';
+
+      -- 1.1 全场景强制校验 HEC 应付发票头业务字段必填，补齐表约束之外的接收要求。
+      -- 1.2 VENDOR_NUM 必填校验仅在 ATTRIBUTE12='1'（供应商）时执行，员工场景跳过。
+      IF NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '1' THEN
+         ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_NUM, 'VENDOR_NUM', X_RETURN_MESG);
+      END IF;
+      ADD_REQUIRED_MSG(P_HEADER_REC.OPP_NAME, 'OPP_NAME', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_CODE, 'OPP_ACCOUNT_CODE', X_RETURN_MESG);
+      ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_BANK, 'OPP_ACCOUNT_BANK', X_RETURN_MESG);
+
+      -- 2. 校验发票类型白名单，口径限定为 HEC 当前允许接收的三类 AP 发票类型。
+      IF P_HEADER_REC.INVOICE_TYPE_LOOKUP_CODE IS NOT NULL
+         AND UPPER(TRIM(P_HEADER_REC.INVOICE_TYPE_LOOKUP_CODE)) NOT IN
+             ('MIXED', 'EXPENSE REPORT', 'CREDIT') THEN
+         APPEND_RETURN_MSG('字段【INVOICE_TYPE_LOOKUP_CODE】取值无效，当前值=' ||
+                           P_HEADER_REC.INVOICE_TYPE_LOOKUP_CODE ||
+                           '，允许值为 MIXED、EXPENSE REPORT、CREDIT;',
+                           X_RETURN_MESG);
+      END IF;
+
+      -- 3. 校验供应商编码存在且当前有效；如已回填 VENDOR_ID，同时校验编码与 ID 一致。
+      -- 3.1 供应商编码有效性校验仅在 ATTRIBUTE12='1'（供应商）时执行，员工场景跳过。
+      IF P_HEADER_REC.VENDOR_NUM IS NOT NULL
+         AND NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '1' THEN
+         SELECT COUNT(DISTINCT PV.VENDOR_ID),
+                MAX(PV.VENDOR_ID),
+                MAX(PV.VENDOR_TYPE_LOOKUP_CODE)
+           INTO L_VENDOR_COUNT,
+                L_VENDOR_ID,
+                L_VENDOR_TYPE_CODE
+           FROM PO_VENDORS PV
+          WHERE PV.SEGMENT1 = P_HEADER_REC.VENDOR_NUM
+            AND NVL(PV.ENABLED_FLAG, 'Y') = 'Y'
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PV.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(PV.END_DATE_ACTIVE), TRUNC(SYSDATE));
+
+         IF L_VENDOR_COUNT = 0 THEN
+            APPEND_RETURN_MSG('供应商编码【VENDOR_NUM=' ||
+                              P_HEADER_REC.VENDOR_NUM || '】不存在或已失效;',
+                              X_RETURN_MESG);
+         ELSIF L_VENDOR_COUNT > 1 THEN
+            APPEND_RETURN_MSG('供应商编码【VENDOR_NUM=' ||
+                              P_HEADER_REC.VENDOR_NUM || '】匹配到多个有效供应商;',
+                              X_RETURN_MESG);
+         ELSIF P_HEADER_REC.VENDOR_ID IS NOT NULL
+               AND P_HEADER_REC.VENDOR_ID <> L_VENDOR_ID THEN
+            APPEND_RETURN_MSG('供应商编码【VENDOR_NUM=' ||
+                              P_HEADER_REC.VENDOR_NUM ||
+                              '】与 VENDOR_ID=' || P_HEADER_REC.VENDOR_ID ||
+                              '不匹配;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 3.1 非员工供应商必须在接收侧提供或回填供应商地点；员工场景由处理包按 OFFICE 补齐地点。
+      IF NOT L_IS_EMPLOYEE_VENDOR THEN
+         ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_SITE_ID, 'VENDOR_SITE_ID', X_RETURN_MESG);
+      END IF;
+
+      -- 4. 校验公司编码存在且当前有效；ORG_ID 在当前中间表中保存 HR_OPERATING_UNITS.SHORT_CODE。
+      IF P_HEADER_REC.ORG_ID IS NOT NULL THEN
+         SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
+                MAX(HOU.ORGANIZATION_ID)
+           INTO L_ORG_COUNT,
+                L_ORG_ID
+           FROM HR_OPERATING_UNITS HOU
+          WHERE CASE
+                   WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                    TO_NUMBER(HOU.SHORT_CODE)
+                END = P_HEADER_REC.ORG_ID
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
+
+         IF L_ORG_COUNT = 0 THEN
+            APPEND_RETURN_MSG('公司编码【ORG_ID=' || P_HEADER_REC.ORG_ID ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         ELSIF L_ORG_COUNT > 1 THEN
+            APPEND_RETURN_MSG('公司编码【ORG_ID=' || P_HEADER_REC.ORG_ID ||
+                              '】匹配到多个有效 OU;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 5. 校验供应商地点 ID 与供应商、公司 OU 匹配，并且地点未失效。
+      IF P_HEADER_REC.VENDOR_SITE_ID IS NOT NULL
+         AND L_VENDOR_COUNT = 1
+         AND L_ORG_COUNT = 1 THEN
+         SELECT COUNT(1)
+           INTO L_VENDOR_SITE_COUNT
+           FROM PO_VENDOR_SITES_ALL PVSA
+          WHERE PVSA.VENDOR_SITE_ID = P_HEADER_REC.VENDOR_SITE_ID
+            AND PVSA.VENDOR_ID = L_VENDOR_ID
+            AND PVSA.ORG_ID = L_ORG_ID
+            AND (PVSA.INACTIVE_DATE IS NULL OR
+                TRUNC(PVSA.INACTIVE_DATE) > TRUNC(SYSDATE))
+            AND (PVSA.END_DATE_ACTIVE IS NULL OR
+                TRUNC(PVSA.END_DATE_ACTIVE) > TRUNC(SYSDATE));
+
+         IF L_VENDOR_SITE_COUNT = 0 THEN
+            APPEND_RETURN_MSG('供应商地点【VENDOR_SITE_ID=' ||
+                              P_HEADER_REC.VENDOR_SITE_ID ||
+                              '】不存在、已失效，或与供应商编码/公司编码不匹配;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 6. ERP 银行/分行 Party ID 允许为空；传值时分别校验银行、分行和对方开户行编码存在且有效，再校验三者属于同一有效支行。
+      IF P_HEADER_REC.ERP_BANK_PARTY_ID IS NOT NULL THEN
+         SELECT COUNT(1)
+           INTO L_BANK_COUNT
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BANK_PARTY_ID = P_HEADER_REC.ERP_BANK_PARTY_ID
+            AND (CBB.BANK_END_DATE IS NULL OR
+                TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE));
+
+         IF L_BANK_COUNT = 0 THEN
+            APPEND_RETURN_MSG('收款方开户银行【ERP_BANK_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BANK_PARTY_ID ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      IF P_HEADER_REC.ERP_BRANCH_PARTY_ID IS NOT NULL THEN
+         SELECT COUNT(1)
+           INTO L_BRANCH_COUNT
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BRANCH_PARTY_ID = P_HEADER_REC.ERP_BRANCH_PARTY_ID
+            AND (CBB.END_DATE IS NULL OR
+                TRUNC(CBB.END_DATE) > TRUNC(SYSDATE));
+
+         IF L_BRANCH_COUNT = 0 THEN
+            APPEND_RETURN_MSG('收款方开户分行【ERP_BRANCH_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BRANCH_PARTY_ID ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 7. 按供应商同步 GET_VENDOR_INFO 的银行账户口径，校验对方银行账号和支行编码组合有效。
+      IF P_HEADER_REC.OPP_ACCOUNT_CODE IS NOT NULL
+         AND P_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
+         IF L_VENDOR_COUNT = 1 THEN
+            SELECT COUNT(1)
+              INTO L_BANK_ACCOUNT_COUNT
+              FROM AP_SUPPLIERS ASS
+              JOIN IBY.IBY_ACCOUNT_OWNERS IAO
+                ON IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
+              JOIN IBY.IBY_EXT_BANK_ACCOUNTS IEBA
+                ON IEBA.EXT_BANK_ACCOUNT_ID = IAO.EXT_BANK_ACCOUNT_ID
+              LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
+                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+             WHERE ASS.VENDOR_ID = L_VENDOR_ID
+               AND NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
+                   P_HEADER_REC.OPP_ACCOUNT_CODE
+               AND (TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK OR
+                   IEB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK)
+               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
+                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE))
+               AND EXISTS
+             (SELECT 1
+                      FROM IBY.IBY_PMT_INSTR_USES_ALL PIU
+                      JOIN IBY.IBY_EXTERNAL_PAYEES_ALL EPA
+                        ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
+                     WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                       AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                       AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                       AND NVL(PIU.END_DATE, SYSDATE + 1) > SYSDATE
+                       AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                       AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE);
+         ELSE
+            SELECT COUNT(1)
+              INTO L_BANK_ACCOUNT_COUNT
+              FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
+              LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
+                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+             WHERE NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
+                   P_HEADER_REC.OPP_ACCOUNT_CODE
+               AND (TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK OR
+                   IEB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK)
+               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
+                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE));
+         END IF;
+
+         IF L_BANK_ACCOUNT_COUNT = 0 THEN
+            APPEND_RETURN_MSG('对方银行账号和支行编码不匹配或已失效，OPP_ACCOUNT_CODE=' ||
+                              P_HEADER_REC.OPP_ACCOUNT_CODE ||
+                              '，OPP_ACCOUNT_BANK=' ||
+                              P_HEADER_REC.OPP_ACCOUNT_BANK || ';',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 8. 支行编码同时兼容 IBY_EXT_BANK_ACCOUNTS.BRANCH_ID 和 GET_VENDOR_INFO 输出的 BRANCH_NUMBER。
+      IF P_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
+         SELECT COUNT(1)
+           INTO L_BRANCH_NUMBER_COUNT
+           FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
+           LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
+             ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+          WHERE (TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK OR
+                IEB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK)
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE));
+
+         IF L_BRANCH_NUMBER_COUNT = 0 THEN
+            APPEND_RETURN_MSG('对方开户行【OPP_ACCOUNT_BANK=' ||
+                              P_HEADER_REC.OPP_ACCOUNT_BANK ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      -- 9. 如传入 ERP 银行/分行 Party ID，继续校验其与对方支行编码归属同一 CE 有效支行。
+      IF P_HEADER_REC.ERP_BANK_PARTY_ID IS NOT NULL
+         AND P_HEADER_REC.ERP_BRANCH_PARTY_ID IS NOT NULL
+         AND P_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL
+         AND L_BANK_COUNT > 0
+         AND L_BRANCH_COUNT > 0
+         AND L_BRANCH_NUMBER_COUNT > 0 THEN
+         SELECT COUNT(1)
+           INTO L_BANK_MATCH_COUNT
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BANK_PARTY_ID = P_HEADER_REC.ERP_BANK_PARTY_ID
+            AND CBB.BRANCH_PARTY_ID = P_HEADER_REC.ERP_BRANCH_PARTY_ID
+            AND (CBB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK OR EXISTS
+                 (SELECT 1
+                    FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
+                   WHERE TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK
+                     AND EXISTS
+                   (SELECT 1
+                            FROM APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
+                           WHERE IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                             AND IEB.BRANCH_NUMBER = CBB.BRANCH_NUMBER)))
+            AND (CBB.BANK_END_DATE IS NULL OR
+                TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
+            AND (CBB.END_DATE IS NULL OR
+                TRUNC(CBB.END_DATE) > TRUNC(SYSDATE));
+
+         IF L_BANK_MATCH_COUNT = 0 THEN
+            APPEND_RETURN_MSG('收款方开户银行、开户分行与对方开户行不匹配，ERP_BANK_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BANK_PARTY_ID ||
+                              '，ERP_BRANCH_PARTY_ID=' ||
+                              P_HEADER_REC.ERP_BRANCH_PARTY_ID ||
+                              '，OPP_ACCOUNT_BANK=' ||
+                              P_HEADER_REC.OPP_ACCOUNT_BANK || ';',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
+
+      IF X_RETURN_MESG IS NULL THEN
+         LOG_MSG('应付发票头业务主数据校验通过',
+                 'VALIDATE_REIMB_INVOICE_MASTER');
+      ELSE
+         LOG_MSG('应付发票头业务主数据校验失败：' || X_RETURN_MESG,
+                 'VALIDATE_REIMB_INVOICE_MASTER');
+      END IF;
+   END VALIDATE_REIMB_INVOICE_MASTER;
+
+   /*===============================================================
+     Program Name:   VALIDATE_GL_PARENT_SEGMENTS
+     Author      :   echizen_hua
+     Created     :   2026-06-11
+     Purpose     :   校验总账科目组合各段不允许使用父值
+     Parameters  :
+                  in     P_GL_REC        -- 日记账记录
+                  in     P_PREFIX        -- 行级错误前缀
+                  in out X_RETURN_MESG   -- 返回消息
+     Return      :   无
+     Description :
+                  按 OU_CODE 对应账套的科目结构和值集拆分 CONCATENATED_SEGMENTS，
+                  如任一段在 FND_FLEX_VALUES 中 SUMMARY_FLAG=Y，则判定为父值并返回错误。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-11   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE VALIDATE_GL_PARENT_SEGMENTS(P_GL_REC      IN CUX_HEC_GL_INTERFACE%ROWTYPE,
+                                         P_PREFIX      IN VARCHAR2,
+                                         X_RETURN_MESG IN OUT VARCHAR2) IS
+      L_SET_OF_BOOKS_ID      NUMBER;
+      L_CHART_OF_ACCOUNTS_ID NUMBER;
+      L_SEGMENT_VALUES       T_SEGMENT_VALUE_TBL;
+      L_SEGMENT_COUNT        PLS_INTEGER := 0;
+      L_EXPECT_SEGMENT_COUNT PLS_INTEGER := 0;
+      L_PARENT_COUNT         NUMBER;
+      L_CONCAT_SEGMENTS      VARCHAR2(4000);
+      L_START_POS            PLS_INTEGER := 1;
+      L_DOT_POS              PLS_INTEGER;
+   BEGIN
+      IF P_GL_REC.OU_CODE IS NULL OR P_GL_REC.CONCATENATED_SEGMENTS IS NULL THEN
+         RETURN;
+      END IF;
+
+      -- 1. 按 OU_CODE 获取账套和科目结构，接收阶段与导入阶段保持同一口径。
+      BEGIN
+         SELECT TO_NUMBER(HOU.SET_OF_BOOKS_ID),
+                SOB.CHART_OF_ACCOUNTS_ID
+           INTO L_SET_OF_BOOKS_ID,
+                L_CHART_OF_ACCOUNTS_ID
+           FROM HR_OPERATING_UNITS HOU,
+                GL_SETS_OF_BOOKS SOB
+          WHERE SOB.SET_OF_BOOKS_ID = TO_NUMBER(HOU.SET_OF_BOOKS_ID)
+            AND HOU.SHORT_CODE = TO_CHAR(P_GL_REC.OU_CODE);
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.OU_CODE: 未找到对应账套或科目结构，OU_CODE=' ||
+                              P_GL_REC.OU_CODE || '; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN TOO_MANY_ROWS THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.OU_CODE: 匹配到多个 OU，OU_CODE=' ||
+                              P_GL_REC.OU_CODE || '; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN INVALID_NUMBER THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.OU_CODE: 对应账套ID不是数字，OU_CODE=' ||
+                              P_GL_REC.OU_CODE || '; ',
+                              X_RETURN_MESG);
+            RETURN;
+      END;
+
+      -- 2. 拆分科目组合，按点号逐段截取，保留空段以便段数和值位置校验准确。
+      L_CONCAT_SEGMENTS := P_GL_REC.CONCATENATED_SEGMENTS || '.';
+      LOOP
+         L_DOT_POS := INSTR(L_CONCAT_SEGMENTS, '.', L_START_POS);
+         EXIT WHEN L_DOT_POS = 0;
+
+         L_SEGMENT_COUNT := L_SEGMENT_COUNT + 1;
+         L_SEGMENT_VALUES(L_SEGMENT_COUNT) := SUBSTR(L_CONCAT_SEGMENTS,
+                                                     L_START_POS,
+                                                     L_DOT_POS - L_START_POS);
+         L_START_POS := L_DOT_POS + 1;
+      END LOOP;
+
+      SELECT COUNT(1)
+        INTO L_EXPECT_SEGMENT_COUNT
+        FROM FND_ID_FLEX_SEGMENTS FIF
+       WHERE FIF.APPLICATION_ID = 101
+         AND FIF.ID_FLEX_CODE = 'GL#'
+         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+         AND FIF.ENABLED_FLAG = 'Y';
+
+      IF L_SEGMENT_COUNT <> L_EXPECT_SEGMENT_COUNT THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.CONCATENATED_SEGMENTS: 科目组合段数不正确，当前段数=' ||
+                           L_SEGMENT_COUNT || '，应为=' || L_EXPECT_SEGMENT_COUNT ||
+                           '，值=' || P_GL_REC.CONCATENATED_SEGMENTS || '; ',
+                           X_RETURN_MESG);
+         RETURN;
+      END IF;
+
+      -- 3. 逐段检查 SUMMARY_FLAG，父值不能作为接收接口的明细科目段值。
+      FOR REC_SEG IN (SELECT FIF.SEGMENT_NUM,
+                             FIF.APPLICATION_COLUMN_NAME,
+                             FIF.FLEX_VALUE_SET_ID
+                        FROM FND_ID_FLEX_SEGMENTS FIF
+                       WHERE FIF.APPLICATION_ID = 101
+                         AND FIF.ID_FLEX_CODE = 'GL#'
+                         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+                         AND FIF.ENABLED_FLAG = 'Y'
+                       ORDER BY FIF.SEGMENT_NUM) LOOP
+         SELECT COUNT(1)
+           INTO L_PARENT_COUNT
+           FROM FND_FLEX_VALUES FFV
+          WHERE FFV.FLEX_VALUE_SET_ID = REC_SEG.FLEX_VALUE_SET_ID
+            AND FFV.FLEX_VALUE = L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM)
+            AND NVL(FFV.SUMMARY_FLAG, 'N') = 'Y';
+
+         IF L_PARENT_COUNT > 0 THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.CONCATENATED_SEGMENTS: 第' ||
+                              REC_SEG.SEGMENT_NUM || '段值【' ||
+                              L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM) ||
+                              '】为父值，不允许接收; ',
+                              X_RETURN_MESG);
+            LOG_MSG('日记账科目组合父值校验失败，OU_CODE=' || P_GL_REC.OU_CODE ||
+                    '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
+                    '，SEGMENT_NUM=' || REC_SEG.SEGMENT_NUM ||
+                    '，SEGMENT_VALUE=' || L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM),
+                    'VALIDATE_GL_PARENT_SEGMENTS');
+         END IF;
+      END LOOP;
+   END VALIDATE_GL_PARENT_SEGMENTS;
+
+   /*===============================================================
+     Program Name:   VALIDATE_REIMB_LINE_SEGMENTS
+     Author      :   echizen_hua
+     Created     :   2026-06-12
+     Purpose     :   校验应付发票行科目 7 段是否为有效明细值
+     Parameters  :
+                  in     P_COMPANY_CODE   -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_LINE_REC       -- 发票行记录
+                  in     P_PREFIX         -- 行级错误前缀
+                  in out X_RETURN_MESG    -- 返回消息
+     Return      :   无
+     Description :
+                  按公司编码对应账套的科目结构，校验 SEGMENT1~SEGMENT7
+                  在各自值集中必须存在、已启用、当前日期有效，
+                  且不能是 SUMMARY_FLAG='Y' 的父值。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-12   echizen_hua       Creation
+    ===============================================================*/
+   PROCEDURE VALIDATE_REIMB_LINE_SEGMENTS(P_COMPANY_CODE IN NUMBER,
+                                          P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
+                                          P_PREFIX        IN VARCHAR2,
+                                          X_RETURN_MESG   IN OUT VARCHAR2) IS
+      L_CHART_OF_ACCOUNTS_ID NUMBER;
+      L_SEGMENT_META_COUNT   NUMBER := 0;
+      L_VALUE_COUNT          NUMBER := 0;
+      L_PARENT_COUNT         NUMBER := 0;
+      L_SEGMENT_INDEX        PLS_INTEGER;
+      L_SEGMENT_VALUES       T_SEGMENT_VALUE_TBL;
+   BEGIN
+      IF P_COMPANY_CODE IS NULL THEN
+         RETURN;
+      END IF;
+
+      -- 1. 先把接收报文中的 7 段值按字段顺序装入数组，便于后续按段号统一遍历校验。
+      L_SEGMENT_VALUES(1) := P_LINE_REC.SEGMENT1;
+      L_SEGMENT_VALUES(2) := P_LINE_REC.SEGMENT2;
+      L_SEGMENT_VALUES(3) := P_LINE_REC.SEGMENT3;
+      L_SEGMENT_VALUES(4) := P_LINE_REC.SEGMENT4;
+      L_SEGMENT_VALUES(5) := P_LINE_REC.SEGMENT5;
+      L_SEGMENT_VALUES(6) := P_LINE_REC.SEGMENT6;
+      L_SEGMENT_VALUES(7) := P_LINE_REC.SEGMENT7;
+
+      -- 2. 按公司编码找到账套科目结构，接收阶段与处理包生成 CCID 使用同一套 COA 口径。
+      BEGIN
+         SELECT SOB.CHART_OF_ACCOUNTS_ID
+           INTO L_CHART_OF_ACCOUNTS_ID
+           FROM HR_OPERATING_UNITS HOU,
+                GL_SETS_OF_BOOKS SOB
+          WHERE SOB.SET_OF_BOOKS_ID = TO_NUMBER(HOU.SET_OF_BOOKS_ID)
+            AND HOU.SHORT_CODE = TO_CHAR(P_COMPANY_CODE);
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 未找到公司编码【' ||
+                              P_COMPANY_CODE || '】对应的账套科目结构; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN TOO_MANY_ROWS THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 公司编码【' ||
+                              P_COMPANY_CODE || '】匹配到多个账套科目结构; ',
+                              X_RETURN_MESG);
+            RETURN;
+         WHEN INVALID_NUMBER THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 公司编码【' ||
+                              P_COMPANY_CODE || '】对应账套ID不是数字; ',
+                              X_RETURN_MESG);
+            RETURN;
+      END;
+
+      -- 3. 确认当前 COA 已定义完整的 7 段字段，避免账套结构异常时误按空值集做校验。
+      SELECT COUNT(1)
+        INTO L_SEGMENT_META_COUNT
+        FROM FND_ID_FLEX_SEGMENTS FIF
+       WHERE FIF.APPLICATION_ID = 101
+         AND FIF.ID_FLEX_CODE = 'GL#'
+         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+         AND FIF.ENABLED_FLAG = 'Y'
+         AND FIF.APPLICATION_COLUMN_NAME IN
+             ('SEGMENT1',
+              'SEGMENT2',
+              'SEGMENT3',
+              'SEGMENT4',
+              'SEGMENT5',
+              'SEGMENT6',
+              'SEGMENT7');
+
+      IF L_SEGMENT_META_COUNT <> 7 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.SEGMENT1~SEGMENT7: 账套【' ||
+                           L_CHART_OF_ACCOUNTS_ID ||
+                           '】未配置完整的 7 段科目结构，当前段定义数=' ||
+                           L_SEGMENT_META_COUNT || '; ',
+                           X_RETURN_MESG);
+         RETURN;
+      END IF;
+
+      -- 4. 逐段校验：值必须在对应值集中存在且有效，同时不能是父值。
+      FOR REC_SEG IN (SELECT FIF.APPLICATION_COLUMN_NAME,
+                             FIF.FLEX_VALUE_SET_ID,
+                             FVS.FLEX_VALUE_SET_NAME
+                        FROM FND_ID_FLEX_SEGMENTS FIF,
+                             FND_FLEX_VALUE_SETS FVS
+                       WHERE FVS.FLEX_VALUE_SET_ID = FIF.FLEX_VALUE_SET_ID
+                         AND FIF.APPLICATION_ID = 101
+                         AND FIF.ID_FLEX_CODE = 'GL#'
+                         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+                         AND FIF.ENABLED_FLAG = 'Y'
+                         AND FIF.APPLICATION_COLUMN_NAME IN
+                             ('SEGMENT1',
+                              'SEGMENT2',
+                              'SEGMENT3',
+                              'SEGMENT4',
+                              'SEGMENT5',
+                              'SEGMENT6',
+                              'SEGMENT7')
+                       ORDER BY TO_NUMBER(REPLACE(FIF.APPLICATION_COLUMN_NAME,
+                                                  'SEGMENT',
+                                                  ''))) LOOP
+         L_SEGMENT_INDEX := TO_NUMBER(REPLACE(REC_SEG.APPLICATION_COLUMN_NAME,
+                                              'SEGMENT',
+                                              ''));
+
+         SELECT COUNT(1),
+                SUM(CASE
+                       WHEN NVL(FFV.SUMMARY_FLAG, 'N') = 'Y' THEN
+                        1
+                       ELSE
+                        0
+                    END)
+           INTO L_VALUE_COUNT,
+                L_PARENT_COUNT
+           FROM FND_FLEX_VALUES FFV
+          WHERE FFV.FLEX_VALUE_SET_ID = REC_SEG.FLEX_VALUE_SET_ID
+            AND FFV.FLEX_VALUE = L_SEGMENT_VALUES(L_SEGMENT_INDEX)
+            AND NVL(FFV.ENABLED_FLAG, 'Y') = 'Y'
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FFV.START_DATE_ACTIVE),
+                                           TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(FFV.END_DATE_ACTIVE),
+                                           TRUNC(SYSDATE));
+
+         IF L_VALUE_COUNT = 0 THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.' || REC_SEG.APPLICATION_COLUMN_NAME ||
+                              ': 值集【' || REC_SEG.FLEX_VALUE_SET_NAME ||
+                              '】中不存在有效值【' ||
+                              L_SEGMENT_VALUES(L_SEGMENT_INDEX) || '】; ',
+                              X_RETURN_MESG);
+            LOG_MSG('报销发票行科目段值不存在或已失效，COMPANY_CODE=' || P_COMPANY_CODE ||
+                    '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
+                    '，' || REC_SEG.APPLICATION_COLUMN_NAME || '=' ||
+                    L_SEGMENT_VALUES(L_SEGMENT_INDEX) ||
+                    '，VALUE_SET=' || REC_SEG.FLEX_VALUE_SET_NAME,
+                    'VALIDATE_REIMB_LINE_SEGMENTS');
+         ELSIF NVL(L_PARENT_COUNT, 0) > 0 THEN
+            APPEND_RETURN_MSG(P_PREFIX || '.' || REC_SEG.APPLICATION_COLUMN_NAME ||
+                              ': 值【' || L_SEGMENT_VALUES(L_SEGMENT_INDEX) ||
+                              '】为父值，不允许接收; ',
+                              X_RETURN_MESG);
+            LOG_MSG('报销发票行科目父值校验失败，COMPANY_CODE=' || P_COMPANY_CODE ||
+                    '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
+                    '，' || REC_SEG.APPLICATION_COLUMN_NAME || '=' ||
+                    L_SEGMENT_VALUES(L_SEGMENT_INDEX) ||
+                    '，VALUE_SET=' || REC_SEG.FLEX_VALUE_SET_NAME,
+                    'VALIDATE_REIMB_LINE_SEGMENTS');
+         END IF;
+      END LOOP;
+   END VALIDATE_REIMB_LINE_SEGMENTS;
+
+   /*===============================================================
+     Program Name:   VALIDATE_REIMB_LINE_PO
+     Author      :   echizen_hua
+     Created     :   2026-06-15
+     Purpose     :   校验应付发票行 PO 号是否为当前公司有效标准采购订单
+     Parameters  :
+                  in     P_COMPANY_CODE   -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_LINE_REC       -- 发票行记录
+                  in     P_HEADER_VENDOR_ID      -- 发票头供应商 ID
+                  in     P_HEADER_VENDOR_SITE_ID -- 发票头供应商地点 ID
+                  in     P_PREFIX         -- 行级错误前缀
+                  in out X_RETURN_MESG    -- 返回消息
+     Return      :   无
+     Description :
+                  当行 PO_NUMBER 有值时，按公司编码换算 OU，并校验
+                  PO_HEADERS_ALL 中存在未失效、未取消、未关闭的标准采购订单，
+                  同时校验 PO 头供应商/地点与发票头供应商/地点一致。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-15   echizen_hua       Creation
+     V1.1      2026-06-15   echizen_hua       新增 PO 供应商/地点与发票头一致性校验
+    ===============================================================*/
+   PROCEDURE VALIDATE_REIMB_LINE_PO(P_COMPANY_CODE IN NUMBER,
+                                     P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
+                                     P_HEADER_VENDOR_ID IN NUMBER,
+                                     P_HEADER_VENDOR_SITE_ID IN NUMBER,
+                                     P_PREFIX        IN VARCHAR2,
+                                     X_RETURN_MESG   IN OUT VARCHAR2) IS
+      L_ORG_ID                 HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_ORG_COUNT              NUMBER := 0;
+      L_PO_COUNT               NUMBER := 0;
+      L_PO_VENDOR_ID           PO_HEADERS_ALL.VENDOR_ID%TYPE;
+      L_PO_VENDOR_SITE_ID      PO_HEADERS_ALL.VENDOR_SITE_ID%TYPE;
+   BEGIN
+      IF P_LINE_REC.PO_NUMBER IS NULL THEN
+         RETURN;
+      END IF;
+
+      LOG_MSG('开始校验应付发票行 PO 有效性，COMPANY_CODE=' ||
+              P_COMPANY_CODE || '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+              'VALIDATE_REIMB_LINE_PO');
+
+      -- 1. ORG_ID 接收的是公司编码，先按 HR_OPERATING_UNITS.SHORT_CODE 换算 OU。
+      SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
+             MAX(HOU.ORGANIZATION_ID)
+        INTO L_ORG_COUNT,
+             L_ORG_ID
+        FROM HR_OPERATING_UNITS HOU
+       WHERE CASE
+                WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                 TO_NUMBER(HOU.SHORT_CODE)
+             END = P_COMPANY_CODE
+         AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
+                                AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
+
+      IF L_ORG_COUNT = 0 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER: 公司编码【ORG_ID=' ||
+                           P_COMPANY_CODE || '】不存在或已失效，无法校验 PO 归属; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：公司编码无有效 OU，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 'VALIDATE_REIMB_LINE_PO');
+         RETURN;
+      ELSIF L_ORG_COUNT > 1 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER: 公司编码【ORG_ID=' ||
+                           P_COMPANY_CODE || '】匹配到多个有效 OU，无法校验 PO 归属; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：公司编码匹配多个 OU，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 'VALIDATE_REIMB_LINE_PO');
+         RETURN;
+      END IF;
+
+      -- 2. 校验 PO 头有效性：标准采购订单、当前 OU、未失效、未取消、未关闭，并取 PO 头供应商/地点。
+      SELECT COUNT(DISTINCT PH.PO_HEADER_ID),
+             MAX(PH.VENDOR_ID),
+             MAX(PH.VENDOR_SITE_ID)
+        INTO L_PO_COUNT,
+             L_PO_VENDOR_ID,
+             L_PO_VENDOR_SITE_ID
+        FROM PO_HEADERS_ALL PH
+       WHERE PH.SEGMENT1 = P_LINE_REC.PO_NUMBER
+         AND PH.ORG_ID = L_ORG_ID
+         AND PH.TYPE_LOOKUP_CODE = 'STANDARD'
+         AND NVL(PH.ENABLED_FLAG, 'Y') = 'Y'
+         AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PH.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                AND NVL(TRUNC(PH.END_DATE_ACTIVE), TRUNC(SYSDATE))
+         AND NVL(PH.CANCEL_FLAG, 'N') = 'N'
+         AND NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED');
+
+      IF L_PO_COUNT = 0 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER 取值【' ||
+                           P_LINE_REC.PO_NUMBER ||
+                           '】不存在、已失效、已取消/关闭，或不属于当前公司; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败，COMPANY_CODE=' || P_COMPANY_CODE ||
+                 '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER,
+                 'VALIDATE_REIMB_LINE_PO');
+      ELSIF L_PO_COUNT > 1 THEN
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER 取值【' ||
+                           P_LINE_REC.PO_NUMBER ||
+                           '】在当前公司匹配到多个有效标准采购订单; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：匹配到多个有效标准采购订单，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER ||
+                 '，COUNT=' || L_PO_COUNT,
+                 'VALIDATE_REIMB_LINE_PO');
+      ELSIF NVL(L_PO_VENDOR_ID, -1) <> NVL(P_HEADER_VENDOR_ID, -1)
+            OR NVL(L_PO_VENDOR_SITE_ID, -1) <> NVL(P_HEADER_VENDOR_SITE_ID, -1) THEN
+         -- 3. PO 接收匹配处理包会按 RT.VENDOR_ID/RT.VENDOR_SITE_ID 过滤，接收阶段先拦截不一致数据。
+         APPEND_RETURN_MSG(P_PREFIX || '.PO_NUMBER 取值【' ||
+                           P_LINE_REC.PO_NUMBER ||
+                           '】对应采购订单供应商/地点与发票头不一致，PO供应商ID=' ||
+                           NVL(TO_CHAR(L_PO_VENDOR_ID), '<空>') ||
+                           '，PO供应商地点ID=' ||
+                           NVL(TO_CHAR(L_PO_VENDOR_SITE_ID), '<空>') ||
+                           '，发票头供应商ID=' ||
+                           NVL(TO_CHAR(P_HEADER_VENDOR_ID), '<空>') ||
+                           '，发票头供应商地点ID=' ||
+                           NVL(TO_CHAR(P_HEADER_VENDOR_SITE_ID), '<空>') || '; ',
+                           X_RETURN_MESG);
+         LOG_MSG('应付发票行 PO 校验失败：PO供应商/地点与发票头不一致，COMPANY_CODE=' ||
+                 P_COMPANY_CODE || '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER ||
+                 '，PO_VENDOR_ID=' || NVL(TO_CHAR(L_PO_VENDOR_ID), '<空>') ||
+                 '，PO_VENDOR_SITE_ID=' || NVL(TO_CHAR(L_PO_VENDOR_SITE_ID), '<空>') ||
+                 '，HEADER_VENDOR_ID=' || NVL(TO_CHAR(P_HEADER_VENDOR_ID), '<空>') ||
+                 '，HEADER_VENDOR_SITE_ID=' || NVL(TO_CHAR(P_HEADER_VENDOR_SITE_ID), '<空>'),
+                 'VALIDATE_REIMB_LINE_PO');
+      ELSE
+         LOG_MSG('应付发票行 PO 校验通过，COMPANY_CODE=' || P_COMPANY_CODE ||
+                 '，ORG_ID=' || L_ORG_ID ||
+                 '，PO_NUMBER=' || P_LINE_REC.PO_NUMBER ||
+                 '，VENDOR_ID=' || NVL(TO_CHAR(L_PO_VENDOR_ID), '<空>') ||
+                 '，VENDOR_SITE_ID=' || NVL(TO_CHAR(L_PO_VENDOR_SITE_ID), '<空>'),
+                 'VALIDATE_REIMB_LINE_PO');
+      END IF;
+   END VALIDATE_REIMB_LINE_PO;
+
+   /*===============================================================
      Program Name:   RAISE_EXCEPTION
      Author      :   echizen_hua
      Created     :   2026-04-28
@@ -818,6 +1548,8 @@ END CUX_DOC_HEC_PCK;
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                         X_HEADER_REC IN OUT CUX_REIMB_INVOICE_H%ROWTYPE) IS
+      L_VENDOR_TYPE_CODE PO_VENDORS.VENDOR_TYPE_LOOKUP_CODE%TYPE;
+      L_IS_EMPLOYEE_VENDOR BOOLEAN := FALSE;
    BEGIN
       LOG_MSG('开始解析发票头数据', 'PARSE_REIMB_INVOICE_HEADER');
 
@@ -836,14 +1568,31 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.RECEIVE_END_DATE         := GET_DATE_VALUE(P_JSON_DATA, 'RECEIVE_END_DATE');
       X_HEADER_REC.VENDOR_ID                := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
       X_HEADER_REC.VENDOR_NUM               := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NUM');
+      X_HEADER_REC.ATTRIBUTE12              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12');
+      L_IS_EMPLOYEE_VENDOR                  := NVL(TRIM(X_HEADER_REC.ATTRIBUTE12), '#') = '0';
+      -- 1.4 ATTRIBUTE12=0 表示员工，VENDOR_NUM 保存员工编号；其它场景再按供应商编码判断供应商类型。
+      IF X_HEADER_REC.VENDOR_NUM IS NOT NULL
+         AND NOT L_IS_EMPLOYEE_VENDOR THEN
+         SELECT MAX(PV.VENDOR_TYPE_LOOKUP_CODE)
+           INTO L_VENDOR_TYPE_CODE
+           FROM PO_VENDORS PV
+          WHERE PV.SEGMENT1 = X_HEADER_REC.VENDOR_NUM
+            AND NVL(PV.ENABLED_FLAG, 'Y') = 'Y'
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PV.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(PV.END_DATE_ACTIVE), TRUNC(SYSDATE));
+      END IF;
+
       /**
        * @Description
           v1.2 2026-05-25 echizen_hua 调用方未传 VENDOR_ID 时，根据供应商编码 VENDOR_NUM 回填供应商 ID。
        * @Author echizen_hua
        * @Date 2026-05-25
        **/
-      -- 1.4 普通供应商场景允许调用方只传供应商编码；查不到或查到多条时保留为空，交由处理包既有供应商校验返回明确错误。
-      IF X_HEADER_REC.VENDOR_ID IS NULL AND X_HEADER_REC.VENDOR_NUM IS NOT NULL THEN
+      -- 1.5 普通供应商场景允许调用方只传供应商编码；员工场景不回填 VENDOR_ID，保留处理包创建/补齐员工供应商路径。
+      IF X_HEADER_REC.VENDOR_ID IS NULL
+         AND X_HEADER_REC.VENDOR_NUM IS NOT NULL
+         AND NOT L_IS_EMPLOYEE_VENDOR
+         AND NVL(L_VENDOR_TYPE_CODE, '#') <> 'EMPLOYEE' THEN
          LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_NUM=' ||
                  X_HEADER_REC.VENDOR_NUM,
                  'PARSE_REIMB_INVOICE_HEADER');
@@ -872,6 +1621,16 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.VENDOR_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NAME');
       X_HEADER_REC.VENDOR_SITE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_HEADER_REC.VENDOR_SITE_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_SITE_CODE');
+      -- 1.6 员工场景由处理包创建/补齐 OFFICE 地点，接收侧不落 VENDOR_ID 和 VENDOR_SITE_ID。
+      IF L_IS_EMPLOYEE_VENDOR OR L_VENDOR_TYPE_CODE = 'EMPLOYEE' THEN
+         X_HEADER_REC.VENDOR_ID        := NULL;
+         X_HEADER_REC.VENDOR_SITE_ID   := NULL;
+         X_HEADER_REC.VENDOR_SITE_CODE := 'OFFICE';
+         LOG_MSG('ATTRIBUTE12=0 或供应商类型为员工，接收侧不回填 VENDOR_ID/VENDOR_SITE_ID，并设置 VENDOR_SITE_CODE=OFFICE，VENDOR_NUM=' ||
+                 X_HEADER_REC.VENDOR_NUM || ', ATTRIBUTE12=' ||
+                 X_HEADER_REC.ATTRIBUTE12,
+                 'PARSE_REIMB_INVOICE_HEADER');
+      END IF;
       /**
        * @Description
           v1.4 2026-05-26 echizen_hua 调用方未传 VENDOR_SITE_ID 时，
@@ -879,10 +1638,12 @@ END CUX_DOC_HEC_PCK;
        * @Author echizen_hua
        * @Date 2026-05-26
        **/
-      -- 1.5 供应商地点 ID 为空时，按当前公司编码对应 OU 下的有效供应商地点回填；查不到或多条时保留为空，交由处理包既有供应商地点校验返回明确错误。
+      -- 1.7 供应商地点 ID 为空时，按当前公司编码对应 OU 下的有效供应商地点回填；查不到或多条时保留为空，交由处理包既有供应商地点校验返回明确错误。
       IF X_HEADER_REC.VENDOR_SITE_ID IS NULL
          AND X_HEADER_REC.VENDOR_ID IS NOT NULL
          AND X_HEADER_REC.VENDOR_SITE_CODE IS NOT NULL
+         AND NOT L_IS_EMPLOYEE_VENDOR
+         AND NVL(L_VENDOR_TYPE_CODE, '#') <> 'EMPLOYEE'
          AND X_HEADER_REC.ORG_ID IS NOT NULL THEN
          LOG_MSG('VENDOR_SITE_ID 为空，开始按供应商地点编码回填，VENDOR_ID=' ||
                  X_HEADER_REC.VENDOR_ID || ', VENDOR_SITE_CODE=' ||
@@ -947,7 +1708,8 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.INT_STATUS               := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_STATUS'), G_NEW_STATUS);
       X_HEADER_REC.INT_MES                  := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_MES');
       X_HEADER_REC.INT_CODE                 := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_CODE');
-      X_HEADER_REC.SOURCE                   := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE'), G_SOURCE);
+      -- 1.6 SOURCE 固定使用内部 HEC 来源编码，避免外部传入值导致处理包按 N_HEC 锁定不到数据。
+      X_HEADER_REC.SOURCE                   := G_SOURCE;
       X_HEADER_REC.OPP_NAME                 := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_NAME');
       X_HEADER_REC.OPP_ACCOUNT_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_CODE');
       X_HEADER_REC.ERP_BANK_PARTY_ID        := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_BANK_PARTY_ID');
@@ -955,6 +1717,53 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.ERP_USER_ID              := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_USER_ID');
       X_HEADER_REC.OPP_ACCOUNT_NAME         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_NAME');
       X_HEADER_REC.OPP_ACCOUNT_BANK         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_BANK');
+      -- 1.7 对方银行账号和支行编码有效时，按银行账户主数据回填 EBS 银行/支行 PARTY_ID。
+      IF X_HEADER_REC.OPP_ACCOUNT_CODE IS NOT NULL
+         AND X_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
+         LOG_MSG('开始按对方账号和支行编码回写 ERP 银行/支行 PARTY_ID，OPP_ACCOUNT_CODE=' ||
+                 X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+                 X_HEADER_REC.OPP_ACCOUNT_BANK,
+                 'PARSE_REIMB_INVOICE_HEADER');
+         BEGIN
+            SELECT CBB.BANK_PARTY_ID,
+                   CBB.BRANCH_PARTY_ID
+              INTO X_HEADER_REC.ERP_BANK_PARTY_ID,
+                   X_HEADER_REC.ERP_BRANCH_PARTY_ID
+              FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
+              JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
+                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+              JOIN APPS.CE_BANK_BRANCHES_V CBB
+                ON CBB.BRANCH_NUMBER = IEB.BRANCH_NUMBER
+               AND (CBB.BANK_END_DATE IS NULL OR
+                   TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
+               AND (CBB.END_DATE IS NULL OR
+                   TRUNC(CBB.END_DATE) > TRUNC(SYSDATE))
+             WHERE NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
+                   X_HEADER_REC.OPP_ACCOUNT_CODE
+               AND (TO_CHAR(IEBA.BRANCH_ID) = X_HEADER_REC.OPP_ACCOUNT_BANK OR
+                   IEB.BRANCH_NUMBER = X_HEADER_REC.OPP_ACCOUNT_BANK)
+               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
+                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE));
+
+            LOG_MSG('按对方账号和支行编码回填 PARTY_ID 成功，OPP_ACCOUNT_CODE=' ||
+                    X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+                    X_HEADER_REC.OPP_ACCOUNT_BANK || ', ERP_BANK_PARTY_ID=' ||
+                    X_HEADER_REC.ERP_BANK_PARTY_ID || ', ERP_BRANCH_PARTY_ID=' ||
+                    X_HEADER_REC.ERP_BRANCH_PARTY_ID,
+                    'PARSE_REIMB_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按对方账号和支行编码未找到有效银行/支行，保留 PARTY_ID 原值，OPP_ACCOUNT_CODE=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_BANK,
+                       'PARSE_REIMB_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按对方账号和支行编码找到多个有效银行/支行，保留 PARTY_ID 原值，OPP_ACCOUNT_CODE=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_BANK,
+                       'PARSE_REIMB_INVOICE_HEADER');
+         END;
+      END IF;
       X_HEADER_REC.OPP_PROVINCE             := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_PROVINCE');
       X_HEADER_REC.OPP_CITY                 := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_CITY');
       X_HEADER_REC.CAPITAL_MODEL            := JSON_EXT.GET_STRING(P_JSON_DATA, 'CAPITAL_MODEL');
@@ -971,7 +1780,6 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.ATTRIBUTE9               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9');
       X_HEADER_REC.ATTRIBUTE10              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10');
       X_HEADER_REC.ATTRIBUTE11              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11');
-      X_HEADER_REC.ATTRIBUTE12              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12');
       X_HEADER_REC.ATTRIBUTE13              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13');
       X_HEADER_REC.ATTRIBUTE14              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14');
       X_HEADER_REC.ATTRIBUTE15              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15');
@@ -1011,6 +1819,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-12   echizen_hua       增加采购订单号和物料编码解析
+     V1.2      2026-06-15   echizen_hua       增加 PO 匹配数量解析
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_LINE(P_LINE_JSON  IN JSON,
                                       P_HEADER_ID  IN NUMBER,
@@ -1026,9 +1835,10 @@ END CUX_DOC_HEC_PCK;
       X_LINE_REC.LINE_NUMBER         := NVL(GET_NUMBER_VALUE(P_LINE_JSON, 'LINE_NUMBER'), P_LINE_INDEX);
       X_LINE_REC.DESCRIPTION         := JSON_EXT.GET_STRING(P_LINE_JSON, 'DESCRIPTION');
       X_LINE_REC.ENTERED_AMOUNT      := GET_NUMBER_VALUE(P_LINE_JSON, 'ENTERED_AMOUNT');
-      -- 1.3 解析采购订单号和物料编码，按发票行原始业务信息落入中间表。
+      -- 1.3 解析采购订单号、物料编码和 PO 匹配数量，按发票行原始业务信息落入中间表。
       X_LINE_REC.PO_NUMBER           := JSON_EXT.GET_STRING(P_LINE_JSON, 'PO_NUMBER');
       X_LINE_REC.ITEM_CODE           := JSON_EXT.GET_STRING(P_LINE_JSON, 'ITEM_CODE');
+      X_LINE_REC.MATCH_QUANTITY      := GET_NUMBER_VALUE(P_LINE_JSON, 'MATCH_QUANTITY');
       X_LINE_REC.ATTRIBUTE1          := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE1');
       X_LINE_REC.ATTRIBUTE2          := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE2');
       X_LINE_REC.ATTRIBUTE3          := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE3');
@@ -1062,6 +1872,10 @@ END CUX_DOC_HEC_PCK;
       X_LINE_REC.SEGMENT14           := JSON_EXT.GET_STRING(P_LINE_JSON, 'SEGMENT14');
       X_LINE_REC.SEGMENT15           := JSON_EXT.GET_STRING(P_LINE_JSON, 'SEGMENT15');
 
+      -- 1.4 初始化行级处理状态，后续生成 AP 发票时按行回写 COMPLETE/ERROR。
+      X_LINE_REC.PROCESS_STATUS   := G_NEW_STATUS;
+      X_LINE_REC.PROCESS_MSG      := NULL;
+
       X_LINE_REC.CREATION_DATE     := SYSDATE;
       X_LINE_REC.CREATED_BY        := GET_USER_ID;
       X_LINE_REC.LAST_UPDATE_DATE  := SYSDATE;
@@ -1088,6 +1902,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-19   echizen_hua       新增接收日期范围合理性校验：START <= END
+     V1.2      2026-06-12   echizen_hua       新增应付发票头业务主数据前置校验
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_HEADER(P_HEADER_REC    IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_STATUS OUT VARCHAR2,
@@ -1112,8 +1927,12 @@ END CUX_DOC_HEC_PCK;
       -- V1.3 2026-05-25 echizen_hua: EMS_INVOICE_ID、EMS_INVOICE_NUM 仅作来源追溯字段，生成 AP 发票不依赖，改为可不传。
       ADD_REQUIRED_MSG(P_HEADER_REC.INT_STATUS, 'INT_STATUS', X_RETURN_MESG);
 
+      -- 1.1 按 HEC 接收要求前置校验供应商、公司、供应商地点和收款银行信息。
+      VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  => P_HEADER_REC,
+                                    X_RETURN_MESG => X_RETURN_MESG);
+
       -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
-      -- 1.1 接收日期范围合理性：两端都填时必须 START <= END，
+      -- 1.2 接收日期范围合理性：两端都填时必须 START <= END，
       --     否则后续 PO 匹配 SQL 会以空集走错支，最终触发 1042 误导性报错。
       IF P_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
          AND P_HEADER_REC.RECEIVE_END_DATE IS NOT NULL
@@ -1154,11 +1973,17 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-19   echizen_hua       新增 PO_NUMBER/ITEM_CODE 组合校验：必须同时填或同时为空，
                                               用于驱动处理包侧 PO 接收匹配路径
-   ===============================================================*/
+     V1.2      2026-06-12   echizen_hua       新增 SEGMENT1~SEGMENT7 有效值和父值校验
+      V1.3      2026-06-15   echizen_hua       新增 PO_NUMBER 有值时采购订单头有效性校验
+      V1.4      2026-06-15   echizen_hua       新增 PO 供应商/地点与发票头供应商/地点一致性校验
+    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
-                                         P_LINE_INDEX    IN NUMBER,
-                                         X_RETURN_STATUS OUT VARCHAR2,
-                                         X_RETURN_MESG   OUT VARCHAR2) IS
+                                          P_LINE_INDEX    IN NUMBER,
+                                          P_COMPANY_CODE  IN NUMBER,
+                                          P_HEADER_VENDOR_ID IN NUMBER,
+                                          P_HEADER_VENDOR_SITE_ID IN NUMBER,
+                                          X_RETURN_STATUS OUT VARCHAR2,
+                                          X_RETURN_MESG   OUT VARCHAR2) IS
       L_PREFIX VARCHAR2(100);
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
@@ -1187,6 +2012,32 @@ END CUX_DOC_HEC_PCK;
                            '，ITEM_CODE=' ||
                            NVL(P_LINE_REC.ITEM_CODE, '<空>') || ';',
                            X_RETURN_MESG);
+      END IF;
+
+      -- 1.2 PO_NUMBER 有值时，接收阶段前置校验 PO 头在当前公司下存在且有效，
+      --     避免无效采购订单进入中间表后才在处理包 PO 接收匹配阶段失败。
+      IF P_LINE_REC.PO_NUMBER IS NOT NULL THEN
+         VALIDATE_REIMB_LINE_PO(P_COMPANY_CODE => P_COMPANY_CODE,
+                                 P_LINE_REC      => P_LINE_REC,
+                                 P_HEADER_VENDOR_ID => P_HEADER_VENDOR_ID,
+                                 P_HEADER_VENDOR_SITE_ID => P_HEADER_VENDOR_SITE_ID,
+                                 P_PREFIX        => L_PREFIX,
+                                 X_RETURN_MESG   => X_RETURN_MESG);
+      END IF;
+
+      -- 1.3 7 段科目字段都已传值时，接收阶段前置校验值集有效性和父值口径，
+      --     避免无效科目组合拖到处理包生成 CCID 时才报 1029。
+      IF P_LINE_REC.SEGMENT1 IS NOT NULL
+         AND P_LINE_REC.SEGMENT2 IS NOT NULL
+         AND P_LINE_REC.SEGMENT3 IS NOT NULL
+         AND P_LINE_REC.SEGMENT4 IS NOT NULL
+         AND P_LINE_REC.SEGMENT5 IS NOT NULL
+         AND P_LINE_REC.SEGMENT6 IS NOT NULL
+         AND P_LINE_REC.SEGMENT7 IS NOT NULL THEN
+         VALIDATE_REIMB_LINE_SEGMENTS(P_COMPANY_CODE => P_COMPANY_CODE,
+                                      P_LINE_REC      => P_LINE_REC,
+                                      P_PREFIX        => L_PREFIX,
+                                      X_RETURN_MESG   => X_RETURN_MESG);
       END IF;
 
       IF X_RETURN_MESG IS NOT NULL THEN
@@ -1229,6 +2080,39 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.MODULE_FLAG           := JSON_EXT.GET_STRING(P_JSON_DATA, 'MODULE_FLAG');
       X_HEADER_REC.VENDOR_ID             := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
       X_HEADER_REC.VENDOR_CODE           := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_CODE');
+      /**
+       * @Description
+          v1.1 2026-05-28 echizen_hua 调用方未传 VENDOR_ID 时，根据供应商编码 VENDOR_CODE 回填供应商 ID，参考报销发票实现。
+       * @Author echizen_hua
+       * @Date 2026-05-28
+       **/
+      -- 1.1 普通供应商场景允许调用方只传供应商编码；查不到或查到多条时保留为空，交由处理包既有供应商校验返回明确错误。
+      IF X_HEADER_REC.VENDOR_ID IS NULL AND X_HEADER_REC.VENDOR_CODE IS NOT NULL THEN
+         LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_CODE=' ||
+                 X_HEADER_REC.VENDOR_CODE,
+                 'PARSE_PREPAY_INVOICE_HEADER');
+         BEGIN
+            SELECT PV.VENDOR_ID
+              INTO X_HEADER_REC.VENDOR_ID
+              FROM PO_VENDORS PV
+             WHERE PV.SEGMENT1 = X_HEADER_REC.VENDOR_CODE
+               AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+
+            LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_CODE=' ||
+                    X_HEADER_REC.VENDOR_CODE || ', VENDOR_ID=' ||
+                    X_HEADER_REC.VENDOR_ID,
+                    'PARSE_PREPAY_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按供应商编码未找到有效供应商，保留 VENDOR_ID 为空，VENDOR_CODE=' ||
+                       X_HEADER_REC.VENDOR_CODE,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按供应商编码找到多个有效供应商，保留 VENDOR_ID 为空，VENDOR_CODE=' ||
+                       X_HEADER_REC.VENDOR_CODE,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+         END;
+      END IF;
       X_HEADER_REC.VENDOR_NAME           := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_NAME');
       X_HEADER_REC.VENDOR_SITE_ID        := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_HEADER_REC.VENDOR_ADDRESS        := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_ADDRESS');
@@ -1236,6 +2120,19 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.CURRENCY_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
       X_HEADER_REC.CHECK_DATE            := GET_DATE_VALUE(P_JSON_DATA, 'CHECK_DATE');
       X_HEADER_REC.GL_DATE               := GET_DATE_VALUE(P_JSON_DATA, 'GL_DATE');
+      /**
+       * @Description
+          v1.2 2026-05-28 echizen_hua 调用方未传 CHECK_DATE 时，使用 GL_DATE 兜底，避免 NOT NULL 列写入失败。
+       * @Author echizen_hua
+       * @Date 2026-05-28
+       **/
+      -- 1.2 CHECK_DATE 是 CUX_CHECKS_REQUEST_H 的 NOT NULL 列；调用方未传时按 GL_DATE 兜底，保证落表成功。
+      IF X_HEADER_REC.CHECK_DATE IS NULL AND X_HEADER_REC.GL_DATE IS NOT NULL THEN
+         X_HEADER_REC.CHECK_DATE := X_HEADER_REC.GL_DATE;
+         LOG_MSG('CHECK_DATE 为空，按 GL_DATE 回填，GL_DATE=' ||
+                 TO_CHAR(X_HEADER_REC.GL_DATE, 'YYYY-MM-DD HH24:MI:SS'),
+                 'PARSE_PREPAY_INVOICE_HEADER');
+      END IF;
       X_HEADER_REC.INVOICE_NUM           := JSON_EXT.GET_STRING(P_JSON_DATA, 'INVOICE_NUM');
       X_HEADER_REC.DEBIT_ASSET_CODE_ID   := GET_NUMBER_VALUE(P_JSON_DATA, 'DEBIT_ASSET_CODE_ID');
       X_HEADER_REC.DEBIT_ASSET_CODE_CONC := JSON_EXT.GET_STRING(P_JSON_DATA, 'DEBIT_ASSET_CODE_CONC');
@@ -1270,6 +2167,95 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.ERP_USER_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_USER_ID');
       X_HEADER_REC.OPP_ACCOUNT_NAME      := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_NAME');
       X_HEADER_REC.OPP_ACCOUNT_BANK      := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_BANK');
+      /**
+       * @Description
+          v1.3 2026-05-28 echizen_hua 调用方未传 ERP_BANK_PARTY_ID/ERP_BRANCH_PARTY_ID 时，
+                                       根据 OPP_ACCOUNT_BANK（支行编码）反查 CE_BANK_BRANCHES_V 一次性回填两个 PARTY_ID。
+       * @Author echizen_hua
+       * @Date 2026-05-28
+       **/
+      -- 1.3 ERP_BANK_PARTY_ID/ERP_BRANCH_PARTY_ID 任一为空且支行编码非空时，按 BRANCH_NUMBER 反查 EBS 标准银行视图；
+      --     查不到或多条命中时保留原值为空，交由后续业务自行判断处理。
+      IF (X_HEADER_REC.ERP_BANK_PARTY_ID IS NULL OR X_HEADER_REC.ERP_BRANCH_PARTY_ID IS NULL)
+         AND X_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
+         LOG_MSG('ERP_BANK_PARTY_ID/ERP_BRANCH_PARTY_ID 为空，开始按支行编码回填，OPP_ACCOUNT_BANK=' ||
+                 X_HEADER_REC.OPP_ACCOUNT_BANK,
+                 'PARSE_PREPAY_INVOICE_HEADER');
+         BEGIN
+            SELECT CBB.BANK_PARTY_ID, CBB.BRANCH_PARTY_ID
+              INTO X_HEADER_REC.ERP_BANK_PARTY_ID, X_HEADER_REC.ERP_BRANCH_PARTY_ID
+              FROM APPS.CE_BANK_BRANCHES_V CBB
+             WHERE CBB.BRANCH_NUMBER = X_HEADER_REC.OPP_ACCOUNT_BANK
+               AND (CBB.END_DATE IS NULL OR CBB.END_DATE >= TRUNC(SYSDATE));
+
+            LOG_MSG('按支行编码回填成功，OPP_ACCOUNT_BANK=' ||
+                    X_HEADER_REC.OPP_ACCOUNT_BANK || ', ERP_BANK_PARTY_ID=' ||
+                    X_HEADER_REC.ERP_BANK_PARTY_ID || ', ERP_BRANCH_PARTY_ID=' ||
+                    X_HEADER_REC.ERP_BRANCH_PARTY_ID,
+                    'PARSE_PREPAY_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按支行编码未找到有效支行，保留 PARTY_ID 为空，OPP_ACCOUNT_BANK=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_BANK,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按支行编码找到多个有效支行，保留 PARTY_ID 为空，OPP_ACCOUNT_BANK=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_BANK,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+         END;
+      END IF;
+      -- 1.4 当预付款只传 ATTRIBUTE 银行信息时，按账号、银行名称、支行名称反查 PARTY_ID，支持后续 AP 头按 ID 写 ATTRIBUTE2。
+      IF (X_HEADER_REC.ERP_BANK_PARTY_ID IS NULL OR X_HEADER_REC.ERP_BRANCH_PARTY_ID IS NULL)
+         AND NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) IS NOT NULL THEN
+         LOG_MSG('ERP_BANK_PARTY_ID/ERP_BRANCH_PARTY_ID 为空，开始按预付款银行账号和名称回填，BANK_ACCOUNT=' ||
+                 NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
+                 ', BANK_NAME=' || X_HEADER_REC.ATTRIBUTE2 ||
+                 ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3,
+                 'PARSE_PREPAY_INVOICE_HEADER');
+         BEGIN
+            SELECT DISTINCT CBB.BANK_PARTY_ID, CBB.BRANCH_PARTY_ID
+              INTO X_HEADER_REC.ERP_BANK_PARTY_ID, X_HEADER_REC.ERP_BRANCH_PARTY_ID
+              FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
+              LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
+                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+              JOIN APPS.CE_BANK_BRANCHES_V CBB
+                ON CBB.BRANCH_PARTY_ID = IEBA.BRANCH_ID
+                OR CBB.BRANCH_NUMBER = IEB.BRANCH_NUMBER
+             WHERE NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
+                   NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4)
+               AND (X_HEADER_REC.ATTRIBUTE2 IS NULL OR
+                   CBB.BANK_NAME = X_HEADER_REC.ATTRIBUTE2 OR
+                   IEB.BANK_NAME = X_HEADER_REC.ATTRIBUTE2)
+               AND (X_HEADER_REC.ATTRIBUTE3 IS NULL OR
+                   CBB.BANK_BRANCH_NAME = X_HEADER_REC.ATTRIBUTE3 OR
+                   IEB.BANK_BRANCH_NAME = X_HEADER_REC.ATTRIBUTE3)
+               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
+                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE))
+               AND (CBB.END_DATE IS NULL OR CBB.END_DATE >= TRUNC(SYSDATE));
+
+            LOG_MSG('按预付款银行账号和名称回填 PARTY_ID 成功，BANK_ACCOUNT=' ||
+                    NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
+                    ', ERP_BANK_PARTY_ID=' || X_HEADER_REC.ERP_BANK_PARTY_ID ||
+                    ', ERP_BRANCH_PARTY_ID=' || X_HEADER_REC.ERP_BRANCH_PARTY_ID,
+                    'PARSE_PREPAY_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('按预付款银行账号和名称未找到有效银行/支行，保留 PARTY_ID 原值，BANK_ACCOUNT=' ||
+                       NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
+                       ', BANK_NAME=' || X_HEADER_REC.ATTRIBUTE2 ||
+                       ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('按预付款银行账号和名称找到多个有效银行/支行，保留 PARTY_ID 原值，BANK_ACCOUNT=' ||
+                       NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
+                       ', BANK_NAME=' || X_HEADER_REC.ATTRIBUTE2 ||
+                       ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3,
+                       'PARSE_PREPAY_INVOICE_HEADER');
+         END;
+      END IF;
+      -- 1.5 无论 PARTY_ID 来自反查还是调方直传，ATTRIBUTE2/3 为空时统一按 PARTY_ID 回填
+      X_HEADER_REC.ATTRIBUTE2 := NVL(X_HEADER_REC.ATTRIBUTE2, TO_CHAR(X_HEADER_REC.ERP_BANK_PARTY_ID));
+      X_HEADER_REC.ATTRIBUTE3 := NVL(X_HEADER_REC.ATTRIBUTE3, TO_CHAR(X_HEADER_REC.ERP_BRANCH_PARTY_ID));
       X_HEADER_REC.OPP_PROVINCE          := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_PROVINCE');
       X_HEADER_REC.OPP_CITY              := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_CITY');
       X_HEADER_REC.ACCOUNT_FLAG          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNT_FLAG');
@@ -1278,10 +2264,15 @@ END CUX_DOC_HEC_PCK;
       LOG_MSG('开始解析预付款发票来源字段 SOURCE_ID、SOURCE 和 PROXY_USER', 'PARSE_PREPAY_INVOICE_HEADER');
       -- 1.1 解析预付款发票来源头 ID、来源系统和代办人，防重口径使用 SOURCE + SOURCE_ID。
       X_HEADER_REC.SOURCE_ID             := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
-      X_HEADER_REC.SOURCE                := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE'), G_SOURCE);
-      X_HEADER_REC.PROXY_USER            := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
-      X_HEADER_REC.EMS_CHECK_ID          := GET_NUMBER_VALUE(P_JSON_DATA, 'EMS_CHECK_ID');
-      X_HEADER_REC.EMS_CHECK_NUM         := JSON_EXT.GET_STRING(P_JSON_DATA, 'EMS_CHECK_NUM');
+      -- 1.3 SOURCE 固定使用内部 HEC 来源编码，避免外部传入值导致处理包按 N_HEC 锁定不到数据。
+      X_HEADER_REC.SOURCE                := G_SOURCE;
+      X_HEADER_REC.PROXY_USER            := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER'), 'HEC');
+      -- 1.2 外部未传 EMS_CHECK_ID 时，回填 SOURCE_ID，沿用来源单号作为校验主键。
+      X_HEADER_REC.EMS_CHECK_ID          := NVL(GET_NUMBER_VALUE(P_JSON_DATA, 'EMS_CHECK_ID'),
+                                               X_HEADER_REC.SOURCE_ID);
+      -- 1.3 外部未传 EMS_CHECK_NUM 时，回填 CHECK_REQUEST_NUMBER，满足下游必填和单号追踪口径。
+      X_HEADER_REC.EMS_CHECK_NUM         := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'EMS_CHECK_NUM'),
+                                               X_HEADER_REC.CHECK_REQUEST_NUMBER);
       X_HEADER_REC.INT_STATUS            := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_STATUS'), G_NEW_STATUS);
       X_HEADER_REC.INT_MES               := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_MES');
       X_HEADER_REC.INT_CODE              := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_CODE');
@@ -1326,6 +2317,23 @@ END CUX_DOC_HEC_PCK;
       -- 1.1 解析预付款发票来源行 ID，防重口径与应付发票行保持一致。
       X_LINE_REC.SOURCE_LINE_ID      := JSON_EXT.GET_STRING(P_LINE_JSON, 'SOURCE_LINE_ID');
       X_LINE_REC.INVOICE_ID         := GET_NUMBER_VALUE(P_LINE_JSON, 'INVOICE_ID');
+      /**
+       * @Description
+          v1.4 2026-05-28 echizen_hua 调用方未传 INVOICE_ID 时，按 SOURCE_LINE_ID 兜底；
+                                       仅当 SOURCE_LINE_ID 是纯数字时安全转换，否则保留 INVOICE_ID 为空。
+       * @Author echizen_hua
+       * @Date 2026-05-28
+       **/
+      -- 1.2 INVOICE_ID 为空且 SOURCE_LINE_ID 是纯数字时回填，避免非数字字符串触发 ORA-01722。
+      IF X_LINE_REC.INVOICE_ID IS NULL
+         AND X_LINE_REC.SOURCE_LINE_ID IS NOT NULL
+         AND REGEXP_LIKE(X_LINE_REC.SOURCE_LINE_ID, '^\d+$') THEN
+         X_LINE_REC.INVOICE_ID := TO_NUMBER(X_LINE_REC.SOURCE_LINE_ID);
+         LOG_MSG('INVOICE_ID 为空，按 SOURCE_LINE_ID 回填，SOURCE_LINE_ID=' ||
+                 X_LINE_REC.SOURCE_LINE_ID || ', INVOICE_ID=' ||
+                 X_LINE_REC.INVOICE_ID,
+                 'PARSE_PREPAY_INVOICE_LINE');
+      END IF;
       X_LINE_REC.INVOICE_NUM        := JSON_EXT.GET_STRING(P_LINE_JSON, 'INVOICE_NUM');
       X_LINE_REC.PAYMENT_NUM        := GET_NUMBER_VALUE(P_LINE_JSON, 'PAYMENT_NUM');
       X_LINE_REC.AMOUNT             := GET_NUMBER_VALUE(P_LINE_JSON, 'AMOUNT');
@@ -1583,10 +2591,13 @@ END CUX_DOC_HEC_PCK;
          END;
 
          IF NOT L_HAS_LINE_ERROR THEN
-            VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
-                                        P_LINE_INDEX    => I,
-                                        X_RETURN_STATUS => X_RETURN_STATUS,
-                                        X_RETURN_MESG   => L_LINE_MSG);
+             VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
+                                         P_LINE_INDEX    => I,
+                                         P_COMPANY_CODE  => L_HEADER_REC.ORG_ID,
+                                         P_HEADER_VENDOR_ID => L_HEADER_REC.VENDOR_ID,
+                                         P_HEADER_VENDOR_SITE_ID => L_HEADER_REC.VENDOR_SITE_ID,
+                                         X_RETURN_STATUS => X_RETURN_STATUS,
+                                         X_RETURN_MESG   => L_LINE_MSG);
 
             IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
                L_HAS_LINE_ERROR := TRUE;
@@ -1690,9 +2701,12 @@ END CUX_DOC_HEC_PCK;
          END IF;
       END;
 
-      -- 3.1 校验应付发票头行金额一致性，避免金额不一致单据进入中间表。
-      --     前提：头金额和所有行金额均不为 NULL 时才做校验；任一为 NULL 则跳过。
-      IF L_HEADER_REC.ENTERED_AMOUNT IS NOT NULL AND NOT L_LINE_HAS_NULL_AMOUNT THEN
+      -- 3.1 校验应付发票头行金额一致性，避免非接收期间单据金额不一致进入中间表。
+      --     前提：接收起止日期均为空，且头金额和所有行金额均不为 NULL；存在接收期间时允许头金额与行合计不一致。
+      IF L_HEADER_REC.RECEIVE_START_DATE IS NULL
+         AND L_HEADER_REC.RECEIVE_END_DATE IS NULL
+         AND L_HEADER_REC.ENTERED_AMOUNT IS NOT NULL
+         AND NOT L_LINE_HAS_NULL_AMOUNT THEN
          IF ROUND(L_HEADER_REC.ENTERED_AMOUNT, 2) <> ROUND(L_LINE_AMOUNT_TOTAL, 2) THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
             X_RETURN_MESG   := '发票头金额与行金额合计不一致，头金额=' ||
@@ -1701,6 +2715,15 @@ END CUX_DOC_HEC_PCK;
             LOG_MSG(X_RETURN_MESG, L_API_NAME);
             RAISE FND_API.G_EXC_ERROR;
          END IF;
+      ELSIF L_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
+            OR L_HEADER_REC.RECEIVE_END_DATE IS NOT NULL THEN
+         LOG_MSG('存在接收期间，跳过发票头金额与行金额合计一致性校验，RECEIVE_START_DATE=' ||
+                 NVL(TO_CHAR(L_HEADER_REC.RECEIVE_START_DATE, 'YYYY-MM-DD'), '<空>') ||
+                 '，RECEIVE_END_DATE=' ||
+                 NVL(TO_CHAR(L_HEADER_REC.RECEIVE_END_DATE, 'YYYY-MM-DD'), '<空>') ||
+                 '，头金额=' || TO_CHAR(L_HEADER_REC.ENTERED_AMOUNT) ||
+                 '，行金额合计=' || TO_CHAR(L_LINE_AMOUNT_TOTAL),
+                 L_API_NAME);
       END IF;
 
       LOG_MSG('开始校验应付发票来源头ID幂等性，SOURCE=' ||
@@ -1890,6 +2913,7 @@ END CUX_DOC_HEC_PCK;
                 ENTERED_AMOUNT,
                 PO_NUMBER,
                 ITEM_CODE,
+                MATCH_QUANTITY,
                 LAST_UPDATE_DATE,
                 LAST_UPDATED_BY,
                 LAST_UPDATE_LOGIN,
@@ -1925,7 +2949,9 @@ END CUX_DOC_HEC_PCK;
                 SEGMENT12,
                 SEGMENT13,
                 SEGMENT14,
-                SEGMENT15)
+                SEGMENT15,
+                PROCESS_STATUS,
+                PROCESS_MSG)
             VALUES
                (L_LINE_TBL(I).INVOICE_INTERFACE_ID,
                 L_LINE_TBL(I).INVOICE_LINE_ID,
@@ -1935,6 +2961,7 @@ END CUX_DOC_HEC_PCK;
                 L_LINE_TBL(I).ENTERED_AMOUNT,
                 L_LINE_TBL(I).PO_NUMBER,
                 L_LINE_TBL(I).ITEM_CODE,
+                L_LINE_TBL(I).MATCH_QUANTITY,
                 L_LINE_TBL(I).LAST_UPDATE_DATE,
                 L_LINE_TBL(I).LAST_UPDATED_BY,
                 L_LINE_TBL(I).LAST_UPDATE_LOGIN,
@@ -1970,7 +2997,9 @@ END CUX_DOC_HEC_PCK;
                 L_LINE_TBL(I).SEGMENT12,
                 L_LINE_TBL(I).SEGMENT13,
                 L_LINE_TBL(I).SEGMENT14,
-                L_LINE_TBL(I).SEGMENT15);
+                L_LINE_TBL(I).SEGMENT15,
+                L_LINE_TBL(I).PROCESS_STATUS,
+                L_LINE_TBL(I).PROCESS_MSG);
       EXCEPTION
          WHEN E_BULK_ERRORS THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -2151,7 +3180,33 @@ END CUX_DOC_HEC_PCK;
                        L_API_NAME);
          END;
 
+         -- 2.1.1 行级字段兜底：调方不传时按头信息或行内字段推导
          IF NOT L_HAS_LINE_ERROR THEN
+            -- SOURCE_LINE_ID 为空时，按头 SOURCE_ID + 行号拼接
+            IF L_LINE_REC.SOURCE_LINE_ID IS NULL THEN
+               L_LINE_REC.SOURCE_LINE_ID := L_HEADER_REC.SOURCE_ID || '-' || I;
+               LOG_MSG('行[' || I || '] SOURCE_LINE_ID 为空，按 SOURCE_ID+行号回填=' ||
+                       L_LINE_REC.SOURCE_LINE_ID, L_API_NAME);
+            END IF;
+            -- INVOICE_NUM 为空时，按头 CHECK_REQUEST_NUMBER 回填
+            IF L_LINE_REC.INVOICE_NUM IS NULL THEN
+               L_LINE_REC.INVOICE_NUM := L_HEADER_REC.CHECK_REQUEST_NUMBER;
+               LOG_MSG('行[' || I || '] INVOICE_NUM 为空，按 CHECK_REQUEST_NUMBER 回填=' ||
+                       L_LINE_REC.INVOICE_NUM, L_API_NAME);
+            END IF;
+            -- PAYMENT_AMOUNT 为空时，按行 AMOUNT 回填
+            IF L_LINE_REC.PAYMENT_AMOUNT IS NULL AND L_LINE_REC.AMOUNT IS NOT NULL THEN
+               L_LINE_REC.PAYMENT_AMOUNT := L_LINE_REC.AMOUNT;
+               LOG_MSG('行[' || I || '] PAYMENT_AMOUNT 为空，按 AMOUNT 回填=' ||
+                       L_LINE_REC.PAYMENT_AMOUNT, L_API_NAME);
+            END IF;
+            -- ORG_ID 为空时，按头 ORG_ID 回填，保持与头组织一致。
+            IF L_LINE_REC.ORG_ID IS NULL AND L_HEADER_REC.ORG_ID IS NOT NULL THEN
+               L_LINE_REC.ORG_ID := L_HEADER_REC.ORG_ID;
+               LOG_MSG('行[' || I || '] ORG_ID 为空，按头 ORG_ID 回填=' ||
+                       L_LINE_REC.ORG_ID, L_API_NAME);
+            END IF;
+
             VALIDATE_PREPAY_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
                                          P_LINE_INDEX    => I,
                                          X_RETURN_STATUS => X_RETURN_STATUS,
@@ -2538,6 +3593,7 @@ END CUX_DOC_HEC_PCK;
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_NUM_APPLY(P_JSON_DATA IN JSON,
                                     X_APPLY_REC IN OUT CUX_ERP_PREPAY_NUM_APPLY%ROWTYPE) IS
+      L_VENDOR_CODE VARCHAR2(30);
    BEGIN
       LOG_MSG('开始解析发票核销信息数据', 'PARSE_PREPAY_NUM_APPLY');
 
@@ -2547,6 +3603,30 @@ END CUX_DOC_HEC_PCK;
       X_APPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_APPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
       X_APPLY_REC.VENDOR_ID            := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
+      -- 1.1 VENDOR_ID 为空时，按 VENDOR_CODE 反查 PO_VENDORS，与预付款发票接收保持一致。
+      IF X_APPLY_REC.VENDOR_ID IS NULL THEN
+         L_VENDOR_CODE := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_CODE');
+         IF L_VENDOR_CODE IS NOT NULL THEN
+            LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_CODE=' || L_VENDOR_CODE,
+                    'PARSE_PREPAY_NUM_APPLY');
+            BEGIN
+               SELECT PV.VENDOR_ID INTO X_APPLY_REC.VENDOR_ID
+                 FROM PO_VENDORS PV
+                WHERE PV.SEGMENT1 = L_VENDOR_CODE
+                  AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+               LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_CODE=' || L_VENDOR_CODE ||
+                       ', VENDOR_ID=' || X_APPLY_REC.VENDOR_ID,
+                       'PARSE_PREPAY_NUM_APPLY');
+            EXCEPTION
+               WHEN NO_DATA_FOUND THEN
+                  LOG_MSG('按供应商编码未找到有效供应商，VENDOR_CODE=' || L_VENDOR_CODE,
+                          'PARSE_PREPAY_NUM_APPLY');
+               WHEN TOO_MANY_ROWS THEN
+                  LOG_MSG('按供应商编码找到多个有效供应商，VENDOR_CODE=' || L_VENDOR_CODE,
+                          'PARSE_PREPAY_NUM_APPLY');
+            END;
+         END IF;
+      END IF;
       X_APPLY_REC.PREPAY_NUM           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PREPAY_NUM');
       X_APPLY_REC.AMOUNT               := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
       X_APPLY_REC.CURRENCY_CODE        := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
@@ -2556,8 +3636,40 @@ END CUX_DOC_HEC_PCK;
       X_APPLY_REC.INT_CODE             := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_CODE');
       X_APPLY_REC.EMS_CHECK_ID         := GET_NUMBER_VALUE(P_JSON_DATA, 'EMS_CHECK_ID');
       X_APPLY_REC.EMS_CHECK_NUM        := JSON_EXT.GET_STRING(P_JSON_DATA, 'EMS_CHECK_NUM');
+      -- 1.2 EMS_CHECK_NUM 为空时按 PREPAY_NUM 回填；处理包依赖该字段匹配 AP 预付款发票号。
+      IF X_APPLY_REC.EMS_CHECK_NUM IS NULL AND X_APPLY_REC.PREPAY_NUM IS NOT NULL THEN
+         X_APPLY_REC.EMS_CHECK_NUM := X_APPLY_REC.PREPAY_NUM;
+         LOG_MSG('EMS_CHECK_NUM 为空，按 PREPAY_NUM 回填=' || X_APPLY_REC.EMS_CHECK_NUM,
+                 'PARSE_PREPAY_NUM_APPLY');
+      END IF;
       X_APPLY_REC.EMS_INVOICE_ID       := GET_NUMBER_VALUE(P_JSON_DATA, 'EMS_INVOICE_ID');
       X_APPLY_REC.EMS_INVOICE_NUM      := JSON_EXT.GET_STRING(P_JSON_DATA, 'EMS_INVOICE_NUM');
+      -- 1.3 APPLY_DATE 为空时按 SYSDATE 回填；处理包依赖该字段做 AP 会计期校验。
+      IF X_APPLY_REC.APPLY_DATE IS NULL THEN
+         X_APPLY_REC.APPLY_DATE := TRUNC(SYSDATE);
+         LOG_MSG('APPLY_DATE 为空，按 SYSDATE 回填=' || TO_CHAR(X_APPLY_REC.APPLY_DATE, 'YYYY-MM-DD'),
+                 'PARSE_PREPAY_NUM_APPLY');
+      END IF;
+      -- 1.4 EMS_CHECK_ID 为空时按 SOURCE_ID 回填，保留来源追溯。
+      IF X_APPLY_REC.EMS_CHECK_ID IS NULL AND X_APPLY_REC.SOURCE_ID IS NOT NULL
+         AND REGEXP_LIKE(X_APPLY_REC.SOURCE_ID, '^\d+$') THEN
+         X_APPLY_REC.EMS_CHECK_ID := TO_NUMBER(X_APPLY_REC.SOURCE_ID);
+         LOG_MSG('EMS_CHECK_ID 为空，按 SOURCE_ID 回填=' || X_APPLY_REC.EMS_CHECK_ID,
+                 'PARSE_PREPAY_NUM_APPLY');
+      END IF;
+      -- 1.5 EMS_INVOICE_ID 为空时按 SOURCE_ID 回填。
+      IF X_APPLY_REC.EMS_INVOICE_ID IS NULL AND X_APPLY_REC.SOURCE_ID IS NOT NULL
+         AND REGEXP_LIKE(X_APPLY_REC.SOURCE_ID, '^\d+$') THEN
+         X_APPLY_REC.EMS_INVOICE_ID := TO_NUMBER(X_APPLY_REC.SOURCE_ID);
+         LOG_MSG('EMS_INVOICE_ID 为空，按 SOURCE_ID 回填=' || X_APPLY_REC.EMS_INVOICE_ID,
+                 'PARSE_PREPAY_NUM_APPLY');
+      END IF;
+      -- 1.6 EMS_INVOICE_NUM 为空时按 SOURCE_ID 回填。
+      IF X_APPLY_REC.EMS_INVOICE_NUM IS NULL AND X_APPLY_REC.SOURCE_ID IS NOT NULL THEN
+         X_APPLY_REC.EMS_INVOICE_NUM := X_APPLY_REC.SOURCE_ID;
+         LOG_MSG('EMS_INVOICE_NUM 为空，按 SOURCE_ID 回填=' || X_APPLY_REC.EMS_INVOICE_NUM,
+                 'PARSE_PREPAY_NUM_APPLY');
+      END IF;
       X_APPLY_REC.ATTRIBUTE1           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1');
       X_APPLY_REC.ATTRIBUTE2           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2');
       X_APPLY_REC.ATTRIBUTE3           := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3');
@@ -3045,16 +4157,18 @@ END CUX_DOC_HEC_PCK;
 
      Return      :   无
      Description :
-                  按表约束和 SOURCE_ID 防重口径做最小必填校验。
+                  按表约束、付款方式有效性和 SOURCE_ID 防重口径做接收校验。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
+     V1.1      2026-06-12   echizen_hua       增加 PAYMENT_METHOD 有效性校验
    ===============================================================*/
    PROCEDURE VALIDATE_PAYMENT_SCHEDULES(P_SCHEDULE_REC  IN CUX_PAYMENT_SCHEDULES%ROWTYPE,
                                         X_RETURN_STATUS OUT VARCHAR2,
                                         X_RETURN_MESG   OUT VARCHAR2) IS
+      L_PAYMENT_METHOD_COUNT NUMBER := 0;
    BEGIN
       LOG_MSG('开始校验付款计划信息，INTERFACE_ID=' || P_SCHEDULE_REC.INTERFACE_ID, 'VALIDATE_PAYMENT_SCHEDULES');
 
@@ -3072,6 +4186,26 @@ END CUX_DOC_HEC_PCK;
       ADD_REQUIRED_MSG(P_SCHEDULE_REC.INT_STATUS, 'INT_STATUS', X_RETURN_MESG);
       -- 1.1 CREATION_DATE 已在解析阶段使用 SYSDATE 赋值，不再做外部入参必填校验。
       ADD_REQUIRED_MSG(P_SCHEDULE_REC.ORG_ID, 'ORG_ID', X_RETURN_MESG);
+
+      -- 1.2 付款方式编码允许为空；非空时按 EBS 有效付款方式编码口径前置校验。
+      IF P_SCHEDULE_REC.PAYMENT_METHOD IS NOT NULL THEN
+         LOG_MSG('开始校验付款方式编码，INTERFACE_ID=' || P_SCHEDULE_REC.INTERFACE_ID ||
+                 '，PAYMENT_METHOD=' || P_SCHEDULE_REC.PAYMENT_METHOD,
+                 'VALIDATE_PAYMENT_SCHEDULES');
+
+         SELECT COUNT(1)
+           INTO L_PAYMENT_METHOD_COUNT
+           FROM IBY_PAYMENT_METHODS_VL PM
+          WHERE PM.INACTIVE_DATE IS NULL
+            AND PM.PAYMENT_METHOD_CODE = P_SCHEDULE_REC.PAYMENT_METHOD;
+
+         IF L_PAYMENT_METHOD_COUNT = 0 THEN
+            APPEND_RETURN_MSG('字段【PAYMENT_METHOD】取值【' ||
+                              P_SCHEDULE_REC.PAYMENT_METHOD ||
+                              '】不存在或已失效;',
+                              X_RETURN_MESG);
+         END IF;
+      END IF;
 
       IF X_RETURN_MESG IS NOT NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -3979,9 +5113,11 @@ END CUX_DOC_HEC_PCK;
       X_GL_REC.PERIOD_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'PERIOD_NAME');
       X_GL_REC.CONCATENATED_SEGMENTS    := JSON_EXT.GET_STRING(P_JSON_DATA, 'CONCATENATED_SEGMENTS');
       X_GL_REC.TRANSACTION_QUANTITY     := GET_NUMBER_VALUE(P_JSON_DATA, 'TRANSACTION_QUANTITY');
+
       -- vinsion@2026-05-27 拆分：AMOUNT 拆为 ENTERED_DR 和 ENTERED_CR，与 GL_INTERFACE 字段对齐
-      X_GL_REC.ENTERED_DR               := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_DR');
-      X_GL_REC.ENTERED_CR               := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_CR');
+      X_GL_REC.ENTERED_DR               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ENTERED_DR');
+      X_GL_REC.ENTERED_CR               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ENTERED_CR');
+
       X_GL_REC.REFERENCE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE1');
       X_GL_REC.REFERENCE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE2');
       X_GL_REC.REFERENCE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE4');
@@ -4047,6 +5183,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-22   vinsion           Creation
+     V1.1      2026-06-11   echizen_hua       新增科目组合父值校验
    ===============================================================*/
    PROCEDURE VALIDATE_GL_INTERFACE(P_GL_REC        IN CUX_HEC_GL_INTERFACE%ROWTYPE,
                                    P_ROW_INDEX     IN NUMBER,
@@ -4065,10 +5202,17 @@ END CUX_DOC_HEC_PCK;
       ADD_REQUIRED_MSG(P_GL_REC.ACCOUNTING_DATE, L_PREFIX || '.ACCOUNTING_DATE', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_GL_REC.PERIOD_NAME, L_PREFIX || '.PERIOD_NAME', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_GL_REC.CONCATENATED_SEGMENTS, L_PREFIX || '.CONCATENATED_SEGMENTS', X_RETURN_MESG);
+
+      -- 1.1 校验科目组合各段不能使用父值，避免父级科目进入总账接口。
+      VALIDATE_GL_PARENT_SEGMENTS(P_GL_REC      => P_GL_REC,
+                                  P_PREFIX      => L_PREFIX,
+                                  X_RETURN_MESG => X_RETURN_MESG);
+
       -- vinsion@2026-05-27 拆分：AMOUNT 校验改为 ENTERED_DR 和 ENTERED_CR，二者至少填一个
       IF P_GL_REC.ENTERED_DR IS NULL AND P_GL_REC.ENTERED_CR IS NULL THEN
          X_RETURN_MESG := X_RETURN_MESG || L_PREFIX || '.ENTERED_DR/ENTERED_CR: 借方金额和贷方金额至少填写一个; ';
       END IF;
+
       ADD_REQUIRED_MSG(P_GL_REC.SOURCE_CODE, L_PREFIX || '.SOURCE_CODE', X_RETURN_MESG);
 
       IF X_RETURN_MESG IS NOT NULL THEN
@@ -4544,7 +5688,10 @@ END CUX_DOC_HEC_PCK;
                                 X_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
-      -- 1.2 根据处理结果更新日志状态
+      -- 1.2 应付发票接口一次只接收一张单，将发票编号写入日志来源引用，便于按单号追踪接口日志。
+      L_CUX_ERP_2_HEC_LOG.SOURCE_REFERENCE := L_SOURCE_NUM;
+
+      -- 1.3 根据处理结果更新日志状态
       IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => L_RETURN_MESG);
@@ -4623,7 +5770,10 @@ END CUX_DOC_HEC_PCK;
                                  X_RETURN_MESG   => L_RETURN_MESG);
       END IF;
 
-      -- 1.2 根据处理结果更新日志状态
+      -- 1.2 预付款接口一次只接收一张单，将预付款编号写入日志来源引用，便于按单号追踪接口日志。
+      L_CUX_ERP_2_HEC_LOG.SOURCE_REFERENCE := L_SOURCE_NUM;
+
+      -- 1.3 根据处理结果更新日志状态
       IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
          HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                         P_RETURN_DATA => L_RETURN_MESG);

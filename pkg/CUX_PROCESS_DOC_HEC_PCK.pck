@@ -3025,6 +3025,125 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
             P_PACKAGE_NAME => G_PKG_NAME);
       END CLEAR_LINE_VARIANCE_HOLD;
+
+      /*===============================================================
+        Program Name:   UPDATE_REIMB_LINE_STATUS
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   回写报销发票行处理状态
+        Parameters  :
+                     in     P_INVOICE_LINE_ID -- 报销发票行 ID
+                     in     P_PROCESS_STATUS  -- 行处理状态
+                     in     P_PROCESS_MSG     -- 行处理信息
+        Return      :   无
+        Description :   在当前事务中回写成功状态；主事务异常回滚时一并回滚，
+                        避免失败单据误保留成功行状态。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID IN NUMBER,
+                                         P_PROCESS_STATUS  IN VARCHAR2,
+                                         P_PROCESS_MSG     IN VARCHAR2) IS
+      BEGIN
+         -- 1. 回写当前发票行状态，成功状态随主事务提交，失败状态使用自治事务单独保留。
+         UPDATE CUX_REIMB_INVOICE_L L
+            SET L.PROCESS_STATUS    = P_PROCESS_STATUS,
+                L.PROCESS_MSG       = SUBSTRB(P_PROCESS_MSG, 1, 4000),
+                L.LAST_UPDATE_DATE  = SYSDATE,
+                L.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                L.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+          WHERE L.INVOICE_LINE_ID = P_INVOICE_LINE_ID;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => '回写报销发票行处理状态，INVOICE_LINE_ID=' ||
+                     P_INVOICE_LINE_ID || '，PROCESS_STATUS=' ||
+                     P_PROCESS_STATUS || '，更新行数=' || SQL%ROWCOUNT,
+            P_MODULE => 'UPDATE_REIMB_LINE_STATUS',
+            P_PACKAGE_NAME => G_PKG_NAME);
+      END UPDATE_REIMB_LINE_STATUS;
+
+      /*===============================================================
+        Program Name:   SAVE_REIMB_LINE_ERROR
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   独立保存报销发票行级处理错误
+        Parameters  :
+                     in     P_INVOICE_LINE_ID -- 报销发票行 ID
+                     in     P_PROCESS_MSG     -- 行级错误信息
+        Return      :   无
+        Description :   行级校验或接口写入失败后，主事务会 ROLLBACK；
+                        本过程使用自治事务保留 PROCESS_STATUS/PROCESS_MSG。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID IN NUMBER,
+                                      P_PROCESS_MSG     IN VARCHAR2) IS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         -- 1. 独立回写错误行，保证生成应付发票主流程回滚后仍能追溯行级失败原因。
+         UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID => P_INVOICE_LINE_ID,
+                                  P_PROCESS_STATUS  => G_STATUS_ERROR,
+                                  P_PROCESS_MSG     => P_PROCESS_MSG);
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '回写报销发票行错误失败，INVOICE_LINE_ID=' ||
+                        P_INVOICE_LINE_ID || '，错误：' || SQLCODE || SQLERRM,
+               P_MODULE => 'SAVE_REIMB_LINE_ERROR',
+               P_PACKAGE_NAME => G_PKG_NAME);
+      END SAVE_REIMB_LINE_ERROR;
+
+      /*===============================================================
+        Program Name:   SAVE_REIMB_LINES_ERROR
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   独立保存整张报销发票未成功行的错误
+        Parameters  :
+                     in     P_INVOICE_INTERFACE_ID -- 报销发票头接口 ID
+                     in     P_PROCESS_MSG          -- 行级错误信息
+        Return      :   无
+        Description :   当整张发票未生成任何 AP 接口行时，批量回写仍未完成的行；
+                        使用自治事务避免主流程回滚导致行级错误丢失。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE SAVE_REIMB_LINES_ERROR(P_INVOICE_INTERFACE_ID IN NUMBER,
+                                       P_PROCESS_MSG          IN VARCHAR2) IS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         -- 1. 仅回写未成功行，避免覆盖已确认生成 AP 接口行的 COMPLETE 状态。
+         UPDATE CUX_REIMB_INVOICE_L L
+            SET L.PROCESS_STATUS    = G_STATUS_ERROR,
+                L.PROCESS_MSG       = SUBSTRB(P_PROCESS_MSG, 1, 4000),
+                L.LAST_UPDATE_DATE  = SYSDATE,
+                L.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                L.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+          WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID
+            AND NVL(L.PROCESS_STATUS, G_STATUS_NEW) <> G_STATUS_COMPLETE;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => '批量回写报销发票行错误，INVOICE_INTERFACE_ID=' ||
+                     P_INVOICE_INTERFACE_ID || '，更新行数=' || SQL%ROWCOUNT,
+            P_MODULE => 'SAVE_REIMB_LINES_ERROR',
+            P_PACKAGE_NAME => G_PKG_NAME);
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '批量回写报销发票行错误失败，INVOICE_INTERFACE_ID=' ||
+                        P_INVOICE_INTERFACE_ID || '，错误：' || SQLCODE || SQLERRM,
+               P_MODULE => 'SAVE_REIMB_LINES_ERROR',
+               P_PACKAGE_NAME => G_PKG_NAME);
+      END SAVE_REIMB_LINES_ERROR;
    -- PROCESS_ONE_REIMB_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       RETCODE := '0';
@@ -3493,6 +3612,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
                      P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
                      P_PACKAGE_NAME => G_PKG_NAME);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => L_CURRENT_SKIP_MSG);
                   CONTINUE;
                END IF;
 
@@ -3525,6 +3646,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '1041';
                   V_ERROR_MSG  := SUBSTRB('查询 PO 接收事务失败，行号=' ||
                                   R_INVOICES_L.LINE_NUMBER || '：' || X_RETURN_MSG, 1, 1000);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => V_ERROR_MSG);
                   RAISE ERROR1_EXP;
                END IF;
 
@@ -3551,6 +3674,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
                      P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
                      P_PACKAGE_NAME => G_PKG_NAME);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => L_CURRENT_SKIP_MSG);
                   CONTINUE;
                END IF;
 
@@ -3727,6 +3852,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         V_ERROR_MSG  := '在写入PO匹配行到AP_INVOICE_LINES_INTERFACE时出错，RT_ID=' ||
                                         L_RECEIPT_LINES(I).RCV_TRANSACTION_ID || '，' ||
                                         SQLCODE || SQLERRM;
+                        SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                              P_PROCESS_MSG     => V_ERROR_MSG);
                         RAISE ERROR1_EXP;
                   END;
 
@@ -3751,10 +3878,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
                      P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
                      P_PACKAGE_NAME => G_PKG_NAME);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => L_CURRENT_SKIP_MSG);
                   CONTINUE;
                END IF;
 
                L_SUCCESS_PO_LINE_COUNT := L_SUCCESS_PO_LINE_COUNT + 1;
+               UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_STATUS  => G_STATUS_COMPLETE,
+                                        P_PROCESS_MSG     => 'PO 匹配行已生成 AP 接口行，生成接口行数=' ||
+                                                             L_VALID_RT_COUNT);
 
             ELSE
                -- ===== 12.B 原有费用报销路径（保持业务逻辑不变）=====
@@ -3771,6 +3904,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                      V_ERROR_CODE := '1017';
                      V_ERROR_MSG  := R_INVOICES_L.INVOICE_LINE_ID ||
                                      '发票接口行组合科目段失败，错误：' || SQLERRM;
+                     SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                           P_PROCESS_MSG     => V_ERROR_MSG);
                      RAISE ERROR1_EXP;
                END;
 
@@ -3786,6 +3921,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '1029';
                   V_ERROR_MSG  := FND_MESSAGE.GET || '|' || V_CHART_OF_ACCOUNTS_ID ||
                                   '|' || V_ACCOUNT_VALUE || '|系统生成帐户组合错误.';
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => V_ERROR_MSG);
                   RAISE ERROR1_EXP;
                END IF;
 
@@ -3847,10 +3984,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                      V_ERROR_CODE := '1030';
                      V_ERROR_MSG  := '在写入记录到AP_INVOICE_LINES_INTERFACE中时出错.' ||
                                      SQLCODE || SQLERRM;
+                     SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                           P_PROCESS_MSG     => V_ERROR_MSG);
                      RAISE ERROR1_EXP;
                END;
 
                V_LINE_AMOUNT_TOTAL := V_LINE_AMOUNT_TOTAL + NVL(R_INVOICES_L.ENTERED_AMOUNT, 0);
+               UPDATE_REIMB_LINE_STATUS(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_STATUS  => G_STATUS_COMPLETE,
+                                        P_PROCESS_MSG     => '费用行已生成 AP 接口行，AP接口行号=' ||
+                                                             V_LINE_NO);
             END IF;
           END LOOP;
 
@@ -3864,6 +4007,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                              '，未匹配明细=' || L_SKIPPED_PO_LINE_MSG,
                              1,
                              1000);
+             SAVE_REIMB_LINES_ERROR(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                                    P_PROCESS_MSG          => V_ERROR_MSG);
              RAISE ERROR1_EXP;
           END IF;
 
