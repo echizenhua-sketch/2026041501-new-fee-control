@@ -2793,7 +2793,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_QTY_INVOICED_OUT   NUMBER;            -- 写入接口行的 QUANTITY_INVOICED（AMOUNT 分支为 NULL）
       L_UNIT_PRICE_OUT     NUMBER;            -- 写入接口行的 UNIT_PRICE（AMOUNT 分支为 NULL）
       L_AMOUNT_OUT         NUMBER;            -- 写入接口行的 AMOUNT
-      L_REMAIN_MATCH_QTY   NUMBER;            -- 当前 HEC PO 行剩余可匹配数量，防止超过 MATCH_QUANTITY
+      L_REMAIN_MATCH_QTY   NUMBER;            -- 当前 HEC PO 行剩余可匹配数量；为空表示 MATCH_QUANTITY 未传、不限制匹配总量
       L_MATCH_QTY_OUT      NUMBER;            -- 当前接收事务实际匹配数量
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
       L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
@@ -3457,12 +3457,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          FOR R_INVOICES_L IN C_INVOICES_L(R_INVOICES_H.INVOICE_INTERFACE_ID) LOOP
 
             -- V1.5 2026-05-19 echizen_hua: PO 接收匹配路径分支判断
-            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER、ITEM_CODE 与 MATCH_QUANTITY 同时有效时走 PO 接收匹配，
+            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER 与 ITEM_CODE 同时有效时走 PO 接收匹配，
             -- 一条 HEC 行可能展开为多条 AP 接口行（按命中 RCV_TRANSACTIONS 数量）；
+            -- MATCH_QUANTITY 为空时匹配全部可开票接收记录，有正数时作为匹配数量上限；
             -- 采购匹配信息不完整或无可匹配接收时仅跳过当前 PO 行并打印日志，后续统一判断是否允许生成发票。
             IF R_INVOICES_L.PO_NUMBER IS NOT NULL THEN
                IF R_INVOICES_L.ITEM_CODE IS NULL
-                  OR NVL(R_INVOICES_L.MATCH_QUANTITY, 0) <= 0 THEN
+                  OR R_INVOICES_L.MATCH_QUANTITY <= 0 THEN
                   L_CURRENT_SKIP_MSG := SUBSTRB('PO 匹配信息不完整，行号=' ||
                                         R_INVOICES_L.LINE_NUMBER ||
                                         '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
@@ -3543,11 +3544,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
                -- 12.A.2 遍历候选事务，按 MATCHING_BASIS 分支算 QTY/UNIT_PRICE/AMOUNT，
                --        可开票数量/金额 <= 0 的事务跳过，其余生成 AP 接口行。
+               --        MATCH_QUANTITY 为空时不设置剩余数量上限，匹配全部可开票接收事务。
                L_VALID_RT_COUNT := 0;
-               L_REMAIN_MATCH_QTY := R_INVOICES_L.MATCH_QUANTITY;
+               L_REMAIN_MATCH_QTY := CASE
+                                        WHEN R_INVOICES_L.MATCH_QUANTITY > 0 THEN R_INVOICES_L.MATCH_QUANTITY
+                                        ELSE NULL
+                                      END;
                FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
                   -- 12.A.2.0 当前 HEC 行匹配数量已用完时，停止继续匹配后续接收事务。
-                  IF NVL(L_REMAIN_MATCH_QTY, 0) <= 0 THEN
+                  IF L_REMAIN_MATCH_QTY IS NOT NULL
+                     AND L_REMAIN_MATCH_QTY <= 0 THEN
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                         P_MSG => 'HEC PO 行匹配数量已用完，停止继续匹配接收事务，行号=' ||
                                  R_INVOICES_L.LINE_NUMBER ||
@@ -3587,7 +3593,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         CONTINUE;
                      END IF;
                   ELSE
-                     -- QUANTITY 匹配：按 HEC MATCH_QUANTITY 剩余数量截断可开票数量，防止超额匹配。
+                     -- QUANTITY 匹配：MATCH_QUANTITY 为空时匹配全部可开票数量；有值时按剩余数量截断，防止超额匹配。
                      IF NVL(L_QTY_INVOICED, 0) <= 0 THEN
                         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                            P_MSG => '跳过 QTY 已全部开票事务，RT_ID=' ||
@@ -3597,7 +3603,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                            P_PACKAGE_NAME => G_PKG_NAME);
                         CONTINUE;
                      END IF;
-                     L_MATCH_QTY_OUT := LEAST(L_QTY_INVOICED, L_REMAIN_MATCH_QTY);
+                     L_MATCH_QTY_OUT := CASE
+                                           WHEN L_REMAIN_MATCH_QTY IS NULL THEN L_QTY_INVOICED
+                                           ELSE LEAST(L_QTY_INVOICED, L_REMAIN_MATCH_QTY)
+                                        END;
                      IF NVL(L_MATCH_QTY_OUT, 0) <= 0 THEN
                         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                            P_MSG => '跳过 QTY 匹配数量为 0 的事务，RT_ID=' ||
@@ -3612,13 +3621,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                      L_UNIT_PRICE_OUT   := L_RECEIPT_LINES(I).UNIT_PRICE;
                      L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED_OUT * L_RECEIPT_LINES(I).UNIT_PRICE,
                                                  L_CCY_PRECISION);
-                     L_REMAIN_MATCH_QTY := L_REMAIN_MATCH_QTY - L_QTY_INVOICED_OUT;
+                     IF L_REMAIN_MATCH_QTY IS NOT NULL THEN
+                        L_REMAIN_MATCH_QTY := L_REMAIN_MATCH_QTY - L_QTY_INVOICED_OUT;
+                     END IF;
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                         P_MSG => 'PO 接收事务匹配数量确认，RT_ID=' ||
                                  L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
                                  '，可开票数量=' || L_QTY_INVOICED ||
                                  '，本次匹配数量=' || L_QTY_INVOICED_OUT ||
-                                 '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY ||
+                                 '，剩余 MATCH_QUANTITY=' || NVL(TO_CHAR(L_REMAIN_MATCH_QTY), '未限制') ||
                                  '，单价=' || L_UNIT_PRICE_OUT ||
                                  '，金额=' || L_AMOUNT_OUT,
                         P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
