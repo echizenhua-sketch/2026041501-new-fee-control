@@ -2582,10 +2582,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Program Name:   GET_PO_RECEIPT_LINES
      Author      :   echizen_hua
      Created     :   2026-05-19
-     Purpose     :   按 PO 号 + 物料编码 + OU + 供应商 + 币种 + 接收日期范围查找候选接收事务
+     Purpose     :   按 PO 号 + 可选物料编码 + OU + 供应商 + 币种 + 接收日期范围查找候选接收事务
      Parameters  :
                   in     P_PO_NUMBER          -- 行上 PO 号（PO_HEADERS_ALL.SEGMENT1）
-                  in     P_ITEM_CODE          -- 行上物料编码（MTL_SYSTEM_ITEMS_B.SEGMENT1，主组织维度）
+                  in     P_ITEM_CODE          -- 行上物料编码（MTL_SYSTEM_ITEMS_B.SEGMENT1，主组织维度）；为空时按 PO 号匹配全部物料
                   in     P_VENDOR_ID          -- 供应商 ID（与 RT.VENDOR_ID 一致过滤）
                   in     P_VENDOR_SITE_ID     -- 供应商地点 ID（与 RT.VENDOR_SITE_ID 一致过滤）
                   in     P_ORG_ID             -- OU（EBS ORGANIZATION_ID）
@@ -2628,7 +2628,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       X_RECEIPT_LINES.DELETE;
 
       -- 1. 候选接收事务查询：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 第 1182 行过滤口径一致，
-      --    通过 PO 号 + 物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
+      --    通过 PO 号 + 可选物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
       FOR R IN (
          SELECT RT.TRANSACTION_ID         RCV_TRANSACTION_ID,
                 RT.PO_HEADER_ID,
@@ -2671,7 +2671,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
             AND PH.SEGMENT1              = P_PO_NUMBER
-            AND MSI.SEGMENT1             = P_ITEM_CODE
+            AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
             -- V1.6 2026-05-20 echizen_hua: 补供应商地点过滤，避免同供应商不同地点的接收事务被误匹配。
             AND RT.VENDOR_ID             = P_VENDOR_ID
             AND RT.VENDOR_SITE_ID        = P_VENDOR_SITE_ID
@@ -3457,13 +3457,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          FOR R_INVOICES_L IN C_INVOICES_L(R_INVOICES_H.INVOICE_INTERFACE_ID) LOOP
 
             -- V1.5 2026-05-19 echizen_hua: PO 接收匹配路径分支判断
-            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER 与 ITEM_CODE 同时有效时走 PO 接收匹配，
+            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER 与可选 ITEM_CODE 走 PO 接收匹配，
             -- 一条 HEC 行可能展开为多条 AP 接口行（按命中 RCV_TRANSACTIONS 数量）；
             -- MATCH_QUANTITY 为空时匹配全部可开票接收记录，有正数时作为匹配数量上限；
+            -- ITEM_CODE 为空且 MATCH_QUANTITY 为空时，按 PO 号匹配接收日期范围内全部可开票接收记录；
             -- 采购匹配信息不完整或无可匹配接收时仅跳过当前 PO 行并打印日志，后续统一判断是否允许生成发票。
             IF R_INVOICES_L.PO_NUMBER IS NOT NULL THEN
-               IF R_INVOICES_L.ITEM_CODE IS NULL
-                  OR R_INVOICES_L.MATCH_QUANTITY <= 0 THEN
+               IF R_INVOICES_L.MATCH_QUANTITY <= 0
+                  OR (R_INVOICES_L.ITEM_CODE IS NULL AND R_INVOICES_L.MATCH_QUANTITY IS NOT NULL) THEN
                   L_CURRENT_SKIP_MSG := SUBSTRB('PO 匹配信息不完整，行号=' ||
                                         R_INVOICES_L.LINE_NUMBER ||
                                         '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
