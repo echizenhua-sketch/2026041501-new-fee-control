@@ -2800,6 +2800,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_MATCH_QTY_OUT      NUMBER;            -- 当前接收事务实际匹配数量
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
       L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
+      L_LINE_VARIANCE_HOLD_COUNT  NUMBER := 0;-- 验证后未释放 LINE VARIANCE 挂起数量，用于识别头行金额不一致暂挂
+      L_AP_HEAD_AMOUNT            NUMBER;      -- 正式 AP 发票头金额，用于识别头行金额不一致暂挂
+      L_AP_LINE_AMOUNT_SUM        NUMBER;      -- 正式 AP 发票行合计，用于识别头行金额不一致暂挂
       L_SKIPPED_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配未生成接口行的 HEC 行数
       L_SUCCESS_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配成功生成接口行的 HEC 行数
       L_SKIPPED_PO_LINE_MSG   VARCHAR2(4000); -- PO 跳过行摘要，便于日志和最终错误提示
@@ -4221,10 +4224,55 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票验证成功.', P_PACKAGE_NAME => G_PKG_NAME);
          ELSE
             V_RETCODE    := G_STATUS_VALIDATE_FAILED;
-            V_ERROR_CODE := 'VALIDATE_FAILED';
-            V_ERROR_MSG  := '应付发票已生成但验证失败，AP发票ID=' || V_AP_INVOICE_ID ||
-                            '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
-                            '，HOLDS_COUNT=' || V_HOLDS_COUNT;
+            -- 16.3 识别“头行金额不一致且暂挂”场景：发票已生成，但保留 VALIDATE_FAILED 阶段状态供后续人工处理。
+            BEGIN
+               SELECT NVL(AIA.INVOICE_AMOUNT, 0),
+                      (SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
+                         FROM AP_INVOICE_LINES_ALL AIL
+                        WHERE AIL.INVOICE_ID = AIA.INVOICE_ID),
+                      (SELECT COUNT(1)
+                         FROM AP_HOLDS_ALL AHA
+                        WHERE AHA.INVOICE_ID = AIA.INVOICE_ID
+                          AND AHA.HOLD_LOOKUP_CODE = 'LINE VARIANCE'
+                          AND AHA.RELEASE_LOOKUP_CODE IS NULL)
+                 INTO L_AP_HEAD_AMOUNT,
+                      L_AP_LINE_AMOUNT_SUM,
+                      L_LINE_VARIANCE_HOLD_COUNT
+                 FROM AP_INVOICES_ALL AIA
+                WHERE AIA.INVOICE_ID = V_AP_INVOICE_ID;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_AP_HEAD_AMOUNT           := NULL;
+                  L_AP_LINE_AMOUNT_SUM       := NULL;
+                  L_LINE_VARIANCE_HOLD_COUNT := 0;
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '识别头行金额不一致暂挂失败，回退通用验证失败消息，INVOICE_ID=' ||
+                              V_AP_INVOICE_ID || '，错误：' || SQLCODE || SQLERRM,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+            END;
+
+            IF L_LINE_VARIANCE_HOLD_COUNT > 0
+               AND NVL(L_AP_HEAD_AMOUNT, 0) <> NVL(L_AP_LINE_AMOUNT_SUM, 0) THEN
+               V_ERROR_CODE := 'HEAD_LINE_MISMATCH_HOLD';
+               V_ERROR_MSG  := '应付发票头行金额不一致，发票已生成并暂挂，AP发票ID=' || V_AP_INVOICE_ID ||
+                               '，头金额=' || TO_CHAR(L_AP_HEAD_AMOUNT) ||
+                               '，行合计=' || TO_CHAR(L_AP_LINE_AMOUNT_SUM) ||
+                               '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
+                               '，HOLDS_COUNT=' || V_HOLDS_COUNT;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '识别到头行金额不一致暂挂，INVOICE_ID=' || V_AP_INVOICE_ID ||
+                           '，头金额=' || TO_CHAR(L_AP_HEAD_AMOUNT) ||
+                           '，行合计=' || TO_CHAR(L_AP_LINE_AMOUNT_SUM) ||
+                           '，LINE_VARIANCE_HOLDS=' || L_LINE_VARIANCE_HOLD_COUNT,
+                  P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
+            ELSE
+               V_ERROR_CODE := 'VALIDATE_FAILED';
+               V_ERROR_MSG  := '应付发票已生成但验证失败，AP发票ID=' || V_AP_INVOICE_ID ||
+                               '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
+                               '，HOLDS_COUNT=' || V_HOLDS_COUNT;
+            END IF;
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_VALIDATE_FAILED,
                                   P_RETURN_CODE          => V_ERROR_CODE,
