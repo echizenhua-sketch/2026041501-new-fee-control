@@ -2582,10 +2582,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Program Name:   GET_PO_RECEIPT_LINES
      Author      :   echizen_hua
      Created     :   2026-05-19
-     Purpose     :   按 PO 号 + 可选物料编码 + OU + 供应商 + 币种 + 接收日期范围查找候选接收事务
+     Purpose     :   按可选 PO 号 + 可选物料编码 + OU + 供应商 + 币种 + 接收日期范围查找候选接收事务
      Parameters  :
-                  in     P_PO_NUMBER          -- 行上 PO 号（PO_HEADERS_ALL.SEGMENT1）
-                  in     P_ITEM_CODE          -- 行上物料编码（MTL_SYSTEM_ITEMS_B.SEGMENT1，主组织维度）；为空时按 PO 号匹配全部物料
+                  in     P_PO_NUMBER          -- 行上 PO 号（PO_HEADERS_ALL.SEGMENT1）；为空时不限定 PO 号
+                  in     P_ITEM_CODE          -- 行上物料编码（MTL_SYSTEM_ITEMS_B.SEGMENT1，主组织维度）；为空时不限定物料
                   in     P_VENDOR_ID          -- 供应商 ID（与 RT.VENDOR_ID 一致过滤）
                   in     P_VENDOR_SITE_ID     -- 供应商地点 ID（与 RT.VENDOR_SITE_ID 一致过滤）
                   in     P_ORG_ID             -- OU（EBS ORGANIZATION_ID）
@@ -2603,11 +2603,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     2. 物料关联走主组织（MTL_PARAMETERS.MASTER_ORGANIZATION_ID），子库存组织未必维护。
                     3. 仅 VENDOR 来源接收 + 标准 PO + 已审批发运行 + 未关闭/未取消 + 币种一致。
                   本方法不做"可开票数量过滤"，由调用方按事务调 GET_RCV_INVOICE_QTY 进一步过滤。
+                  V2.1 2026-06-16 支持 PO 号为空时按接收日期范围匹配全部可开票接收事务，
+                  但仍保留供应商、供应商地点、OU、币种和接收日期范围过滤。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
-     V1.0      2026-05-19   echizen_hua       Creation
+      V1.0      2026-05-19   echizen_hua       Creation
+      V2.1      2026-06-16   echizen_hua       PO 号支持为空时按接收日期范围匹配
    ===============================================================*/
    PROCEDURE GET_PO_RECEIPT_LINES(P_PO_NUMBER          IN  VARCHAR2,
                                   P_ITEM_CODE          IN  VARCHAR2,
@@ -2628,7 +2631,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       X_RECEIPT_LINES.DELETE;
 
       -- 1. 候选接收事务查询：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 第 1182 行过滤口径一致，
-      --    通过 PO 号 + 可选物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
+      --    通过可选 PO 号 + 可选物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
       FOR R IN (
          SELECT RT.TRANSACTION_ID         RCV_TRANSACTION_ID,
                 RT.PO_HEADER_ID,
@@ -2670,7 +2673,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND NVL(PS.CANCEL_FLAG, 'N')    = 'N'
             -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
-            AND PH.SEGMENT1              = P_PO_NUMBER
+            AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
             AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
             -- V1.6 2026-05-20 echizen_hua: 补供应商地点过滤，避免同供应商不同地点的接收事务被误匹配。
             AND RT.VENDOR_ID             = P_VENDOR_ID
@@ -3457,12 +3460,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          FOR R_INVOICES_L IN C_INVOICES_L(R_INVOICES_H.INVOICE_INTERFACE_ID) LOOP
 
             -- V1.5 2026-05-19 echizen_hua: PO 接收匹配路径分支判断
-            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER 与可选 ITEM_CODE 走 PO 接收匹配，
+            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER 与可选 ITEM_CODE 走 PO 接收匹配；
+            -- PO_NUMBER、ITEM_CODE、MATCH_QUANTITY 均为空且头上接收日期范围完整时，按接收日期范围匹配全部可开票接收记录，
             -- 一条 HEC 行可能展开为多条 AP 接口行（按命中 RCV_TRANSACTIONS 数量）；
             -- MATCH_QUANTITY 为空时匹配全部可开票接收记录，有正数时作为匹配数量上限；
             -- ITEM_CODE 为空且 MATCH_QUANTITY 为空时，按 PO 号匹配接收日期范围内全部可开票接收记录；
             -- 采购匹配信息不完整或无可匹配接收时仅跳过当前 PO 行并打印日志，后续统一判断是否允许生成发票。
-            IF R_INVOICES_L.PO_NUMBER IS NOT NULL THEN
+            IF R_INVOICES_L.PO_NUMBER IS NOT NULL
+               OR (R_INVOICES_L.PO_NUMBER IS NULL AND R_INVOICES_L.ITEM_CODE IS NULL
+                   AND R_INVOICES_L.MATCH_QUANTITY IS NULL
+                   AND R_INVOICES_H.RECEIVE_START_DATE IS NOT NULL
+                   AND R_INVOICES_H.RECEIVE_END_DATE IS NOT NULL) THEN
                IF R_INVOICES_L.MATCH_QUANTITY <= 0
                   OR (R_INVOICES_L.ITEM_CODE IS NULL AND R_INVOICES_L.MATCH_QUANTITY IS NOT NULL) THEN
                   L_CURRENT_SKIP_MSG := SUBSTRB('PO 匹配信息不完整，行号=' ||
@@ -3488,9 +3496,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                -- ===== 12.A PO 接收匹配路径 =====
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                   P_MSG => '行 ' || R_INVOICES_L.LINE_NUMBER ||
-                           ' 走 PO 匹配路径，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                           '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
-                           '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY,
+                           ' 走 PO 接收匹配路径，PO_NUMBER=' || NVL(R_INVOICES_L.PO_NUMBER, '未传') ||
+                           '，ITEM_CODE=' || NVL(R_INVOICES_L.ITEM_CODE, '未传') ||
+                           '，MATCH_QUANTITY=' || NVL(TO_CHAR(R_INVOICES_L.MATCH_QUANTITY), '未限制'),
                   P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                   P_PACKAGE_NAME => G_PKG_NAME);
 
