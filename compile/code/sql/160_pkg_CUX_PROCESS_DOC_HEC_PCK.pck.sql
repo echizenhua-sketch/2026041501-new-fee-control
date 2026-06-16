@@ -5614,9 +5614,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    FUNCTION GET_PAY_SCHED_LOCK_REQUEST_ID RETURN NUMBER IS
       L_REQUEST_ID NUMBER;
    BEGIN
-      -- 并发程序运行时使用 CONC_REQUEST_ID 作为锁标识，便于从 EBS 请求追溯处理记录。
-      IF NVL(FND_GLOBAL.CONC_REQUEST_ID, -1) > 0 THEN
-         L_REQUEST_ID := FND_GLOBAL.CONC_REQUEST_ID;
+      -- 并发程序运行时统一使用包级请求 ID，确保锁定、处理、释放三段链路使用同一请求号。
+      IF NVL(G_REQUEST_ID, -1) <> -1 THEN
+         L_REQUEST_ID := G_REQUEST_ID;
       -- 本地脚本或手工调试没有并发请求号时，使用负 SID 避免与真实请求号冲突。
       ELSE
          L_REQUEST_ID := -1 * TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'));
