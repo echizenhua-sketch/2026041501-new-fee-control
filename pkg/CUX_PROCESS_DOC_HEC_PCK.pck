@@ -4789,6 +4789,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_LOCK_MSG    VARCHAR2(4000);
       L_LOCK_COUNT  NUMBER := 0;
       L_LOCK_REQUEST_ID NUMBER;
+      L_EFFECTIVE_BATCH_NAME VARCHAR2(50);
 
       -- 主处理只读取本请求已锁定、且公司编码能映射到 EBS OU 的预付款发票头。
       -- H.ORG_ID 是 SHORT_CODE；HOU.ORGANIZATION_ID 才是 AP 接口和职责初始化需要的 ORG_ID。
@@ -4872,8 +4873,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       FOR R_PREPAY_INVOICE IN C_PREPAY_INVOICE LOOP
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
 
-         -- 3.1 未导入状态 AP 导入批名为标准接口必需参数；已导入状态可直接继续验证。
+         -- 3.1 AP 导入批名优先使用参数；参数为空时沿用原 EMS 预付款程序口径自动生成批名。
+         L_EFFECTIVE_BATCH_NAME := NVL(P_BATCH_NAME,
+                                       TO_CHAR(SYSDATE, 'YYYYMM') ||
+                                       TO_CHAR(R_PREPAY_INVOICE.COMPANY_CODE) ||
+                                       R_PREPAY_INVOICE.ATTRIBUTE15);
+
+         -- 3.2 未导入状态仍需要有效 AP 导入批名；为空时直接拦截，避免标准导入收到空批名。
          IF P_BATCH_NAME IS NULL AND
+            L_EFFECTIVE_BATCH_NAME IS NULL AND
             R_PREPAY_INVOICE.INT_STATUS NOT IN
             (G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED) THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
@@ -4888,7 +4896,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_DO_COMMIT        => 'Y');
          -- 处理上一个条件未命中的替代分支，保持不同业务状态的处理口径一致。
          ELSE
-            -- 3.2 按当前预付款单据公司编码映射出的 OU 初始化 AP 职责上下文。
+            IF P_BATCH_NAME IS NULL THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '预付款发票批名为空，使用自动批名，CHECK_REQUEST_NUMBER=' ||
+                       R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER || '，BATCH_NAME=' ||
+                       L_EFFECTIVE_BATCH_NAME, P_MODULE => 'PROCESS_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
+            END IF;
+
+            -- 3.3 按当前预付款单据公司编码映射出的 OU 初始化 AP 职责上下文。
             INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_PREPAY_INVOICE.ORG_ID,
                                  X_RETURN_STATUS => L_INIT_STATUS,
                                  X_MSG_DATA      => L_INIT_MSG);
@@ -4909,7 +4923,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_DO_COMMIT        => 'Y');
             -- 处理上一个条件未命中的替代分支，保持不同业务状态的处理口径一致。
             ELSE
-               -- 3.3 职责初始化成功后进入原单张预付款发票生成和验证主逻辑。
+               -- 3.4 职责初始化成功后进入原单张预付款发票生成和验证主逻辑。
                V_ERROR_MSG := '开始导入预付款发票:' ||
                               R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
@@ -4918,7 +4932,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           ERRBUF             => V_ERROR_MSG,
                                           P_ORG_ID           => R_PREPAY_INVOICE.ORG_ID,
                                           P_CHECK_REQUEST_ID => R_PREPAY_INVOICE.CHECK_REQUEST_ID,
-                                          P_BATCH_NAME       => P_BATCH_NAME,
+                                          P_BATCH_NAME       => L_EFFECTIVE_BATCH_NAME,
                                           P_LOCK_REQUEST_ID  => L_LOCK_REQUEST_ID);
 
                -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
