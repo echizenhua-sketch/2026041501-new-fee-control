@@ -10,8 +10,9 @@
 4. 多个 SQLPlus 脚本自身包含 `EXIT;`，因此 `install.cfg` 中 `data.SqlInBatch` 已设置为 `N`，避免拼接到同一个 SQLPlus 会话后中途退出。
 5. `125_release_alter_cux_reimb_invoice_receive_po_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免新版包引用 `CUX_REIMB_INVOICE_H`、`CUX_REIMB_INVOICE_L` 新增列时目标库缺字段。
 6. `126_release_alter_cux_reimb_invoice_l_process_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.PROCESS_STATUS/PROCESS_MSG` 时目标库缺字段。
-7. `123_table_CUX_ERP_PREPAY_NUM_UPAPPLY.sql`、`124_table_CUX_HEC_GL_INTERFACE.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免接收包引用缺失中间表和序列导致编译失败。
-8. `180_release_CUX_PROCESS_DOC_HEC_PCK_公司编码索引优化_sqlplus.sql` 默认只预览，不直接创建索引；如需执行 DDL，应先在脚本内显式确认参数。
+7. `127_release_alter_cux_checks_request_l_process_msg_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_CHECKS_REQUEST_L.PROCESS_MSG` 时目标库缺字段。
+8. `123_table_CUX_ERP_PREPAY_NUM_UPAPPLY.sql`、`124_table_CUX_HEC_GL_INTERFACE.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免接收包引用缺失中间表和序列导致编译失败。
+9. `180_release_CUX_PROCESS_DOC_HEC_PCK_公司编码索引优化_sqlplus.sql` 默认只预览，不直接创建索引；如需执行 DDL，应先在脚本内显式确认参数。
 
 ## 范围边界
 

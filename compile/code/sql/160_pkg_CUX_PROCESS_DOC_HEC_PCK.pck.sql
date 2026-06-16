@@ -1757,7 +1757,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 行维度保留 HEC 传入的弹性域字段，后续作为 AP 发票行属性追溯来源。
       CURSOR C_PREPAY_L(P_CHECK_ID NUMBER) IS
          SELECT ROWNUM NO,
+                L.ROWID LINE_ROWID,
                 L.CHECK_REQUEST_ID,
+                L.SOURCE_LINE_ID,
                 L.INVOICE_ID,
                 L.INVOICE_NUM,
                 L.PAYMENT_NUM,
@@ -1785,9 +1787,127 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 L.ERP_BATCH_NAME,
                 L.DETAIL_BUDGET_ITEM,
                 L.PROCESS_STATUS,
+                L.PROCESS_MSG,
                 L.INTERFACE_ID
            FROM CUX_CHECKS_REQUEST_L L
           WHERE L.CHECK_REQUEST_ID = P_CHECK_ID;
+
+      /*===============================================================
+        Program Name:   UPDATE_PREPAY_LINE_STATUS
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   回写预付款发票行处理状态
+        Parameters  :
+                     in     P_LINE_ROWID      -- 预付款发票行 ROWID
+                     in     P_PROCESS_STATUS  -- 行处理状态
+                     in     P_PROCESS_MSG     -- 行处理信息
+        Return      :   无
+        Description :   在当前事务中回写成功状态；主事务异常回滚时一并回滚，
+                        避免失败单据误保留成功行状态。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE UPDATE_PREPAY_LINE_STATUS(P_LINE_ROWID     IN ROWID,
+                                          P_PROCESS_STATUS IN VARCHAR2,
+                                          P_PROCESS_MSG    IN VARCHAR2) IS
+      BEGIN
+         -- 1. 回写当前预付款发票行状态，成功状态随主事务提交，失败状态使用自治事务单独保留。
+         UPDATE CUX_CHECKS_REQUEST_L L
+            SET L.PROCESS_STATUS   = P_PROCESS_STATUS,
+                L.PROCESS_MSG      = SUBSTRB(P_PROCESS_MSG, 1, 4000),
+                L.LAST_UPDATE_DATE = SYSDATE,
+                L.LAST_UPDATED_BY  = FND_GLOBAL.USER_ID
+          WHERE L.ROWID = P_LINE_ROWID;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => '回写预付款发票行处理状态，ROWID=' ||
+                     ROWIDTOCHAR(P_LINE_ROWID) || '，PROCESS_STATUS=' ||
+                     P_PROCESS_STATUS || '，更新行数=' || SQL%ROWCOUNT,
+            P_MODULE => 'UPDATE_PREPAY_LINE_STATUS',
+            P_PACKAGE_NAME => G_PKG_NAME);
+      END UPDATE_PREPAY_LINE_STATUS;
+
+      /*===============================================================
+        Program Name:   SAVE_PREPAY_LINE_ERROR
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   独立保存预付款发票行级处理错误
+        Parameters  :
+                     in     P_LINE_ROWID   -- 预付款发票行 ROWID
+                     in     P_PROCESS_MSG  -- 行级错误信息
+        Return      :   无
+        Description :   行级校验或接口写入失败后，主事务会 ROLLBACK；
+                        本过程使用自治事务保留 PROCESS_STATUS/PROCESS_MSG。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE SAVE_PREPAY_LINE_ERROR(P_LINE_ROWID  IN ROWID,
+                                       P_PROCESS_MSG IN VARCHAR2) IS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         -- 1. 独立回写错误行，保证生成预付款发票主流程回滚后仍能追溯行级失败原因。
+         UPDATE_PREPAY_LINE_STATUS(P_LINE_ROWID     => P_LINE_ROWID,
+                                   P_PROCESS_STATUS => G_STATUS_ERROR,
+                                   P_PROCESS_MSG    => P_PROCESS_MSG);
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '回写预付款发票行错误失败，ROWID=' ||
+                        ROWIDTOCHAR(P_LINE_ROWID) || '，错误：' || SQLCODE || SQLERRM,
+               P_MODULE => 'SAVE_PREPAY_LINE_ERROR',
+               P_PACKAGE_NAME => G_PKG_NAME);
+      END SAVE_PREPAY_LINE_ERROR;
+
+      /*===============================================================
+        Program Name:   SAVE_PREPAY_LINES_ERROR
+        Author      :   echizen_hua
+        Created     :   2026-06-16
+        Purpose     :   独立保存预付款发票未完成行的错误
+        Parameters  :
+                     in     P_CHECK_REQUEST_ID -- 预付款发票头请求 ID
+                     in     P_PROCESS_MSG      -- 行级错误信息
+        Return      :   无
+        Description :   当预付款发票未生成任何 AP 接口行时，批量回写仍未完成的行；
+                        使用自治事务避免主流程回滚导致行级错误丢失。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-16   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE SAVE_PREPAY_LINES_ERROR(P_CHECK_REQUEST_ID IN NUMBER,
+                                        P_PROCESS_MSG      IN VARCHAR2) IS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         -- 1. 仅回写未成功行，避免覆盖已确认生成 AP 接口行的 COMPLETE 状态。
+         UPDATE CUX_CHECKS_REQUEST_L L
+            SET L.PROCESS_STATUS   = G_STATUS_ERROR,
+                L.PROCESS_MSG      = SUBSTRB(P_PROCESS_MSG, 1, 4000),
+                L.LAST_UPDATE_DATE = SYSDATE,
+                L.LAST_UPDATED_BY  = FND_GLOBAL.USER_ID
+          WHERE L.CHECK_REQUEST_ID = P_CHECK_REQUEST_ID
+            AND NVL(L.PROCESS_STATUS, G_STATUS_NEW) <> G_STATUS_COMPLETE;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => '批量回写预付款发票行错误，CHECK_REQUEST_ID=' ||
+                     P_CHECK_REQUEST_ID || '，更新行数=' || SQL%ROWCOUNT,
+            P_MODULE => 'SAVE_PREPAY_LINES_ERROR',
+            P_PACKAGE_NAME => G_PKG_NAME);
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '批量回写预付款发票行错误失败，CHECK_REQUEST_ID=' ||
+                        P_CHECK_REQUEST_ID || '，错误：' || SQLCODE || SQLERRM,
+               P_MODULE => 'SAVE_PREPAY_LINES_ERROR',
+               P_PACKAGE_NAME => G_PKG_NAME);
+      END SAVE_PREPAY_LINES_ERROR;
    -- PROCESS_ONE_PREPAY_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       RETCODE := '0';
@@ -2056,6 +2176,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         V_ERROR_MSG  := '未找到预付款分配科目，VENDOR_SITE_ID=' ||
                                         L_VENDOR_SITE_ID || '，ORG_ID=' ||
                                         R_PREPAY_H.ORG_ID;
+                        SAVE_PREPAY_LINE_ERROR(P_LINE_ROWID  => R_PREPAY_L.LINE_ROWID,
+                                               P_PROCESS_MSG => V_ERROR_MSG);
                         RAISE ERROR1_EXP;
                   END;
             END;
@@ -2136,8 +2258,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   V_ERROR_CODE := '1030';
                   V_ERROR_MSG  := '在写入记录到AP_INVOICE_LINES_INTERFACE中时出错.' ||
                                   SQLCODE || SQLERRM;
+                  SAVE_PREPAY_LINE_ERROR(P_LINE_ROWID  => R_PREPAY_L.LINE_ROWID,
+                                         P_PROCESS_MSG => V_ERROR_MSG);
                   RAISE ERROR1_EXP;
             END;
+
+            UPDATE_PREPAY_LINE_STATUS(P_LINE_ROWID     => R_PREPAY_L.LINE_ROWID,
+                                      P_PROCESS_STATUS => G_STATUS_COMPLETE,
+                                      P_PROCESS_MSG    => '预付款发票行已生成 AP 接口行，AP接口行号=' ||
+                                                          V_LINE_NUMBER);
          END LOOP;
 
          -- 写入 AP_INVOICES_INTERFACE 头记录。
@@ -2332,6 +2461,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             IF V_ERROR_MSG IS NULL THEN
                V_ERROR_MSG := '发票创建失败,请在开放接口界面查看详细信息.';
             END IF;
+            SAVE_PREPAY_LINES_ERROR(P_CHECK_REQUEST_ID => R_PREPAY_H.CHECK_REQUEST_ID,
+                                    P_PROCESS_MSG      => V_ERROR_MSG);
             RAISE ERROR1_EXP;
          END IF;
 
