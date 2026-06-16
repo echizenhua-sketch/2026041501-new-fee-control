@@ -2785,7 +2785,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_PREPAY_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
       -- V1.5 2026-05-19 echizen_hua: PO 接收匹配路径新增局部变量
       V_LINE_NO            NUMBER;            -- 跨 HEC 行连续递增的 AP 接口行号
-      V_LINE_AMOUNT_TOTAL  NUMBER;            -- 累计行金额，写头接口 INVOICE_AMOUNT 用
+      V_LINE_AMOUNT_TOTAL  NUMBER;            -- 累计行金额，用于记录头行差异和判断是否生成接口行
       L_CCY_PRECISION      NUMBER;            -- 当前发票币种精度（FND_CURRENCIES.PRECISION）
       L_VALID_RT_COUNT     NUMBER;            -- 当前 HEC 行成功 INSERT 的接口行数
       L_QTY_INVOICED       NUMBER;            -- GET_RCV_INVOICE_QTY OUT：可开票净数量
@@ -2793,6 +2793,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_QTY_INVOICED_OUT   NUMBER;            -- 写入接口行的 QUANTITY_INVOICED（AMOUNT 分支为 NULL）
       L_UNIT_PRICE_OUT     NUMBER;            -- 写入接口行的 UNIT_PRICE（AMOUNT 分支为 NULL）
       L_AMOUNT_OUT         NUMBER;            -- 写入接口行的 AMOUNT
+      L_REMAIN_MATCH_QTY   NUMBER;            -- 当前 HEC PO 行剩余可匹配数量，防止超过 MATCH_QUANTITY
+      L_MATCH_QTY_OUT      NUMBER;            -- 当前接收事务实际匹配数量
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
       L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
       L_SKIPPED_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配未生成接口行的 HEC 行数
@@ -2913,7 +2915,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 L.SEGMENT15,
                 -- V1.5 2026-05-19 echizen_hua: PO 接收匹配新增字段，行上同时存在 PO_NUMBER 与 ITEM_CODE 时走 PO 匹配路径
                 L.PO_NUMBER,
-                L.ITEM_CODE
+                L.ITEM_CODE,
+                L.MATCH_QUANTITY
            FROM CUX_REIMB_INVOICE_L L
           WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
 
@@ -3290,7 +3293,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             RAISE ERROR1_EXP;
          END IF;
 
-         -- 8. 记录发票头金额与 HEC 行金额汇总差异；PO 匹配路径后续按实际可开票行金额生成 AP 头金额。
+         -- 8. 记录发票头金额与 HEC 行金额汇总差异；AP 头金额后续保留 HEC 传入头金额。
          SELECT SUM(NVL(L.ENTERED_AMOUNT, 0))
            INTO V_AMOUNT_SUM
            FROM CUX_REIMB_INVOICE_L L
@@ -3454,17 +3457,38 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          FOR R_INVOICES_L IN C_INVOICES_L(R_INVOICES_H.INVOICE_INTERFACE_ID) LOOP
 
             -- V1.5 2026-05-19 echizen_hua: PO 接收匹配路径分支判断
-            -- 当行上 PO_NUMBER 与 ITEM_CODE 同时不为空时走 PO 接收匹配，
+            -- 行上存在 PO_NUMBER 时按采购匹配行处理，PO_NUMBER、ITEM_CODE 与 MATCH_QUANTITY 同时有效时走 PO 接收匹配，
             -- 一条 HEC 行可能展开为多条 AP 接口行（按命中 RCV_TRANSACTIONS 数量）；
-            -- 否则保持原费用报销路径不变。
-            IF R_INVOICES_L.PO_NUMBER IS NOT NULL
-               AND R_INVOICES_L.ITEM_CODE IS NOT NULL THEN
+            -- 采购匹配信息不完整或无可匹配接收时仅跳过当前 PO 行并打印日志，后续统一判断是否允许生成发票。
+            IF R_INVOICES_L.PO_NUMBER IS NOT NULL THEN
+               IF R_INVOICES_L.ITEM_CODE IS NULL
+                  OR NVL(R_INVOICES_L.MATCH_QUANTITY, 0) <= 0 THEN
+                  L_CURRENT_SKIP_MSG := SUBSTRB('PO 匹配信息不完整，行号=' ||
+                                        R_INVOICES_L.LINE_NUMBER ||
+                                        '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                        '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY, 1, 1000);
+                  L_SKIPPED_PO_LINE_COUNT := L_SKIPPED_PO_LINE_COUNT + 1;
+                  L_SKIPPED_PO_LINE_MSG := SUBSTRB(L_SKIPPED_PO_LINE_MSG || CASE
+                                                  WHEN L_SKIPPED_PO_LINE_MSG IS NULL THEN NULL
+                                                  ELSE '；'
+                                               END || L_CURRENT_SKIP_MSG, 1, 4000);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(
+                     P_MSG => '跳过 PO 匹配行：' || L_CURRENT_SKIP_MSG,
+                     P_PACKAGE_NAME => G_PKG_NAME);
+                  CONTINUE;
+               END IF;
 
                -- ===== 12.A PO 接收匹配路径 =====
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                   P_MSG => '行 ' || R_INVOICES_L.LINE_NUMBER ||
                            ' 走 PO 匹配路径，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                           '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE,
+                           '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                           '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY,
                   P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                   P_PACKAGE_NAME => G_PKG_NAME);
 
@@ -3520,7 +3544,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                -- 12.A.2 遍历候选事务，按 MATCHING_BASIS 分支算 QTY/UNIT_PRICE/AMOUNT，
                --        可开票数量/金额 <= 0 的事务跳过，其余生成 AP 接口行。
                L_VALID_RT_COUNT := 0;
+               L_REMAIN_MATCH_QTY := R_INVOICES_L.MATCH_QUANTITY;
                FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
+                  -- 12.A.2.0 当前 HEC 行匹配数量已用完时，停止继续匹配后续接收事务。
+                  IF NVL(L_REMAIN_MATCH_QTY, 0) <= 0 THEN
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => 'HEC PO 行匹配数量已用完，停止继续匹配接收事务，行号=' ||
+                                 R_INVOICES_L.LINE_NUMBER ||
+                                 '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                 '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                 '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY,
+                        P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                        P_PACKAGE_NAME => G_PKG_NAME);
+                     EXIT;
+                  END IF;
+
                   -- 12.A.2.1 调标准 API 取可开票净数量（含 OU 上下文切换 + 还原）
                   GET_RCV_INVOICE_QTY(
                      P_ORG_ID                => P_ORG_ID,
@@ -3549,7 +3587,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         CONTINUE;
                      END IF;
                   ELSE
-                     -- QUANTITY 匹配：按可开票数量 × PO 单价计算
+                     -- QUANTITY 匹配：按 HEC MATCH_QUANTITY 剩余数量截断可开票数量，防止超额匹配。
                      IF NVL(L_QTY_INVOICED, 0) <= 0 THEN
                         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                            P_MSG => '跳过 QTY 已全部开票事务，RT_ID=' ||
@@ -3559,10 +3597,32 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                            P_PACKAGE_NAME => G_PKG_NAME);
                         CONTINUE;
                      END IF;
-                     L_QTY_INVOICED_OUT := L_QTY_INVOICED;
+                     L_MATCH_QTY_OUT := LEAST(L_QTY_INVOICED, L_REMAIN_MATCH_QTY);
+                     IF NVL(L_MATCH_QTY_OUT, 0) <= 0 THEN
+                        CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                           P_MSG => '跳过 QTY 匹配数量为 0 的事务，RT_ID=' ||
+                                    L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                    '，QTY_INVOICED=' || L_QTY_INVOICED ||
+                                    '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
+                           P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                           P_PACKAGE_NAME => G_PKG_NAME);
+                        CONTINUE;
+                     END IF;
+                     L_QTY_INVOICED_OUT := L_MATCH_QTY_OUT;
                      L_UNIT_PRICE_OUT   := L_RECEIPT_LINES(I).UNIT_PRICE;
-                     L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED * L_RECEIPT_LINES(I).UNIT_PRICE,
+                     L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED_OUT * L_RECEIPT_LINES(I).UNIT_PRICE,
                                                  L_CCY_PRECISION);
+                     L_REMAIN_MATCH_QTY := L_REMAIN_MATCH_QTY - L_QTY_INVOICED_OUT;
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => 'PO 接收事务匹配数量确认，RT_ID=' ||
+                                 L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，可开票数量=' || L_QTY_INVOICED ||
+                                 '，本次匹配数量=' || L_QTY_INVOICED_OUT ||
+                                 '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY ||
+                                 '，单价=' || L_UNIT_PRICE_OUT ||
+                                 '，金额=' || L_AMOUNT_OUT,
+                        P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                        P_PACKAGE_NAME => G_PKG_NAME);
                   END IF;
 
                   -- 12.A.2.3 写入 AP 发票行开放接口（MATCH_OPTION='R'）。
@@ -3819,8 +3879,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
           END IF;
 
           -- V1.5 2026-05-19 echizen_hua: 头循环结束后差额信息日志（方案 A：不报错）
-         -- 当 PO 匹配路径动态计算金额与 HEC 传入头金额不一致时，仅记录日志，
-         -- 不阻塞流程；上线后头一周观察日志关键字以决定是否切换方案 B。
+         -- 当 PO 匹配路径动态计算金额与 HEC 传入头金额不一致时，仅记录日志；
+         -- AP 头金额保留 HEC 传入金额，由 AP 验证产生头行金额不一致暂挂。
          IF V_LINE_AMOUNT_TOTAL <> NVL(R_INVOICES_H.ENTERED_AMOUNT, 0) THEN
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                P_MSG => 'PO 匹配后行金额合计与 HEC 传入金额不一致，' ||
@@ -3892,10 +3952,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 V_VENDOR_NAME,
                 L_VENDOR_SITE_ID,
                 V_VENDOR_SITE_CODE,
-                -- V1.5 2026-05-19 echizen_hua: PO 匹配路径下行金额按接收数量×单价计算，
-                -- AP 头 INVOICE_AMOUNT 必须等于行金额合计；这里改为 V_LINE_AMOUNT_TOTAL，
-                -- 与 HEC 传入的 R_INVOICES_H.ENTERED_AMOUNT 可能不一致（差异在头循环结束时已写日志）。
-                V_LINE_AMOUNT_TOTAL,
+                -- V2.0 2026-06-16 echizen_hua: AP 头金额保留 HEC 传入头金额，
+                -- 行金额按实际 PO 可匹配数量生成；差异交由 AP 验证产生头行金额不一致暂挂。
+                R_INVOICES_H.ENTERED_AMOUNT,
                 R_INVOICES_H.ENTERED_CURRENCY_CODE,
                 V_EXCHANGE_RATE,
                 V_EXCHANGE_RATE_TYPE,
@@ -3959,8 +4018,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                      P_BATCH_ERROR_FLAG     => V_BATCH_ERROR_FLAG,
                                                                      P_INVOICES_FETCHED     => V_INVOICES_FETCHED,
                                                                      P_INVOICES_CREATED     => V_INVOICES_CREATED,
-                                                                     -- 13.1 AP 导入总金额与接口头 INVOICE_AMOUNT 保持一致，均使用实际生成的行金额合计。
-                                                                     P_TOTAL_INVOICE_AMOUNT => V_LINE_AMOUNT_TOTAL,
+                                                                      -- 13.1 AP 导入总金额与接口头 INVOICE_AMOUNT 保持一致，使用 HEC 传入头金额。
+                                                                      P_TOTAL_INVOICE_AMOUNT => R_INVOICES_H.ENTERED_AMOUNT,
                                                                      P_PRINT_BATCH          => V_PRINT_BATCH,
                                                                      P_CALLING_SEQUENCE     => NULL);
 
@@ -4152,7 +4211,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_RETURN_MES           => V_ERROR_MSG,
                                   P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
                                   P_DO_COMMIT            => 'Y');
-            RAISE ERROR1_EXP;
+            RETCODE := '2';
+            ERRBUF  := V_ERROR_MSG;
+            RETURN;
          END IF;
 
           -- 17. HEC 报销发票需要生成付款计划，其他代理来源按原逻辑不创建付款计划。
