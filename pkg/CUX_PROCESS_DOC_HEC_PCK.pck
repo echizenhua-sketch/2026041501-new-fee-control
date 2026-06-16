@@ -5490,6 +5490,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 H.ORG_ID COMPANY_CODE,
                 H.INVOICE_NUM,
                 H.BATCH_NAME,
+                H.ATTRIBUTE15,
                 H.INT_STATUS
            FROM CUX_REIMB_INVOICE_H H,
                 HR_OPERATING_UNITS HOU
@@ -5616,14 +5617,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                  P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
-         -- V1.8 2026-05-26 echizen_hua: BATCH_NAME 两边为空时使用本次请求 ID 作为 AP 导入批名，避免跳过发票。
+         -- V2.1 2026-06-16 echizen_hua: BATCH_NAME 两边为空时参考预付款发票生成 YYYYMM+公司编码+EMS 用户名作为 AP 导入批名。
          L_EFFECTIVE_BATCH_NAME := NVL(NVL(R_REIMB_INVOICE.BATCH_NAME,
                                            P_BATCH_NAME),
-                                       TO_CHAR(L_LOCK_REQUEST_ID));
+                                       TO_CHAR(SYSDATE, 'YYYYMM') ||
+                                       TO_CHAR(R_REIMB_INVOICE.COMPANY_CODE) ||
+                                       R_REIMB_INVOICE.ATTRIBUTE15);
 
-         -- 4.2 AP 导入批名优先使用头表批名，其次使用参数批名；两者为空时使用本次请求 ID。
+         -- 4.2 AP 导入批名优先使用头表批名，其次使用参数批名；两者为空时沿用预付款自动批名口径。
          IF R_REIMB_INVOICE.BATCH_NAME IS NULL AND P_BATCH_NAME IS NULL THEN
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '发票批名为空，使用请求 ID 作为 AP 导入批名，INVOICE_NUM=' ||
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '发票批名为空，使用自动批名作为 AP 导入批名，INVOICE_NUM=' ||
                     R_REIMB_INVOICE.INVOICE_NUM || '，BATCH_NAME=' ||
                     L_EFFECTIVE_BATCH_NAME, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
