@@ -1532,8 +1532,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 3. 逐张标准发票处理核销关系；单张失败不影响后续发票继续处理。
       FOR R_APPLY IN C_APPLY_NUM LOOP
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
+         V_RETCODE   := '0';
 
-         -- 3.1 按当前单据公司编码初始化 AP 职责。跨公司批量时，同一 OU 连续记录避免重复初始化。
+         -- 3.1 每张标准发票核销使用固定分隔日志，方便并发请求输出中区分单据明细。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                       '张发票核销' ||
+                                                       R_APPLY.APPLY_NUM ||
+                                                       '开始处理====================',
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'APPLY_NUM=' ||
+                                                       R_APPLY.APPLY_NUM ||
+                                                       '，COMPANY_CODE=' ||
+                                                       TO_CHAR(R_APPLY.COMPANY_CODE) ||
+                                                       '，ORG_ID=' ||
+                                                       TO_CHAR(R_APPLY.ORG_ID),
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+
+         -- 3.2 按当前单据公司编码初始化 AP 职责。跨公司批量时，同一 OU 连续记录避免重复初始化。
          IF L_LAST_ORG_ID IS NULL OR L_LAST_ORG_ID <> R_APPLY.ORG_ID THEN
             INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_APPLY.ORG_ID,
                                  X_RETURN_STATUS => L_INIT_STATUS,
@@ -1541,6 +1556,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
             IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
                L_ERROR_CNT := L_ERROR_CNT + 1;
+               V_RETCODE   := '2';
                L_ERROR_MSG := '预付款核销职责初始化失败，APPLY_NUM=' ||
                               R_APPLY.APPLY_NUM ||
                               '，COMPANY_CODE=' || R_APPLY.COMPANY_CODE ||
@@ -1562,13 +1578,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   AND A.OBJECT_VERSION_NUMBER = 2
                   AND A.REQUEST_ID = L_LOCK_REQUEST_ID;
                COMMIT;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                             '张发票核销' ||
+                                                             R_APPLY.APPLY_NUM ||
+                                                             '处理结束====================',
+                                                    P_PACKAGE_NAME => G_PKG_NAME);
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '处理结果：RETCODE=' ||
+                                                             NVL(V_RETCODE, '0'),
+                                                    P_PACKAGE_NAME => G_PKG_NAME);
                CONTINUE;
             END IF;
 
             L_LAST_ORG_ID := R_APPLY.ORG_ID;
          END IF;
 
-         -- 3.2 参考原 PREPAY_APPLY_P：单张核销逻辑内部完成校验、AP 核销 API 和状态回写。
+         -- 3.3 参考原 PREPAY_APPLY_P：单张核销逻辑内部完成校验、AP 核销 API 和状态回写。
          PROCESS_ONE_PREPAY_APPLY(RETCODE       => V_RETCODE,
                                   ERRBUF        => V_ERRBUF,
                                   P_ORG_ID      => R_APPLY.ORG_ID,
@@ -1578,6 +1602,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          IF NVL(V_RETCODE, '0') <> '0' THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
          END IF;
+
+         -- 3.4 每张标准发票核销结束时输出同款分隔日志，保留返回码便于快速定位失败单据。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                       '张发票核销' ||
+                                                       R_APPLY.APPLY_NUM ||
+                                                       '处理结束====================',
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '处理结果：RETCODE=' ||
+                                                       NVL(V_RETCODE, '0'),
+                                              P_PACKAGE_NAME => G_PKG_NAME);
       END LOOP;
 
       -- 4. 无数据时输出请求条件，便于并发日志定位是过滤无结果还是数据已被其他请求锁定/处理。
@@ -6623,6 +6657,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       LOOP
          L_PAYED := 'N';
          BEGIN
+            -- 1.1 每张发票创建付款计划使用固定分隔日志，方便并发请求输出中区分单据明细。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_INS_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划创建' ||
+                             REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '开始处理====================');
+            LOG_PAY_SCHEDULE('EXPENSE_DOC_NUM=' || REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '，VENDOR_ID=' || TO_CHAR(REC_INS_SCHEDULE_HEADERS.VENDOR_ID) ||
+                             '，COMPANY_CODE=' || TO_CHAR(REC_INS_SCHEDULE_HEADERS.SHORT_CODE) ||
+                             '，ORG_ID=' || TO_CHAR(REC_INS_SCHEDULE_HEADERS.ORG_ID));
             LOG_PAY_SCHEDULE('发票号:' || REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM || '进行创建付款计划');
             L_INVOICE_NUMBER := REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM;
             L_VENDOR_ID      := REC_INS_SCHEDULE_HEADERS.VENDOR_ID;
@@ -6975,6 +7018,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
             -- 提交当前处理结果，固化状态回写、快照或锁释放。
             COMMIT;
+            -- 1.8 每张发票创建付款计划结束时输出同款分隔日志，保留返回状态便于快速定位失败单据。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_INS_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划创建' ||
+                             REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '处理结束====================');
+            LOG_PAY_SCHEDULE('处理结果：STATUS=S');
          EXCEPTION
             WHEN L_EXCEPTION THEN
                ROLLBACK; --回滚数据
@@ -6988,6 +7037,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                      P_ERROR_MSG      => L_MSG,
                                      P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
                COMMIT;
+               -- 1.9 创建付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_INS_SCHEDULE_HEADERS%ROWCOUNT) ||
+                                '张付款计划创建' ||
+                                REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
          END;
       END LOOP;
       -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
@@ -7129,6 +7184,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       LOOP
 
          BEGIN
+            -- 1.1 每张发票更新付款计划使用固定分隔日志，方便并发请求输出中区分单据明细。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_UPD_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划更新' ||
+                             REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '开始处理====================');
+            LOG_PAY_SCHEDULE('EXPENSE_DOC_NUM=' || REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '，VENDOR_ID=' || TO_CHAR(REC_UPD_SCHEDULE_HEADERS.VENDOR_ID) ||
+                             '，COMPANY_CODE=' || TO_CHAR(REC_UPD_SCHEDULE_HEADERS.SHORT_CODE) ||
+                             '，ORG_ID=' || TO_CHAR(REC_UPD_SCHEDULE_HEADERS.ORG_ID));
             LOG_PAY_SCHEDULE('发票号:' || REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM || '进行更新付款计划');
             L_INVOICE_NUMBER := REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM;
             L_VENDOR_ID      := REC_UPD_SCHEDULE_HEADERS.VENDOR_ID;
@@ -7616,6 +7680,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
             -- 提交当前处理结果，固化状态回写、快照或锁释放。
             COMMIT;
+            -- 1.8 每张发票更新付款计划结束时输出同款分隔日志，保留返回状态便于快速定位失败单据。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_UPD_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划更新' ||
+                             REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '处理结束====================');
+            LOG_PAY_SCHEDULE('处理结果：STATUS=S');
          EXCEPTION
             WHEN L_EXCEPTION THEN
                ROLLBACK;
@@ -7629,6 +7699,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                      P_ERROR_MSG      => L_MSG,
                                      P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
                COMMIT;
+               -- 1.9 更新付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_UPD_SCHEDULE_HEADERS%ROWCOUNT) ||
+                                '张付款计划更新' ||
+                                REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
          END;
 
       END LOOP;
@@ -7780,9 +7856,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       LOOP
          BEGIN
             L_BATCH_INTERFACE_COUNT := L_BATCH_INTERFACE_COUNT + 1;
+            -- 1.1 每条无单号付款计划接口行使用固定分隔日志，方便并发请求输出中区分单据明细。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                             '条无单号付款计划' ||
+                             TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                             '开始处理====================');
+            LOG_PAY_SCHEDULE('INTERFACE_ID=' || TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                             '，VENDOR_ID=' || TO_CHAR(UPD_DATA.VENDOR_ID) ||
+                             '，VENDOR_SITE_ID=' || TO_CHAR(UPD_DATA.VENDOR_SITE_ID) ||
+                             '，PAYMENT_AMOUNT=' || TO_CHAR(UPD_DATA.PAYMENT_AMOUNT) ||
+                             '，ORG_ID=' || TO_CHAR(UPD_DATA.ORG_ID));
             LOG_PAY_SCHEDULE('UPDATE_PAY_SCHEDULE2处理接口行，INTERFACE_ID=' || UPD_DATA.INTERFACE_ID ||
-                             '，VENDOR_ID=' || UPD_DATA.VENDOR_ID ||
-                             '，VENDOR_SITE_ID=' || UPD_DATA.VENDOR_SITE_ID ||
+                              '，VENDOR_ID=' || UPD_DATA.VENDOR_ID ||
+                              '，VENDOR_SITE_ID=' || UPD_DATA.VENDOR_SITE_ID ||
                              '，PAYMENT_AMOUNT=' || UPD_DATA.PAYMENT_AMOUNT);
             -- 1. 先按供应商维度汇总可支付余额，避免进入逐发票拆分后才发现总余额不足。
             --检查供应商剩余可付金额是否满足推送过来的支付金额
@@ -8312,6 +8398,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                    CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
             -- 提交当前处理结果，固化状态回写、快照或锁释放。
             COMMIT;
+            -- 1.9 每条无单号付款计划接口行结束时输出同款分隔日志，保留返回状态便于快速定位失败记录。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                             '条无单号付款计划' ||
+                             TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                             '处理结束====================');
+            LOG_PAY_SCHEDULE('处理结果：STATUS=S');
          EXCEPTION
             WHEN L_EXCEPTION THEN
                ROLLBACK;
@@ -8326,6 +8418,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       (CPS.OBJECT_VERSION_NUMBER = 2 AND
                       CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
                COMMIT;
+               -- 1.10 无单号付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                                '条无单号付款计划' ||
+                                TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
          END;
       END LOOP;
       -- 执行当前业务步骤，后续根据返回结果继续处理。
