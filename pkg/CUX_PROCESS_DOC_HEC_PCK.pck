@@ -6163,28 +6163,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       UPDATE CUX_PAYMENT_SCHEDULES CPS
          SET CPS.INT_STATUS = P_STATUS_CODE,
              CPS.INT_MES    = P_ERROR_MSG,
-             CPS.PAYMENT_RESULT_STATUS =
-                CASE
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_SUCCESS,
-                                          G_PAY_STATUS_LEGACY_SUCCESS) THEN
-                    'SUCCESS'
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_FAILED,
-                                          G_PAY_STATUS_LEGACY_FAILED) THEN
-                    'FAILED'
-                   ELSE
-                    CPS.PAYMENT_RESULT_STATUS
-                END,
-             CPS.PAYMENT_RESULT_MESSAGE =
-                CASE
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_SUCCESS,
-                                          G_PAY_STATUS_LEGACY_SUCCESS) THEN
-                    NULL
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_FAILED,
-                                          G_PAY_STATUS_LEGACY_FAILED) THEN
-                    SUBSTR(P_ERROR_MSG, 1, 4000)
-                   ELSE
-                    CPS.PAYMENT_RESULT_MESSAGE
-                END,
              CPS.LAST_UPDATE_DATE = SYSDATE
        WHERE CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
          AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
@@ -6598,6 +6576,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 CPS.VENDOR_ID,
                 CPS.ORG_ID,
                 CPS.PLANNED_PAYMENT_ID,
+                CPS.SOURCE_ID,
                 CPS.CURRENCY_CODE,
                 CPS.DUE_DATE,
                 CPS.GROSS_AMOUNT,
@@ -6946,7 +6925,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                          L_REMIT_TO_SUPPLIER_SITE,
                          L_REMIT_TO_SUPPLIER_SITE_ID,
                           L_RELATIONSHIP_ID,
-                          REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                          REC_INS_SCHEDULE_LINES.SOURCE_ID,
                           REC_INS_SCHEDULE_LINES.REQUEST_NO);
                       LOG_PAY_SCHEDULE('插入付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
                                        '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
@@ -7125,6 +7104,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 CPS.VENDOR_ID,
                 CPS.ORG_ID,
                 CPS.PLANNED_PAYMENT_ID,
+                CPS.SOURCE_ID,
                 CPS.CURRENCY_CODE,
                 CPS.DUE_DATE,
                 CPS.GROSS_AMOUNT,
@@ -7419,7 +7399,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                             L_REMIT_TO_SUPPLIER_SITE,
                             L_REMIT_TO_SUPPLIER_SITE_ID,
                             L_RELATIONSHIP_ID,
-                            REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                            REC_UPD_SCHEDULE_LINES.SOURCE_ID,
                             REC_UPD_SCHEDULE_LINES.REQUEST_NO,
                             REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
 
@@ -7635,7 +7615,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                L_REMIT_TO_SUPPLIER_SITE,
                                L_REMIT_TO_SUPPLIER_SITE_ID,
                                 L_RELATIONSHIP_ID,
-                                REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                REC_UPD_SCHEDULE_LINES.SOURCE_ID,
                                 REC_UPD_SCHEDULE_LINES.REQUEST_NO,
                                 REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
                             LOG_PAY_SCHEDULE('插入拆分付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
@@ -7828,6 +7808,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                               CPS.PAYMENT_PRIORITY,
                               CPS.PAYMENT_METHOD,
                               CPS.PLANNED_PAYMENT_ID,
+                              CPS.SOURCE_ID,
                               HOU.ORGANIZATION_ID    ORG_ID,
                               CPS.UPDATE_FLAG
                          FROM CUX_PAYMENT_SCHEDULES CPS,
@@ -8072,7 +8053,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       DATA.REMIT_TO_SUPPLIER_SITE,
                       DATA.REMIT_TO_SUPPLIER_SITE_ID,
                        DATA.RELATIONSHIP_ID,
-                       UPD_DATA.PLANNED_PAYMENT_ID,
+                       UPD_DATA.SOURCE_ID,
                        UPD_DATA.REQUEST_NO,
                        UPD_DATA.INTERFACE_ID);
                   LOG_PAY_SCHEDULE('无单号拆分插入付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
@@ -8228,7 +8209,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       DATA.REMIT_TO_SUPPLIER_SITE,
                       DATA.REMIT_TO_SUPPLIER_SITE_ID,
                        DATA.RELATIONSHIP_ID,
-                       UPD_DATA.PLANNED_PAYMENT_ID,
+                       UPD_DATA.SOURCE_ID,
                        UPD_DATA.REQUEST_NO,
                        UPD_DATA.INTERFACE_ID);
                   LOG_PAY_SCHEDULE('无单号余额拆分插入处理金额付款计划完成，INVOICE_ID=' ||
@@ -8332,7 +8313,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       DATA.REMIT_TO_SUPPLIER_SITE,
                       DATA.REMIT_TO_SUPPLIER_SITE_ID,
                        DATA.RELATIONSHIP_ID,
-                       UPD_DATA.PLANNED_PAYMENT_ID,
+                       UPD_DATA.SOURCE_ID,
                        UPD_DATA.REQUEST_NO,
                        UPD_DATA.INTERFACE_ID);
                   LOG_PAY_SCHEDULE('无单号余额拆分插入剩余金额付款计划完成，INVOICE_ID=' ||
@@ -8388,9 +8369,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             END LOOP;
             -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
             UPDATE CUX_PAYMENT_SCHEDULES CPS
-               SET CPS.INT_STATUS             = G_PAY_STATUS_SUCCESS,
-                   CPS.PAYMENT_RESULT_STATUS  = 'SUCCESS',
-                   CPS.PAYMENT_RESULT_MESSAGE = NULL
+               SET CPS.INT_STATUS = G_PAY_STATUS_SUCCESS
              WHERE 1 = 1
                AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                AND (P_LOCK_REQUEST_ID IS NULL OR
@@ -8408,10 +8387,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             WHEN L_EXCEPTION THEN
                ROLLBACK;
                UPDATE CUX_PAYMENT_SCHEDULES CPS
-                  SET CPS.INT_STATUS             = G_PAY_STATUS_FAILED,
-                      CPS.INT_MES                = L_MSG,
-                      CPS.PAYMENT_RESULT_STATUS  = 'FAILED',
-                      CPS.PAYMENT_RESULT_MESSAGE = SUBSTR(L_MSG, 1, 4000)
+                  SET CPS.INT_STATUS = G_PAY_STATUS_FAILED,
+                      CPS.INT_MES    = L_MSG
                 WHERE 1 = 1
                   AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                   AND (P_LOCK_REQUEST_ID IS NULL OR
