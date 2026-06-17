@@ -4,15 +4,18 @@
 
 ## 使用说明
 
-1. `010_` 到 `180_` 前缀表示建议执行顺序。
+1. `010_` 到 `220_` 前缀表示建议执行顺序。
 2. `.pck` 包文件已按原内容复制为 `.pck.sql`，便于 `install.cfg` 的 `data` 步骤按 `*.sql` 识别。
 3. 原始 `.pck` 文件另保留在 `compile/code/package`，用于源码归档和人工核对。
 4. 多个 SQLPlus 脚本自身包含 `EXIT;`，因此 `install.cfg` 中 `data.SqlInBatch` 已设置为 `N`，避免拼接到同一个 SQLPlus 会话后中途退出。
-5. `125_release_alter_cux_reimb_invoice_receive_po_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免新版包引用 `CUX_REIMB_INVOICE_H`、`CUX_REIMB_INVOICE_L` 新增列时目标库缺字段。
-6. `126_release_alter_cux_reimb_invoice_l_process_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.PROCESS_STATUS/PROCESS_MSG` 时目标库缺字段。
-7. `127_release_alter_cux_checks_request_l_process_msg_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_CHECKS_REQUEST_L.PROCESS_MSG` 时目标库缺字段。
-8. `123_table_CUX_ERP_PREPAY_NUM_UPAPPLY.sql`、`124_table_CUX_HEC_GL_INTERFACE.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免接收包引用缺失中间表和序列导致编译失败。
-9. `180_release_CUX_PROCESS_DOC_HEC_PCK_公司编码索引优化_sqlplus.sql` 默认只预览，不直接创建索引；如需执行 DDL，应先在脚本内显式确认参数。
+5. `045_release_CUX_REIMB_INVOICE_H_GROUP_ID_nullable.sql`、`046_release_CUX_REIMB_INVOICE_H_EMS_INVOICE_nullable.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免中间表约束与接收、处理逻辑不一致。
+6. `125_release_alter_cux_reimb_invoice_receive_po_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免新版包引用 `CUX_REIMB_INVOICE_H`、`CUX_REIMB_INVOICE_L` 新增列时目标库缺字段。
+7. `126_release_alter_cux_reimb_invoice_l_process_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.PROCESS_STATUS/PROCESS_MSG` 时目标库缺字段。
+8. `127_release_alter_cux_checks_request_l_process_msg_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_CHECKS_REQUEST_L.PROCESS_MSG` 时目标库缺字段。
+9. `128_release_alter_cux_reimb_invoice_l_match_quantity_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.MATCH_QUANTITY` 时目标库缺字段。
+10. `123_table_CUX_ERP_PREPAY_NUM_UPAPPLY.sql`、`124_table_CUX_HEC_GL_INTERFACE.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免接收包引用缺失中间表和序列导致编译失败。
+11. `180_release_CUX_PROCESS_DOC_HEC_PCK_公司编码索引优化_sqlplus.sql` 默认只预览，不直接创建索引；如需执行 DDL，应先在脚本内显式确认参数。
+12. `200_release_create_cux_hec_vendor_bank_upd_tables_sqlplus.sql`、`210_release_import_cux_hec_vendor_bank_upd_stg_data_sqlplus.sql`、`220_release_update_cux_hec_vendor_bank_account_sqlplus.sql` 是供应商银行账号修正专项脚本：`210_` 会清空并导入暂存表，`220_` 会备份并更新 `IBY_EXT_BANK_ACCOUNTS`，生产执行前必须确认业务审批、执行窗口和回退预案。
 
 ## 范围边界
 

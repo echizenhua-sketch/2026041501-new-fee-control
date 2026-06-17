@@ -1,0 +1,8 @@
+/*
+  Purpose : 允许 HEC 应付发票接收时 EMS_INVOICE_ID、EMS_INVOICE_NUM 不传。
+  Reason  : 两列仅作为来源追溯字段，CUX_PROCESS_DOC_HEC_PCK 生成标准 AP 发票不依赖；
+            接收包已去掉对应必填校验，表字段约束需同步放开。
+  Date    : 2026-05-25
+*/
+ALTER TABLE EMSTOERP.CUX_REIMB_INVOICE_H MODIFY EMS_INVOICE_ID NULL;
+ALTER TABLE EMSTOERP.CUX_REIMB_INVOICE_H MODIFY EMS_INVOICE_NUM NULL;

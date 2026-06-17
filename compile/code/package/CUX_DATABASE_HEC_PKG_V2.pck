@@ -510,7 +510,7 @@ END CUX_DATABASE_HEC_PKG_V2;
          RETURN 'null';
       END IF;
 
-      -- 4 返回处理结果
+      -- 4 序列化非空值
       RETURN '"' || ESCAPE_JSON_TEXT(P_VALUE) || '"';
    END JSON_STRING_OR_NULL;
 
@@ -774,7 +774,7 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 1 开始主流程
    BEGIN
 
-      -- 2 判断当前业务条件
+      -- 2 判断当前业务条件并追加缓冲
       IF P_BUFFER IS NOT NULL THEN
          DBMS_LOB.WRITEAPPEND(P_TARGET_CLOB, LENGTH(P_BUFFER), P_BUFFER);
          P_BUFFER := NULL;
@@ -1218,12 +1218,16 @@ END CUX_DATABASE_HEC_PKG_V2;
                         HZ_PARTY_SITES         HPS,
                         HZ_CUST_SITE_USES_ALL  HCSU,
                         HZ_CUST_ACCT_SITES_ALL HCAS,
-                        HR_OPERATING_UNITS     HOU
+                        HR_OPERATING_UNITS     HOU,
+                        FND_FLEX_VALUES        FFV
                   WHERE HCA.PARTY_ID = HP.PARTY_ID
                     AND HP.PARTY_ID = HPS.PARTY_ID
                     AND HPS.PARTY_SITE_ID = HCAS.PARTY_SITE_ID
                     AND HCAS.CUST_ACCT_SITE_ID = HCSU.CUST_ACCT_SITE_ID
                     AND HCSU.ORG_ID = HOU.ORGANIZATION_ID
+                       -- 10.1 公司编码必须落在 ALPHA_GL_COM 值集(1015871)内，过滤 10/20/30 等非法人账套经营组织
+                    AND HOU.SHORT_CODE = FFV.FLEX_VALUE
+                    AND FFV.FLEX_VALUE_SET_ID = 1015871
                     AND (I_CUSTOMER_CODE IS NULL OR HCA.ACCOUNT_NUMBER = I_CUSTOMER_CODE)) BASE_DATA
           GROUP BY BASE_DATA.CODE,
                    BASE_DATA.NAME,
@@ -1991,7 +1995,7 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND T.LANGUAGE = 'ZHS'
             --AND T.DESCRIPTION NOT LIKE '%失效%'
             --AND T.DESCRIPTION IS NOT NULL
-            --AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
+            AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
             --AND ROWNUM <= 10
           ORDER BY B.FLEX_VALUE;
       TYPE T_DETAIL_SUBJECT_TAB IS TABLE OF CUR_DETAIL_SUBJECT%ROWTYPE INDEX BY PLS_INTEGER;
@@ -2241,7 +2245,22 @@ END CUX_DATABASE_HEC_PKG_V2;
                ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
             WHERE HOU.DATE_TO IS NULL
               -- 1.1 供应商接口排除公司编码20，避免向HEC同步该公司口径的供应商数据
-              AND NVL(HOU.SHORT_CODE, '#') <> '20')
+              AND NVL(HOU.SHORT_CODE, '#') <> '20'),
+         -- 1.5 按供应商有效地点聚合非20公司编码的SHORT_CODE，输出JSON数组格式；
+         --     使用 DISTINCT 子查询去重，避免地点重复导致 LISTAGG 溢出
+         COMPANY_CODE_INFO AS
+          (SELECT VENDOR_ID,
+                  '[' || LISTAGG('"' || SHORT_CODE || '"', ',') WITHIN GROUP(ORDER BY SHORT_CODE) || ']' RELEVANCE_COMPANY_CODE_LIST
+             FROM (SELECT DISTINCT ASSA.VENDOR_ID, HOU.SHORT_CODE SHORT_CODE
+                      FROM AP_SUPPLIER_SITES_ALL ASSA
+                      JOIN HR_OPERATING_UNITS HOU
+                        ON HOU.ORGANIZATION_ID = ASSA.ORG_ID
+                      WHERE HOU.DATE_TO IS NULL
+                        AND HOU.SHORT_CODE IS NOT NULL
+                        -- 1.5.1 聚合公司编码同样排除20，并排除已失效供应商地点
+                        AND HOU.SHORT_CODE <> '20'
+                        AND NVL(ASSA.INACTIVE_DATE, SYSDATE + 1) >= SYSDATE)
+            GROUP BY VENDOR_ID)
          SELECT PV.SEGMENT1 VENDOR_NUMBER,
                 NULL UPDATED_VENDOR_NUMBER,
                 PV.VENDOR_NAME VENDOR_NAME,
@@ -2271,7 +2290,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                 NULL OWNER_EMPLOYEE_ID,
                 NULL COUNTRY_CODE,
                 NULL UNSUPPORTED_OPERATIONS,
-                NULL RELEVANCE_COMPANY_CODE_LIST,
+                CCI.RELEVANCE_COMPANY_CODE_LIST,
                 NULL UNRELEVANCE_COMPANY_CODE_LIST,
                 NULL RELEVANCE_USER_LIST,
                 NULL UNRELEVANCE_USERE_LIST,
@@ -2293,13 +2312,15 @@ END CUX_DATABASE_HEC_PKG_V2;
            LEFT JOIN SITE_INFO SI
              ON SI.VENDOR_ID = ASS.VENDOR_ID
             AND SI.RN = 1
+           LEFT JOIN COMPANY_CODE_INFO CCI
+             ON CCI.VENDOR_ID = ASS.VENDOR_ID
            LEFT JOIN ZX_PARTY_TAX_PROFILE ZPT
              ON ZPT.PARTY_ID = HP.PARTY_ID
             AND ZPT.PARTY_TYPE_CODE = 'THIRD_PARTY'
           WHERE 1 = 1
             -- 1.4 仅同步在系统上线日(G_GO_LIVE_DATE)仍处于有效期内的供应商主信息，
             --     即 START_DATE_ACTIVE <= 上线日 <= END_DATE_ACTIVE
-            AND NVL(ASS.START_DATE_ACTIVE, G_GO_LIVE_DATE)     <= G_GO_LIVE_DATE
+            --AND NVL(ASS.START_DATE_ACTIVE, G_GO_LIVE_DATE)     <= G_GO_LIVE_DATE
             AND NVL(ASS.END_DATE_ACTIVE,   G_GO_LIVE_DATE + 1) >= G_GO_LIVE_DATE
             AND (I_VENDOR_NUMBER_STR IS NULL OR
                 INSTR(I_VENDOR_NUMBER_STR, ',' || PV.SEGMENT1 || ',') > 0)
@@ -2616,8 +2637,9 @@ END CUX_DATABASE_HEC_PKG_V2;
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).COUNTRY_CODE) ||
                              ',"unsupportedOperations":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UNSUPPORTED_OPERATIONS) ||
+                             -- 1.5 relevanceCompanyCodeList 已由 CTE 聚合为JSON数组，无需 JSON_STRING_OR_NULL 再次包裹
                              ',"relevanceCompanyCodeList":' ||
-                             JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).RELEVANCE_COMPANY_CODE_LIST) ||
+                             NVL(L_VENDOR_INFO_TAB(I).RELEVANCE_COMPANY_CODE_LIST, 'null') ||
                              ',"unrelevanceCompanyCodeList":' ||
                              JSON_STRING_OR_NULL(L_VENDOR_INFO_TAB(I).UNRELEVANCE_COMPANY_CODE_LIST) ||
                              ',"relevanceUserList":' ||

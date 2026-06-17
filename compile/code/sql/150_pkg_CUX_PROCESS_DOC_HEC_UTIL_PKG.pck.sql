@@ -271,6 +271,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
              G_PAY_STATUS_UNPROCESS,
              G_PAY_STATUS_FAILED) THEN
          L_VALID_FLAG := 'Y';
+      -- vinsion@2026-05-28 新增：PREPAY_UNAPPLY 域，支持取消核销状态模型校验
+      ELSIF P_DOMAIN = 'PREPAY_UNAPPLY' AND
+            P_STATUS IN
+            (G_STATUS_NEW,
+             G_STATUS_COMPLETE,
+             G_STATUS_ERROR) THEN
+         L_VALID_FLAG := 'Y';
       ELSIF P_DOMAIN = 'PAY_SCHEDULE' AND
             P_STATUS IN
             (G_PAY_STATUS_UNPROCESS,
