@@ -8934,11 +8934,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
       CURSOR CUR_PAYMENT_CONFIRM IS
-         SELECT BUSINESS_CODE, EMPLOYEE_ID, DOCUMENT_COMPANY_CODE, PAYMENT_TIME
-           FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
-                        PF.ATTRIBUTE2 EMPLOYEE_ID,
-                        HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
-                        TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
+         SELECT BUSINESS_CODE, EMPLOYEE_ID, DOCUMENT_COMPANY_CODE, ORDER_TYPE, PAYMENT_TIME
+            FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
+                         PF.ATTRIBUTE2 EMPLOYEE_ID,
+                         HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
+                         CASE
+                             WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                              '1'
+                             ELSE
+                              '0'
+                         END ORDER_TYPE,
+                         TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
                    FROM AP_INVOICES_ALL AI,
                         AP_PAYMENT_SCHEDULES_ALL APS,
                         AP_INVOICE_PAYMENTS_ALL AIP,
@@ -8970,6 +8976,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
                            PF.ATTRIBUTE2,
                            HOU.SHORT_CODE,
+                           CASE
+                              WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                               '1'
+                              ELSE
+                               '0'
+                           END,
                            AI.INVOICE_DATE
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
                   ORDER BY MAX(AC.CHECK_DATE) DESC)
@@ -9010,12 +9022,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          L_JSON_BODY := L_JSON_BODY || '{' ||
             '"businessCode":"' || REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
             '"comment":"",' ||
-            '"corporateFlag":true,' ||
-            '"createPaymentJournal":true,' ||
-            '"documentCompanyCode":"' || REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-            '"employeeID":"' || REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-            '"orderType":0,' ||
-            '"payAccountNumber":"",' ||
+             '"corporateFlag":true,' ||
+             '"createPaymentJournal":true,' ||
+             '"documentCompanyCode":"' || REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+             '"employeeID":"' || REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+             '"orderType":' || NVL(REC.ORDER_TYPE, '0') || ',' ||
+             '"payAccountNumber":"",' ||
             '"payCompanyCode":"",' ||
             '"paymentTime":"' || NVL(REC.PAYMENT_TIME, '') || '"' ||
             '}';
