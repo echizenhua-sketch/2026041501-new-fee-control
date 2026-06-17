@@ -8980,11 +8980,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     AND APS.CREATED_BY = FU.USER_ID
                     AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
                     AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
-                    AND APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)
+                    AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
                     AND EXISTS (
                         SELECT 1
                           FROM CUX_PAYMENT_SCHEDULES CPS2
-                         WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
+                         WHERE CPS2.SOURCE_ID = APS.ATTRIBUTE2
                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
                     )
                     -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
