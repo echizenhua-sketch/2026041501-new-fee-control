@@ -22,12 +22,12 @@ SELECT HOST,
     OR 'adp-api-qa.gdalpha.com' LIKE REPLACE(HOST, '*', '%')
  ORDER BY HOST, ACE_ORDER, PRINCIPAL, PRIVILEGE;
 
-PROMPT === Append APPS RESOLVE ACL ===
+PROMPT === Append APPS CONNECT and RESOLVE ACL ===
 BEGIN
    SYS.DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE(
       HOST => 'adp-api-qa.gdalpha.com',
       ACE  => XS$ACE_TYPE(
-                 PRIVILEGE_LIST => XS$NAME_LIST('resolve'),
+                 PRIVILEGE_LIST => XS$NAME_LIST('connect', 'resolve'),
                  PRINCIPAL_NAME => 'APPS',
                  PRINCIPAL_TYPE => XS_ACL.PTYPE_DB));
 END;
