@@ -398,6 +398,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_INVOICE_NUM   IN VARCHAR2,
                                             P_USER          IN VARCHAR2 DEFAULT NULL);
 
+   PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+                                              P_DOC_TYPE      IN VARCHAR2,
+                                              X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                              X_MSG_DATA      OUT NOCOPY VARCHAR2);
+
 
    /*============================================================================
    Procedure :  INIT_AP_RESP_CONTEXT
@@ -598,6 +603,81 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          X_VENDOR_ID      := NULL;
          X_VENDOR_SITE_ID := NULL;
    END GET_VENDOR_INFO;
+
+   /*===============================================================
+     Program Name:   VALIDATE_PAYMENT_SCHEDULE_EXISTS
+     Author      :   echizen_hua
+     Created     :   2026-06-17
+     Purpose     :   校验发票生成前付款计划是否已传入
+     Parameters  :
+                  in     P_BIZ_NUM       -- 业务单据号
+                  in     P_DOC_TYPE      -- 单据类型
+                  out    X_RETURN_STATUS -- 返回状态
+                  out    X_MSG_DATA      -- 返回消息
+     Return      :   无
+     Description :   生成应付发票和预付发票前，必须存在对应
+                     CUX_PAYMENT_SCHEDULES.UPDATE_FLAG='N' 的付款计划，
+                     否则阻断 AP 标准发票生成。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-17   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+                                              P_DOC_TYPE      IN VARCHAR2,
+                                              X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                              X_MSG_DATA      OUT NOCOPY VARCHAR2) IS
+      L_PAY_SCHEDULE_COUNT NUMBER := 0;
+   BEGIN
+      -- 1. 初始化返回值并记录校验入口，便于从并发日志追踪阻断原因。
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_MSG_DATA      := NULL;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '校验付款计划是否已传入，DOC_TYPE=' ||
+              P_DOC_TYPE || '，BIZ_NUM=' || NVL(P_BIZ_NUM, 'NULL') ||
+              '，UPDATE_FLAG=N', P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 2. 单据号为空时无法与付款计划建立关联，直接阻断标准发票生成。
+      IF P_BIZ_NUM IS NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := '单据号为空，无法校验付款计划，不允许生成标准发票。';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 3. 按业务单据号校验是否已收到待处理付款计划，UPDATE_FLAG='N' 表示本轮可创建付款计划。
+      SELECT COUNT(1)
+        INTO L_PAY_SCHEDULE_COUNT
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.EXPENSE_DOC_NUM = P_BIZ_NUM
+         AND CPS.UPDATE_FLAG = 'N';
+
+      -- 4. 未收到付款计划时阻断发票生成，避免标准发票先生成后付款计划缺失或重复请求。
+      IF L_PAY_SCHEDULE_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := '付款计划未传入，不允许生成标准发票，单据号=' ||
+                            P_BIZ_NUM || '，UPDATE_FLAG=N';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 5. 校验通过，仅记录匹配数量，不修改付款计划状态。
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款计划校验通过，DOC_TYPE=' ||
+              P_DOC_TYPE || '，BIZ_NUM=' || P_BIZ_NUM ||
+              '，匹配数量=' || L_PAY_SCHEDULE_COUNT,
+              P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 6. 校验 SQL 异常按业务错误返回，避免异常绕过头表状态回写。
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := SUBSTRB('校验付款计划异常，单据号=' || NVL(P_BIZ_NUM, 'NULL') ||
+                                    '，错误：' || SQLCODE || SQLERRM, 1, 1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' ||
+                 DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+   END VALIDATE_PAYMENT_SCHEDULE_EXISTS;
 
    /*============================================================================
    Procedure :  UPDATE_INVOICE_STATUS
@@ -1967,6 +2047,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始处理 HEC 预付款发票:' || R_PREPAY_H.CHECK_REQUEST_NUMBER, P_PACKAGE_NAME => G_PKG_NAME);
 
+         -- 1.1 生成预付款标准发票前，必须确认费控已传入待处理付款计划。
+         VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       => R_PREPAY_H.CHECK_REQUEST_NUMBER,
+                                          P_DOC_TYPE      => 'PREPAY_INVOICE',
+                                          X_RETURN_STATUS => X_RETURN_STATUS,
+                                          X_MSG_DATA      => X_RETURN_MSG);
+         IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            V_RETCODE    := G_STATUS_ERROR;
+            V_ERROR_CODE := '1043';
+            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
+            RAISE ERROR1_EXP;
+         END IF;
+
          -- 员工类付款如果未传供应商，需要先按员工信息创建/获取 EBS 员工供应商。
          -- 普通供应商付款则直接沿用 HEC 头表传入的 VENDOR_ID/VENDOR_SITE_ID。
          IF R_PREPAY_H.PROXY_USER = G_FK_PROXY_CODE AND L_VENDOR_ID IS NULL THEN
@@ -3326,7 +3418,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          V_ERROR_MSG      := '开始处理 HEC 应付发票:' || R_INVOICES_H.INVOICE_NUM;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
 
-         -- 2. HEC 员工报销来源可能没有供应商主数据，先按员工和银行信息创建/补齐员工供应商。
+         -- 2. HEC 应付发票生成 AP 标准发票前，必须确认费控已传入待处理付款计划。
+         VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       => R_INVOICES_H.INVOICE_NUM,
+                                          P_DOC_TYPE      => 'REIMB_INVOICE',
+                                          X_RETURN_STATUS => X_RETURN_STATUS,
+                                          X_MSG_DATA      => X_RETURN_MSG);
+         IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            V_RETCODE    := G_STATUS_ERROR;
+            V_ERROR_CODE := '1043';
+            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
+            RAISE ERROR1_EXP;
+         END IF;
+
+         -- 3. HEC 员工报销来源可能没有供应商主数据，先按员工和银行信息创建/补齐员工供应商。
          IF R_INVOICES_H.PROXY_USER = G_FK_PROXY_CODE AND L_VENDOR_ID IS NULL THEN
             CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER(X_RETURN_STATUS    => X_RETURN_STATUS,
                                                                  X_RETURN_MSG       => X_RETURN_MSG,
