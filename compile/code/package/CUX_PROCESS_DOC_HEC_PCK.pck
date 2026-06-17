@@ -5074,6 +5074,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 HOU.ORGANIZATION_ID ORG_ID,
                 H.ORG_ID COMPANY_CODE,
                 H.CHECK_REQUEST_NUMBER,
+                H.EMS_CHECK_NUM,
                 H.ATTRIBUTE15,
                 H.INT_STATUS
            FROM CUX_CHECKS_REQUEST_H H,
@@ -5148,19 +5149,38 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 3. 按公司编码排序逐张处理本请求锁定的预付款发票，单张失败不影响其他记录继续处理。
       FOR R_PREPAY_INVOICE IN C_PREPAY_INVOICE LOOP
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
+         V_RETCODE   := '0';
 
-         -- 3.1 AP 导入批名优先使用参数；参数为空时沿用原 EMS 预付款程序口径自动生成批名。
+         -- 3.1 每张预付款发票使用固定分隔日志，方便并发请求输出中区分单据明细。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                       '张预付款发票' ||
+                                                       NVL(R_PREPAY_INVOICE.EMS_CHECK_NUM,
+                                                           R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER) ||
+                                                       '开始处理====================',
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'CHECK_REQUEST_ID=' ||
+                                                       TO_CHAR(R_PREPAY_INVOICE.CHECK_REQUEST_ID) ||
+                                                       '，CHECK_REQUEST_NUMBER=' ||
+                                                       R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER ||
+                                                       '，COMPANY_CODE=' ||
+                                                       TO_CHAR(R_PREPAY_INVOICE.COMPANY_CODE) ||
+                                                       '，ORG_ID=' ||
+                                                       TO_CHAR(R_PREPAY_INVOICE.ORG_ID),
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+
+         -- 3.2 AP 导入批名优先使用参数；参数为空时沿用原 EMS 预付款程序口径自动生成批名。
          L_EFFECTIVE_BATCH_NAME := NVL(P_BATCH_NAME,
-                                       TO_CHAR(SYSDATE, 'YYYYMM') ||
-                                       TO_CHAR(R_PREPAY_INVOICE.COMPANY_CODE) ||
-                                       R_PREPAY_INVOICE.ATTRIBUTE15);
+                                        TO_CHAR(SYSDATE, 'YYYYMM') ||
+                                        TO_CHAR(R_PREPAY_INVOICE.COMPANY_CODE) ||
+                                        R_PREPAY_INVOICE.ATTRIBUTE15);
 
-         -- 3.2 未导入状态仍需要有效 AP 导入批名；为空时直接拦截，避免标准导入收到空批名。
+         -- 3.3 未导入状态仍需要有效 AP 导入批名；为空时直接拦截，避免标准导入收到空批名。
          IF P_BATCH_NAME IS NULL AND
             L_EFFECTIVE_BATCH_NAME IS NULL AND
             R_PREPAY_INVOICE.INT_STATUS NOT IN
             (G_STATUS_IMPORT_SUCCESS, G_STATUS_VALIDATE_FAILED) THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
+            V_RETCODE   := '2';
             V_ERROR_MSG := '发票批名为空，跳过预付款申请:' ||
                            R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER;
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
@@ -5178,13 +5198,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                        L_EFFECTIVE_BATCH_NAME, P_MODULE => 'PROCESS_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
             END IF;
 
-            -- 3.3 按当前预付款单据公司编码映射出的 OU 初始化 AP 职责上下文。
+            -- 3.4 按当前预付款单据公司编码映射出的 OU 初始化 AP 职责上下文。
             INIT_AP_RESP_CONTEXT(P_ORG_ID        => R_PREPAY_INVOICE.ORG_ID,
                                  X_RETURN_STATUS => L_INIT_STATUS,
                                  X_MSG_DATA      => L_INIT_MSG);
 
             IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
                L_ERROR_CNT := L_ERROR_CNT + 1;
+               V_RETCODE   := '2';
                V_ERROR_MSG := '预付款发票职责初始化失败，CHECK_REQUEST_NUMBER=' ||
                               R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER ||
                               '，COMPANY_CODE=' || R_PREPAY_INVOICE.COMPANY_CODE ||
@@ -5199,7 +5220,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_DO_COMMIT        => 'Y');
             -- 处理上一个条件未命中的替代分支，保持不同业务状态的处理口径一致。
             ELSE
-               -- 3.4 职责初始化成功后进入原单张预付款发票生成和验证主逻辑。
+               -- 3.5 职责初始化成功后进入原单张预付款发票生成和验证主逻辑。
                V_ERROR_MSG := '开始导入预付款发票:' ||
                               R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
@@ -5217,6 +5238,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                END IF;
             END IF;
          END IF;
+
+         -- 3.6 每张预付款发票结束时输出同款分隔日志，保留返回码便于快速定位失败单据。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                       '张预付款发票' ||
+                                                       NVL(R_PREPAY_INVOICE.EMS_CHECK_NUM,
+                                                           R_PREPAY_INVOICE.CHECK_REQUEST_NUMBER) ||
+                                                       '处理结束====================',
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '处理结果：RETCODE=' ||
+                                                       NVL(V_RETCODE, '0'),
+                                              P_PACKAGE_NAME => G_PKG_NAME);
       END LOOP;
 
       -- 4. 无数据时输出请求过滤条件，便于区分参数无匹配还是数据已被其他流程处理。
@@ -5602,18 +5634,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          L_TOTAL_CNT := L_TOTAL_CNT + 1;
          V_RETCODE   := '0';
 
-         -- 4.1 批量处理时按调试开关输出单据边界；默认只保留单据摘要。
+         -- 4.1 每张应付发票使用固定分隔日志，方便并发请求输出中区分单据明细。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                      '张应付发票' ||
+                                                      R_REIMB_INVOICE.INVOICE_NUM ||
+                                                      '开始处理====================',
+                                             P_PACKAGE_NAME => G_PKG_NAME);
          IF L_DEBUG_FLAG = 'Y' THEN
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '============================================================', P_PACKAGE_NAME => G_PKG_NAME);
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始处理第 ' || TO_CHAR(L_TOTAL_CNT) || ' 张应付发票', P_PACKAGE_NAME => G_PKG_NAME);
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'INVOICE_INTERFACE_ID=' || TO_CHAR(R_REIMB_INVOICE.INVOICE_INTERFACE_ID), P_PACKAGE_NAME => G_PKG_NAME);
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM, P_PACKAGE_NAME => G_PKG_NAME);
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'COMPANY_CODE=' || TO_CHAR(R_REIMB_INVOICE.COMPANY_CODE), P_PACKAGE_NAME => G_PKG_NAME);
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'ORG_ID=' || TO_CHAR(R_REIMB_INVOICE.ORG_ID), P_PACKAGE_NAME => G_PKG_NAME);
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '============================================================', P_PACKAGE_NAME => G_PKG_NAME);
          ELSE
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '处理应付发票：第' || TO_CHAR(L_TOTAL_CNT) ||
-                                                         '张，INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM,
+                                                          '张，INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM,
                                                  P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
@@ -5668,20 +5702,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             END IF;
          END IF;
 
-         -- 4.4 单张发票处理结束日志；调试开启时输出分隔块，默认输出重点摘要。
-         IF L_DEBUG_FLAG = 'Y' THEN
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '------------------------------------------------------------', P_PACKAGE_NAME => G_PKG_NAME);
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '结束处理第 ' || TO_CHAR(L_TOTAL_CNT) ||
-                                                          ' 张应付发票，INVOICE_NUM=' ||
-                                                          R_REIMB_INVOICE.INVOICE_NUM ||
-                                                          '，RETCODE=' || NVL(V_RETCODE, '0'), P_PACKAGE_NAME => G_PKG_NAME);
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '------------------------------------------------------------', P_PACKAGE_NAME => G_PKG_NAME);
-         ELSE
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '应付发票处理结束：第' || TO_CHAR(L_TOTAL_CNT) ||
-                                                         '张，INVOICE_NUM=' || R_REIMB_INVOICE.INVOICE_NUM ||
-                                                         '，RETCODE=' || NVL(V_RETCODE, '0'),
-                                                 P_PACKAGE_NAME => G_PKG_NAME);
-         END IF;
+         -- 4.4 单张应付发票处理结束时输出同款分隔日志，保留返回码便于快速定位失败单据。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                      '张应付发票' ||
+                                                      R_REIMB_INVOICE.INVOICE_NUM ||
+                                                      '处理结束====================',
+                                             P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '处理结果：RETCODE=' ||
+                                                      NVL(V_RETCODE, '0'),
+                                             P_PACKAGE_NAME => G_PKG_NAME);
       END LOOP;
 
       -- 5. 没有可处理数据时补充锁定结果，方便并发日志中定位是条件无数据还是已被其他请求锁定。
