@@ -293,9 +293,98 @@ DECLARE
              L.MATCH_QUANTITY,
              'NEW',
              NULL
-        FROM EMSTOERP.CUX_REIMB_INVOICE_L L
-       WHERE L.INVOICE_INTERFACE_ID = L_SAMPLE_ID;
+       FROM EMSTOERP.CUX_REIMB_INVOICE_L L
+      WHERE L.INVOICE_INTERFACE_ID = L_SAMPLE_ID;
    END CLONE_LINES;
+
+   PROCEDURE CLONE_PAY_SCHEDULES(P_INVOICE_NUM IN VARCHAR2) IS
+   BEGIN
+      -- 3. 成功用例必须同步构造待处理付款计划，满足发票生成前置校验。
+      INSERT INTO EMSTOERP.CUX_PAYMENT_SCHEDULES
+         (INTERFACE_ID,
+          EXPENSE_DOC_NUM,
+          PLANNED_PAYMENT_ID,
+          DESCRIPTION,
+          CURRENCY_CODE,
+          DUE_DATE,
+          GROSS_AMOUNT,
+          PAYMENT_AMOUNT,
+          FROZEN_FLAG,
+          UPDATE_FLAG,
+          INT_STATUS,
+          PAYMENT_PRIORITY,
+          PAYMENT_METHOD,
+          CREATION_DATE,
+          LAST_UPDATE_DATE,
+          ATTRIBUTE1,
+          ATTRIBUTE10,
+          ATTRIBUTE11,
+          ATTRIBUTE12,
+          ATTRIBUTE13,
+          ATTRIBUTE14,
+          ATTRIBUTE15,
+          ATTRIBUTE2,
+          ATTRIBUTE3,
+          ATTRIBUTE4,
+          ATTRIBUTE5,
+          ATTRIBUTE6,
+          ATTRIBUTE7,
+          ATTRIBUTE8,
+          ATTRIBUTE9,
+          VENDOR_ID,
+          ORG_ID,
+          INT_MES,
+          VENDOR_SITE_ID,
+          SOURCE_ID,
+          OBJECT_VERSION_NUMBER,
+          REQUEST_ID,
+          CURRENT_PAY_AMOUNT,
+          PAYMENT_RESULT_STATUS,
+          PAYMENT_RESULT_MESSAGE)
+      SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL,
+             P_INVOICE_NUM,
+             NULL,
+             CPS.DESCRIPTION,
+             CPS.CURRENCY_CODE,
+             TRUNC(SYSDATE),
+             CPS.GROSS_AMOUNT,
+             CPS.PAYMENT_AMOUNT,
+             CPS.FROZEN_FLAG,
+             'N',
+             'NEW',
+             CPS.PAYMENT_PRIORITY,
+             CPS.PAYMENT_METHOD,
+             SYSDATE,
+             SYSDATE,
+             CPS.ATTRIBUTE1,
+             CPS.ATTRIBUTE10,
+             CPS.ATTRIBUTE11,
+             CPS.ATTRIBUTE12,
+             CPS.ATTRIBUTE13,
+             CPS.ATTRIBUTE14,
+             CPS.ATTRIBUTE15,
+             CPS.ATTRIBUTE2,
+             CPS.ATTRIBUTE3,
+             CPS.ATTRIBUTE4,
+             CPS.ATTRIBUTE5,
+             CPS.ATTRIBUTE6,
+             CPS.ATTRIBUTE7,
+             CPS.ATTRIBUTE8,
+             CPS.ATTRIBUTE9,
+             CPS.VENDOR_ID,
+             CPS.ORG_ID,
+             NULL,
+             CPS.VENDOR_SITE_ID,
+             'PS_' || P_INVOICE_NUM || '_' || TO_CHAR(ROWNUM),
+             1,
+             NULL,
+             NULL,
+             NULL,
+             NULL
+        FROM EMSTOERP.CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.EXPENSE_DOC_NUM = 'ER55303367'
+       ORDER BY CPS.INTERFACE_ID;
+   END CLONE_PAY_SCHEDULES;
 
    PROCEDURE RUN_CASE(P_CASE_NAME        IN VARCHAR2,
                       P_COMPANY_CODE     IN NUMBER,
@@ -307,7 +396,7 @@ DECLARE
       L_ERROR_CNT   NUMBER;
       L_LOCK_CNT    NUMBER;
    BEGIN
-      -- 3. 每个用例都走公开批量入口，按 GROUP_ID 隔离测试数据。
+      -- 4. 每个用例都走公开批量入口，按 GROUP_ID 隔离测试数据。
       APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_REIMB_INVOICE(ERRBUF         => L_ERRBUF,
                                                          RETCODE        => L_RETCODE,
                                                          P_COMPANY_CODE => P_COMPANY_CODE,
@@ -356,20 +445,22 @@ BEGIN
    L_CASE1_BAD   := L_PREFIX || '_1BAD';
    L_CASE2_BAD   := L_PREFIX || '_2BAD';
 
-   -- 4. 构造全部成功用例。
+   -- 5. 构造全部成功用例。
    L_NEW_ID := EMSTOERP.CUX_REIMB_INVOICE_H_S.NEXTVAL;
    CLONE_HEAD(L_NEW_ID, L_CASE0_OK, L_CASE0_GROUP);
    CLONE_LINES(L_NEW_ID, L_CASE0_OK);
+   CLONE_PAY_SCHEDULES(L_CASE0_OK);
 
-   -- 5. 构造部分失败用例：一张完整发票 + 一张缺行发票。
+   -- 6. 构造部分失败用例：一张完整发票 + 一张缺付款计划发票。
    L_NEW_ID := EMSTOERP.CUX_REIMB_INVOICE_H_S.NEXTVAL;
    CLONE_HEAD(L_NEW_ID, L_CASE1_OK, L_CASE1_GROUP);
    CLONE_LINES(L_NEW_ID, L_CASE1_OK);
+   CLONE_PAY_SCHEDULES(L_CASE1_OK);
 
    L_NEW_ID := EMSTOERP.CUX_REIMB_INVOICE_H_S.NEXTVAL;
    CLONE_HEAD(L_NEW_ID, L_CASE1_BAD, L_CASE1_GROUP);
 
-   -- 6. 构造全部失败用例：一张缺行发票。
+   -- 7. 构造全部失败用例：一张缺付款计划发票。
    L_NEW_ID := EMSTOERP.CUX_REIMB_INVOICE_H_S.NEXTVAL;
    CLONE_HEAD(L_NEW_ID, L_CASE2_BAD, L_CASE2_GROUP);
 
