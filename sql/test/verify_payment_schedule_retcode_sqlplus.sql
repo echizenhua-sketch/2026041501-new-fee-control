@@ -1,0 +1,570 @@
+SET SERVEROUTPUT ON SIZE UNLIMITED
+SET TIMING ON
+SET LINESIZE 260
+SET PAGESIZE 1000
+SET VERIFY OFF
+WHENEVER OSERROR EXIT FAILURE
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+PROMPT ============================================================
+PROMPT 验证 PROCESS_PAYMENT_SCHEDULE 批量返回码和错误状态控制
+PROMPT 用途:
+PROMPT 1. 造数验证全部失败时 RETCODE=2
+PROMPT 2. 造数验证全部成功时 RETCODE=0
+PROMPT 3. 造数验证部分成功部分失败时 RETCODE=1
+PROMPT 注意:
+PROMPT - 本脚本会真实写入 EMSTOERP.CUX_PAYMENT_SCHEDULES
+PROMPT - 成功用例会真实调整 AP.AP_PAYMENT_SCHEDULES_ALL 测试发票付款计划
+PROMPT - 仅用于 DEV/UAT 测试，不允许作为生产上线脚本执行
+PROMPT ============================================================
+
+DEFINE P_COMPANY_CODE = 101
+DEFINE P_TEST_INVOICE_NUM = CODEX-BATCHID-RINV-20260526110311
+
+COLUMN RUN_TAG NEW_VALUE RUN_TAG
+SELECT TO_CHAR(SYSDATE, 'YYYYMMDDHH24MISS') RUN_TAG
+  FROM DUAL;
+
+DEFINE P_USER_FAIL = CODEX_PAY_RET_FAIL_&RUN_TAG
+DEFINE P_USER_OK = CODEX_PAY_RET_OK_&RUN_TAG
+DEFINE P_USER_PART = CODEX_PAY_RET_PART_&RUN_TAG
+
+COLUMN CASE_NAME FORMAT A18
+COLUMN EXPENSE_DOC_NUM FORMAT A38
+COLUMN SOURCE_ID FORMAT A38
+COLUMN ATTRIBUTE4 FORMAT A32
+COLUMN INT_STATUS FORMAT A20
+COLUMN INT_MES FORMAT A120
+COLUMN REQUEST_ID FORMAT 999999999999
+COLUMN OBJECT_VERSION_NUMBER FORMAT 999999
+COLUMN RETCODE FORMAT A10
+COLUMN ERRBUF FORMAT A160
+
+PROMPT
+PROMPT 0. 测试发票调用前状态
+SELECT AIA.INVOICE_ID,
+       AIA.INVOICE_NUM,
+       AIA.VENDOR_ID,
+       AIA.VENDOR_SITE_ID,
+       AIA.ORG_ID,
+       HOU.SHORT_CODE,
+       AIA.INVOICE_AMOUNT,
+       NVL(AIA.AMOUNT_PAID, 0) AMOUNT_PAID,
+       AIA.INVOICE_CURRENCY_CODE,
+       AIA.PAYMENT_STATUS_FLAG,
+       AP_INVOICES_PKG.GET_APPROVAL_STATUS(AIA.INVOICE_ID,
+                                            AIA.INVOICE_AMOUNT,
+                                            AIA.PAYMENT_STATUS_FLAG,
+                                            AIA.INVOICE_TYPE_LOOKUP_CODE) APPROVAL_STATUS
+  FROM AP.AP_INVOICES_ALL AIA,
+       HR_OPERATING_UNITS HOU
+ WHERE AIA.ORG_ID = HOU.ORGANIZATION_ID
+   AND AIA.INVOICE_NUM = '&P_TEST_INVOICE_NUM';
+
+SELECT APS.INVOICE_ID,
+       APS.PAYMENT_NUM,
+       APS.GROSS_AMOUNT,
+       APS.INV_CURR_GROSS_AMOUNT,
+       APS.AMOUNT_REMAINING,
+       APS.PAYMENT_STATUS_FLAG,
+       APS.HOLD_FLAG,
+       APS.PAYMENT_METHOD_CODE,
+       APS.ATTRIBUTE2,
+       APS.ATTRIBUTE3,
+       TO_CHAR(APS.DUE_DATE, 'YYYY-MM-DD') DUE_DATE
+  FROM AP.AP_INVOICES_ALL AIA,
+       AP.AP_PAYMENT_SCHEDULES_ALL APS
+ WHERE AIA.INVOICE_ID = APS.INVOICE_ID
+   AND AIA.INVOICE_NUM = '&P_TEST_INVOICE_NUM'
+ ORDER BY APS.PAYMENT_NUM;
+
+PROMPT
+PROMPT 1. 造数：全部失败场景
+DECLARE
+   L_INTERFACE_ID NUMBER;
+BEGIN
+   SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL
+     INTO L_INTERFACE_ID
+     FROM DUAL;
+
+   INSERT INTO EMSTOERP.CUX_PAYMENT_SCHEDULES
+      (INTERFACE_ID,
+       EXPENSE_DOC_NUM,
+       PLANNED_PAYMENT_ID,
+       DESCRIPTION,
+       CURRENCY_CODE,
+       DUE_DATE,
+       GROSS_AMOUNT,
+       PAYMENT_AMOUNT,
+       FROZEN_FLAG,
+       UPDATE_FLAG,
+       INT_STATUS,
+       PAYMENT_PRIORITY,
+       PAYMENT_METHOD,
+       CREATION_DATE,
+       LAST_UPDATE_DATE,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       VENDOR_ID,
+       ORG_ID,
+       VENDOR_SITE_ID,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   VALUES
+      (L_INTERFACE_ID,
+       'CODEX_PAY_RET_BAD_&RUN_TAG',
+       L_INTERFACE_ID,
+       'CODEX PAY RET FAIL ONLY',
+       'CNY',
+       TRUNC(SYSDATE) + 30,
+       1,
+       1,
+       'N',
+       'N',
+       'NEW',
+       99,
+       'CHECK',
+       SYSDATE,
+       SYSDATE,
+       'CODEX_PAY_RET_BAD_&RUN_TAG',
+       '&P_USER_FAIL',
+       NULL,
+       TO_NUMBER('&P_COMPANY_CODE'),
+       NULL,
+       'CODEX_PAY_RET_BAD_&RUN_TAG',
+       1,
+       NULL);
+
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('FAIL_ONLY_INTERFACE_ID=' || L_INTERFACE_ID);
+END;
+/
+
+PROMPT
+PROMPT 2. 调用：全部失败场景，预期 RETCODE=2
+DECLARE
+   L_ERRBUF  VARCHAR2(2000);
+   L_RETCODE VARCHAR2(100);
+BEGIN
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_PAYMENT_SCHEDULE(ERRBUF           => L_ERRBUF,
+                                                         RETCODE          => L_RETCODE,
+                                                         P_COMPANY_CODE   => TO_NUMBER('&P_COMPANY_CODE'),
+                                                         P_INVOICE_NUM    => NULL,
+                                                         P_USER           => '&P_USER_FAIL',
+                                                         P_ALLOW_FULL_RUN => 'N',
+                                                         P_MAX_ROWS       => 10);
+
+   DBMS_OUTPUT.PUT_LINE('FAIL_ONLY_RETCODE=' || NVL(L_RETCODE, '<NULL>'));
+   DBMS_OUTPUT.PUT_LINE('FAIL_ONLY_ERRBUF=' || NVL(L_ERRBUF, '<NULL>'));
+
+   IF NVL(L_RETCODE, '#') <> '2' THEN
+      RAISE_APPLICATION_ERROR(-20201,
+                              '全部失败场景返回码错误，期望2，实际=' ||
+                              NVL(L_RETCODE, '<NULL>') || '，ERRBUF=' || L_ERRBUF);
+   END IF;
+END;
+/
+
+PROMPT
+PROMPT 3. 造数：全部成功场景
+DECLARE
+   L_INTERFACE_ID   NUMBER;
+   L_INVOICE_ID     NUMBER;
+   L_VENDOR_ID      NUMBER;
+   L_VENDOR_SITE_ID NUMBER;
+   L_CURRENCY_CODE  VARCHAR2(15);
+   L_PAYMENT_AMOUNT NUMBER;
+BEGIN
+   SELECT AIA.INVOICE_ID,
+          AIA.VENDOR_ID,
+          AIA.VENDOR_SITE_ID,
+          AIA.INVOICE_CURRENCY_CODE,
+          AIA.INVOICE_AMOUNT - NVL(AIA.AMOUNT_PAID, 0)
+     INTO L_INVOICE_ID,
+          L_VENDOR_ID,
+          L_VENDOR_SITE_ID,
+          L_CURRENCY_CODE,
+          L_PAYMENT_AMOUNT
+     FROM AP.AP_INVOICES_ALL AIA,
+          HR_OPERATING_UNITS HOU
+    WHERE AIA.ORG_ID = HOU.ORGANIZATION_ID
+      AND AIA.INVOICE_NUM = '&P_TEST_INVOICE_NUM'
+      AND HOU.SHORT_CODE = '&P_COMPANY_CODE'
+      AND AIA.CANCELLED_DATE IS NULL;
+
+   SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL
+     INTO L_INTERFACE_ID
+     FROM DUAL;
+
+   INSERT INTO EMSTOERP.CUX_PAYMENT_SCHEDULES
+      (INTERFACE_ID,
+       EXPENSE_DOC_NUM,
+       PLANNED_PAYMENT_ID,
+       DESCRIPTION,
+       CURRENCY_CODE,
+       DUE_DATE,
+       GROSS_AMOUNT,
+       PAYMENT_AMOUNT,
+       FROZEN_FLAG,
+       UPDATE_FLAG,
+       INT_STATUS,
+       PAYMENT_PRIORITY,
+       PAYMENT_METHOD,
+       CREATION_DATE,
+       LAST_UPDATE_DATE,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       VENDOR_ID,
+       ORG_ID,
+       VENDOR_SITE_ID,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   VALUES
+      (L_INTERFACE_ID,
+       '&P_TEST_INVOICE_NUM',
+       L_INTERFACE_ID,
+       'CODEX PAY RET SUCCESS ONLY',
+       L_CURRENCY_CODE,
+       TRUNC(SYSDATE) + 31,
+       L_PAYMENT_AMOUNT,
+       L_PAYMENT_AMOUNT,
+       'N',
+       'N',
+       'NEW',
+       99,
+       'CHECK',
+       SYSDATE,
+       SYSDATE,
+       'CODEX_PAY_RET_OK_&RUN_TAG',
+       '&P_USER_OK',
+       L_VENDOR_ID,
+       TO_NUMBER('&P_COMPANY_CODE'),
+       L_VENDOR_SITE_ID,
+       'CODEX_PAY_RET_OK_&RUN_TAG',
+       1,
+       NULL);
+
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('SUCCESS_ONLY_INTERFACE_ID=' || L_INTERFACE_ID ||
+                        '，INVOICE_ID=' || L_INVOICE_ID ||
+                        '，PAYMENT_AMOUNT=' || L_PAYMENT_AMOUNT);
+END;
+/
+
+PROMPT
+PROMPT 4. 调用：全部成功场景，预期 RETCODE=0
+DECLARE
+   L_ERRBUF  VARCHAR2(2000);
+   L_RETCODE VARCHAR2(100);
+BEGIN
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_PAYMENT_SCHEDULE(ERRBUF           => L_ERRBUF,
+                                                         RETCODE          => L_RETCODE,
+                                                         P_COMPANY_CODE   => TO_NUMBER('&P_COMPANY_CODE'),
+                                                         P_INVOICE_NUM    => '&P_TEST_INVOICE_NUM',
+                                                         P_USER           => '&P_USER_OK',
+                                                         P_ALLOW_FULL_RUN => 'N',
+                                                         P_MAX_ROWS       => 10);
+
+   DBMS_OUTPUT.PUT_LINE('SUCCESS_ONLY_RETCODE=' || NVL(L_RETCODE, '<NULL>'));
+   DBMS_OUTPUT.PUT_LINE('SUCCESS_ONLY_ERRBUF=' || NVL(L_ERRBUF, '<NULL>'));
+
+   IF NVL(L_RETCODE, '#') <> '0' THEN
+      RAISE_APPLICATION_ERROR(-20202,
+                              '全部成功场景返回码错误，期望0，实际=' ||
+                              NVL(L_RETCODE, '<NULL>') || '，ERRBUF=' || L_ERRBUF);
+   END IF;
+END;
+/
+
+PROMPT
+PROMPT 5. 造数：部分成功部分失败场景
+DECLARE
+   L_OK_INTERFACE_ID  NUMBER;
+   L_BAD_INTERFACE_ID NUMBER;
+   L_VENDOR_ID        NUMBER;
+   L_VENDOR_SITE_ID   NUMBER;
+   L_CURRENCY_CODE    VARCHAR2(15);
+   L_PAYMENT_AMOUNT   NUMBER;
+BEGIN
+   SELECT AIA.VENDOR_ID,
+          AIA.VENDOR_SITE_ID,
+          AIA.INVOICE_CURRENCY_CODE,
+          AIA.INVOICE_AMOUNT - NVL(AIA.AMOUNT_PAID, 0)
+     INTO L_VENDOR_ID,
+          L_VENDOR_SITE_ID,
+          L_CURRENCY_CODE,
+          L_PAYMENT_AMOUNT
+     FROM AP.AP_INVOICES_ALL AIA,
+          HR_OPERATING_UNITS HOU
+    WHERE AIA.ORG_ID = HOU.ORGANIZATION_ID
+      AND AIA.INVOICE_NUM = '&P_TEST_INVOICE_NUM'
+      AND HOU.SHORT_CODE = '&P_COMPANY_CODE'
+      AND AIA.CANCELLED_DATE IS NULL;
+
+   SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL
+     INTO L_OK_INTERFACE_ID
+     FROM DUAL;
+
+   INSERT INTO EMSTOERP.CUX_PAYMENT_SCHEDULES
+      (INTERFACE_ID,
+       EXPENSE_DOC_NUM,
+       PLANNED_PAYMENT_ID,
+       DESCRIPTION,
+       CURRENCY_CODE,
+       DUE_DATE,
+       GROSS_AMOUNT,
+       PAYMENT_AMOUNT,
+       FROZEN_FLAG,
+       UPDATE_FLAG,
+       INT_STATUS,
+       PAYMENT_PRIORITY,
+       PAYMENT_METHOD,
+       CREATION_DATE,
+       LAST_UPDATE_DATE,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       VENDOR_ID,
+       ORG_ID,
+       VENDOR_SITE_ID,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   VALUES
+      (L_OK_INTERFACE_ID,
+       '&P_TEST_INVOICE_NUM',
+       L_OK_INTERFACE_ID,
+       'CODEX PAY RET PART OK',
+       L_CURRENCY_CODE,
+       TRUNC(SYSDATE) + 32,
+       L_PAYMENT_AMOUNT,
+       L_PAYMENT_AMOUNT,
+       'N',
+       'N',
+       'NEW',
+       99,
+       'CHECK',
+       SYSDATE,
+       SYSDATE,
+       'CODEX_PAY_RET_PART_OK_&RUN_TAG',
+       '&P_USER_PART',
+       L_VENDOR_ID,
+       TO_NUMBER('&P_COMPANY_CODE'),
+       L_VENDOR_SITE_ID,
+       'CODEX_PAY_RET_PART_OK_&RUN_TAG',
+       1,
+       NULL);
+
+   SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL
+     INTO L_BAD_INTERFACE_ID
+     FROM DUAL;
+
+   INSERT INTO EMSTOERP.CUX_PAYMENT_SCHEDULES
+      (INTERFACE_ID,
+       EXPENSE_DOC_NUM,
+       PLANNED_PAYMENT_ID,
+       DESCRIPTION,
+       CURRENCY_CODE,
+       DUE_DATE,
+       GROSS_AMOUNT,
+       PAYMENT_AMOUNT,
+       FROZEN_FLAG,
+       UPDATE_FLAG,
+       INT_STATUS,
+       PAYMENT_PRIORITY,
+       PAYMENT_METHOD,
+       CREATION_DATE,
+       LAST_UPDATE_DATE,
+       ATTRIBUTE3,
+       ATTRIBUTE4,
+       VENDOR_ID,
+       ORG_ID,
+       VENDOR_SITE_ID,
+       SOURCE_ID,
+       OBJECT_VERSION_NUMBER,
+       REQUEST_ID)
+   VALUES
+      (L_BAD_INTERFACE_ID,
+       'CODEX_PAY_RET_PART_BAD_&RUN_TAG',
+       L_BAD_INTERFACE_ID,
+       'CODEX PAY RET PART BAD',
+       'CNY',
+       TRUNC(SYSDATE) + 32,
+       1,
+       1,
+       'N',
+       'N',
+       'NEW',
+       99,
+       'CHECK',
+       SYSDATE,
+       SYSDATE,
+       'CODEX_PAY_RET_PART_BAD_&RUN_TAG',
+       '&P_USER_PART',
+       NULL,
+       TO_NUMBER('&P_COMPANY_CODE'),
+       NULL,
+       'CODEX_PAY_RET_PART_BAD_&RUN_TAG',
+       1,
+       NULL);
+
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('PART_OK_INTERFACE_ID=' || L_OK_INTERFACE_ID);
+   DBMS_OUTPUT.PUT_LINE('PART_BAD_INTERFACE_ID=' || L_BAD_INTERFACE_ID);
+END;
+/
+
+PROMPT
+PROMPT 6. 调用：部分成功部分失败场景，预期 RETCODE=1
+DECLARE
+   L_ERRBUF  VARCHAR2(2000);
+   L_RETCODE VARCHAR2(100);
+BEGIN
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_PAYMENT_SCHEDULE(ERRBUF           => L_ERRBUF,
+                                                         RETCODE          => L_RETCODE,
+                                                         P_COMPANY_CODE   => TO_NUMBER('&P_COMPANY_CODE'),
+                                                         P_INVOICE_NUM    => NULL,
+                                                         P_USER           => '&P_USER_PART',
+                                                         P_ALLOW_FULL_RUN => 'N',
+                                                         P_MAX_ROWS       => 10);
+
+   DBMS_OUTPUT.PUT_LINE('PARTIAL_RETCODE=' || NVL(L_RETCODE, '<NULL>'));
+   DBMS_OUTPUT.PUT_LINE('PARTIAL_ERRBUF=' || NVL(L_ERRBUF, '<NULL>'));
+
+   IF NVL(L_RETCODE, '#') <> '1' THEN
+      RAISE_APPLICATION_ERROR(-20203,
+                              '部分成功部分失败场景返回码错误，期望1，实际=' ||
+                              NVL(L_RETCODE, '<NULL>') || '，ERRBUF=' || L_ERRBUF);
+   END IF;
+END;
+/
+
+PROMPT
+PROMPT 7. 汇总检查本次三轮中间表状态
+SELECT CASE
+          WHEN P.ATTRIBUTE4 = '&P_USER_FAIL' THEN
+           'FAIL_ONLY'
+          WHEN P.ATTRIBUTE4 = '&P_USER_OK' THEN
+           'SUCCESS_ONLY'
+          WHEN P.ATTRIBUTE4 = '&P_USER_PART' THEN
+           'PARTIAL'
+       END CASE_NAME,
+       P.INTERFACE_ID,
+       P.EXPENSE_DOC_NUM,
+       P.SOURCE_ID,
+       P.ATTRIBUTE4,
+       P.INT_STATUS,
+       SUBSTR(P.INT_MES, 1, 120) INT_MES,
+       P.OBJECT_VERSION_NUMBER,
+       P.REQUEST_ID,
+       TO_CHAR(P.LAST_UPDATE_DATE, 'YYYY-MM-DD HH24:MI:SS') LAST_UPDATE_DATE
+  FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+ WHERE P.ATTRIBUTE4 IN ('&P_USER_FAIL', '&P_USER_OK', '&P_USER_PART')
+ ORDER BY CASE_NAME,
+          P.INTERFACE_ID;
+
+PROMPT
+PROMPT 8. 断言中间表最终状态和错误消息保留
+DECLARE
+   L_FAIL_CNT       NUMBER;
+   L_OK_CNT         NUMBER;
+   L_PART_OK_CNT    NUMBER;
+   L_PART_BAD_CNT   NUMBER;
+   L_BAD_MSG_CNT    NUMBER;
+   L_LOCKED_CNT     NUMBER;
+BEGIN
+   SELECT COUNT(1)
+     INTO L_FAIL_CNT
+     FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+    WHERE P.ATTRIBUTE4 = '&P_USER_FAIL'
+      AND P.INT_STATUS = 'ERROR';
+
+   SELECT COUNT(1)
+     INTO L_OK_CNT
+     FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+    WHERE P.ATTRIBUTE4 = '&P_USER_OK'
+      AND P.INT_STATUS = 'COMPLETED';
+
+   SELECT COUNT(1)
+     INTO L_PART_OK_CNT
+     FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+    WHERE P.ATTRIBUTE4 = '&P_USER_PART'
+      AND P.EXPENSE_DOC_NUM = '&P_TEST_INVOICE_NUM'
+      AND P.INT_STATUS = 'COMPLETED';
+
+   SELECT COUNT(1)
+     INTO L_PART_BAD_CNT
+     FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+    WHERE P.ATTRIBUTE4 = '&P_USER_PART'
+      AND P.EXPENSE_DOC_NUM LIKE 'CODEX_PAY_RET_PART_BAD_%'
+      AND P.INT_STATUS = 'ERROR';
+
+   SELECT COUNT(1)
+     INTO L_BAD_MSG_CNT
+     FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+    WHERE P.ATTRIBUTE4 IN ('&P_USER_FAIL', '&P_USER_PART')
+      AND P.INT_STATUS = 'ERROR'
+      AND P.INT_MES LIKE '付款计划处理结束时仍未生成结果%';
+
+   SELECT COUNT(1)
+     INTO L_LOCKED_CNT
+     FROM EMSTOERP.CUX_PAYMENT_SCHEDULES P
+    WHERE P.ATTRIBUTE4 IN ('&P_USER_FAIL', '&P_USER_OK', '&P_USER_PART')
+      AND NVL(P.OBJECT_VERSION_NUMBER, 1) = 2;
+
+   IF L_FAIL_CNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20211, '全部失败用例状态错误，ERROR数量=' || L_FAIL_CNT);
+   END IF;
+
+   IF L_OK_CNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20212, '全部成功用例状态错误，COMPLETED数量=' || L_OK_CNT);
+   END IF;
+
+   IF L_PART_OK_CNT <> 1 OR L_PART_BAD_CNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20213,
+                              '部分成功用例状态错误，成功=' || L_PART_OK_CNT ||
+                              '，失败=' || L_PART_BAD_CNT);
+   END IF;
+
+   IF L_BAD_MSG_CNT < 2 THEN
+      RAISE_APPLICATION_ERROR(-20214,
+                              '失败记录错误消息未完整保留，命中数量=' || L_BAD_MSG_CNT);
+   END IF;
+
+   IF L_LOCKED_CNT <> 0 THEN
+      RAISE_APPLICATION_ERROR(-20215,
+                              '存在未释放锁定记录，数量=' || L_LOCKED_CNT);
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('断言通过：RETCODE 0/1/2、明细状态、错误消息、锁释放均符合预期。');
+END;
+/
+
+PROMPT
+PROMPT 9. 测试发票调用后付款计划状态
+SELECT APS.INVOICE_ID,
+       APS.PAYMENT_NUM,
+       APS.GROSS_AMOUNT,
+       APS.INV_CURR_GROSS_AMOUNT,
+       APS.AMOUNT_REMAINING,
+       APS.PAYMENT_STATUS_FLAG,
+       APS.HOLD_FLAG,
+       APS.PAYMENT_METHOD_CODE,
+       APS.ATTRIBUTE2,
+       APS.ATTRIBUTE3,
+       TO_CHAR(APS.DUE_DATE, 'YYYY-MM-DD') DUE_DATE
+  FROM AP.AP_INVOICES_ALL AIA,
+       AP.AP_PAYMENT_SCHEDULES_ALL APS
+ WHERE AIA.INVOICE_ID = APS.INVOICE_ID
+   AND AIA.INVOICE_NUM = '&P_TEST_INVOICE_NUM'
+ ORDER BY APS.PAYMENT_NUM;
+
+PROMPT ============================================================
+PROMPT PROCESS_PAYMENT_SCHEDULE RETCODE/状态控制验证通过
+PROMPT FAIL_USER=&P_USER_FAIL
+PROMPT OK_USER=&P_USER_OK
+PROMPT PART_USER=&P_USER_PART
+PROMPT ============================================================
+
+EXIT;
