@@ -982,6 +982,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       V_VENDOR_SITE_ID        NUMBER;
       L_VENDOR_ID             NUMBER;
       L_VENDOR_SITE_ID        NUMBER;
+      L_HOLDS_COUNT           NUMBER := 0;
+      L_APPROVAL_STATUS       VARCHAR2(50);
+      L_FUNDS_RETURN_CODE     VARCHAR2(50);
       ERROR1_EXP EXCEPTION;
 
       -- 主游标读取当前标准发票号下的核销关系；带锁调用时只处理本请求 REQUEST_ID 锁定的数据。
@@ -1264,10 +1267,53 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                V_PREPAY_INVOICE_NUM || '核销失败';
                RAISE ERROR1_EXP;
             ELSE
-               V_RETCODE    := G_STATUS_COMPLETE;
-               V_ERROR_CODE := '1038';
-               V_ERROR_MSG  := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
-                               V_PREPAY_INVOICE_NUM || '核销成功';
+               -- 6. 核销关系创建成功后，按 APPLY_NUM 对应的标准发票再次执行 AP 发票验证。
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始验证核销后的标准发票，APPLY_NUM=' ||
+                                                           R_INVOICE.APPLY_NUM,
+                                                    P_PACKAGE_NAME => G_PKG_NAME);
+               L_HOLDS_COUNT       := 0;
+               L_APPROVAL_STATUS   := NULL;
+               L_FUNDS_RETURN_CODE := NULL;
+               AP_APPROVAL_PKG.APPROVE(P_RUN_OPTION         => NULL,
+                                       P_INVOICE_BATCH_ID   => NULL,
+                                       P_BEGIN_INVOICE_DATE => NULL,
+                                       P_END_INVOICE_DATE   => NULL,
+                                       P_VENDOR_ID          => NULL,
+                                       P_PAY_GROUP          => NULL,
+                                       P_INVOICE_ID         => V_INVOICE_ID,
+                                       P_ENTERED_BY         => NULL,
+                                       P_SET_OF_BOOKS_ID    => V_SET_OF_BOOKS_ID,
+                                       P_TRACE_OPTION       => 'N',
+                                       P_CONC_FLAG          => NULL,
+                                       P_HOLDS_COUNT        => L_HOLDS_COUNT,
+                                       P_APPROVAL_STATUS    => L_APPROVAL_STATUS,
+                                       P_FUNDS_RETURN_CODE  => L_FUNDS_RETURN_CODE,
+                                       P_CALLING_SEQUENCE   => NULL);
+
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '预付款核销后标准发票验证结果，APPLY_NUM=' ||
+                       R_INVOICE.APPLY_NUM ||
+                       '，INVOICE_ID=' || V_INVOICE_ID ||
+                       '，APPROVAL_STATUS=' || L_APPROVAL_STATUS ||
+                       '，HOLDS_COUNT=' || L_HOLDS_COUNT,
+                       P_MODULE => 'PROCESS_ONE_PREPAY_APPLY',
+                       P_PACKAGE_NAME => G_PKG_NAME);
+
+               -- 6.1 标准发票验证失败时保留已创建的核销关系，回写 VALIDATE_FAILED 供后续修复后重试验证。
+               IF L_HOLDS_COUNT = 0 AND L_APPROVAL_STATUS = 'APPROVED' THEN
+                  V_RETCODE    := G_STATUS_COMPLETE;
+                  V_ERROR_CODE := '1038';
+                  V_ERROR_MSG  := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
+                                  V_PREPAY_INVOICE_NUM || '核销成功，标准发票验证成功';
+               ELSE
+                  V_RETCODE    := G_STATUS_VALIDATE_FAILED;
+                  V_ERROR_CODE := 'VALIDATE_FAILED';
+                  V_ERROR_MSG  := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
+                                  V_PREPAY_INVOICE_NUM ||
+                                  '核销成功，但标准发票验证失败，APPLY_NUM=' ||
+                                  R_INVOICE.APPLY_NUM ||
+                                  '，APPROVAL_STATUS=' || L_APPROVAL_STATUS ||
+                                  '，HOLDS_COUNT=' || L_HOLDS_COUNT;
+               END IF;
 
                UPDATE_PREPAY_APPLY_STATUS(P_INTERFACE_ID => R_INVOICE.INTERFACE_ID,
                                           P_RETURN_STA  => V_RETCODE,
@@ -1276,6 +1322,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           P_PREPAY_NUM  => V_PREPAY_INVOICE_NUM,
                                           P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
                                           P_DO_COMMIT => 'Y');
+               -- 6.2 验证失败需要返回错误码，让 PROCESS_PREPAY_APPLY 汇总时计入失败单据。
+               RETCODE := CASE
+                             WHEN V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
+                              '2'
+                             ELSE
+                              '0'
+                          END;
                ERRBUF := V_ERROR_MSG;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
             END IF;
