@@ -224,7 +224,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    G_PAY_STATUS_LEGACY_SUCCESS   CONSTANT VARCHAR2(30) := 'SUCCESS';
    G_PAY_STATUS_LEGACY_FAILED    CONSTANT VARCHAR2(30) := 'FAILED';
 
-   G_FK_PROXY_CODE  CONSTANT VARCHAR2(20) := 'HEC';
+   G_FK_PROXY_CODE  CONSTANT VARCHAR2(20) := 'N_HEC';
    G_PS_PROXY_CODE  CONSTANT VARCHAR2(20) := 'PS';
    G_RMA_PROXY_CODE CONSTANT VARCHAR2(20) := 'OM_RMA';
 
@@ -397,6 +397,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_ORG_ID        IN NUMBER,
                                             P_INVOICE_NUM   IN VARCHAR2,
                                             P_USER          IN VARCHAR2 DEFAULT NULL);
+
+   PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+                                              P_DOC_TYPE      IN VARCHAR2,
+                                              X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                              X_MSG_DATA      OUT NOCOPY VARCHAR2);
 
 
    /*============================================================================
@@ -598,6 +603,81 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          X_VENDOR_ID      := NULL;
          X_VENDOR_SITE_ID := NULL;
    END GET_VENDOR_INFO;
+
+   /*===============================================================
+     Program Name:   VALIDATE_PAYMENT_SCHEDULE_EXISTS
+     Author      :   echizen_hua
+     Created     :   2026-06-17
+     Purpose     :   校验发票生成前付款计划是否已传入
+     Parameters  :
+                  in     P_BIZ_NUM       -- 业务单据号
+                  in     P_DOC_TYPE      -- 单据类型
+                  out    X_RETURN_STATUS -- 返回状态
+                  out    X_MSG_DATA      -- 返回消息
+     Return      :   无
+     Description :   生成应付发票和预付发票前，必须存在对应
+                     CUX_PAYMENT_SCHEDULES.UPDATE_FLAG='N' 的付款计划，
+                     否则阻断 AP 标准发票生成。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-17   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+                                              P_DOC_TYPE      IN VARCHAR2,
+                                              X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                              X_MSG_DATA      OUT NOCOPY VARCHAR2) IS
+      L_PAY_SCHEDULE_COUNT NUMBER := 0;
+   BEGIN
+      -- 1. 初始化返回值并记录校验入口，便于从并发日志追踪阻断原因。
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_MSG_DATA      := NULL;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '校验付款计划是否已传入，DOC_TYPE=' ||
+              P_DOC_TYPE || '，BIZ_NUM=' || NVL(P_BIZ_NUM, 'NULL') ||
+              '，UPDATE_FLAG=N', P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 2. 单据号为空时无法与付款计划建立关联，直接阻断标准发票生成。
+      IF P_BIZ_NUM IS NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := '单据号为空，无法校验付款计划，不允许生成标准发票。';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 3. 按业务单据号校验是否已收到待处理付款计划，UPDATE_FLAG='N' 表示本轮可创建付款计划。
+      SELECT COUNT(1)
+        INTO L_PAY_SCHEDULE_COUNT
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.EXPENSE_DOC_NUM = P_BIZ_NUM
+         AND CPS.UPDATE_FLAG = 'N';
+
+      -- 4. 未收到付款计划时阻断发票生成，避免标准发票先生成后付款计划缺失或重复请求。
+      IF L_PAY_SCHEDULE_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := '付款计划未传入，不允许生成标准发票，单据号=' ||
+                            P_BIZ_NUM || '，UPDATE_FLAG=N';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 5. 校验通过，仅记录匹配数量，不修改付款计划状态。
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款计划校验通过，DOC_TYPE=' ||
+              P_DOC_TYPE || '，BIZ_NUM=' || P_BIZ_NUM ||
+              '，匹配数量=' || L_PAY_SCHEDULE_COUNT,
+              P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 6. 校验 SQL 异常按业务错误返回，避免异常绕过头表状态回写。
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := SUBSTRB('校验付款计划异常，单据号=' || NVL(P_BIZ_NUM, 'NULL') ||
+                                    '，错误：' || SQLCODE || SQLERRM, 1, 1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' ||
+                 DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+   END VALIDATE_PAYMENT_SCHEDULE_EXISTS;
 
    /*============================================================================
    Procedure :  UPDATE_INVOICE_STATUS
@@ -926,14 +1006,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 CPA.CHECK_REQUEST_ID,
                 CPA.CHECK_REQUEST_NUMBER
            FROM CUX_ERP_PREPAY_NUM_APPLY CPA
-          WHERE ((CPA.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
-                 EXISTS (SELECT 1
-                            FROM HR_OPERATING_UNITS HOU
-                           WHERE HOU.SHORT_CODE = CPA.ORG_ID
-                             AND HOU.ORGANIZATION_ID = P_ORG_ID))
-              OR (NVL(CPA.PROXY_USER, '#NULL#') NOT IN
-                 (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
-                 CPA.ORG_ID = P_ORG_ID))
+         WHERE CPA.PROXY_USER IN (G_DOC_SOURCE, 'HEC')
+           AND EXISTS (SELECT 1
+                         FROM HR_OPERATING_UNITS HOU
+                        WHERE HOU.SHORT_CODE = CPA.ORG_ID
+                          AND HOU.ORGANIZATION_ID = P_ORG_ID)
             AND CPA.APPLY_NUM = P_INVOICE_NUM
             AND ((P_LOCK_REQUEST_ID IS NOT NULL AND
                  CPA.OBJECT_VERSION_NUMBER = 2 AND
@@ -965,7 +1042,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             -- 单行处理保留原业务校验和 AP 标准核销 API 调用，不再用 INT_STATUS=PROCESSING 承担并发锁职责。
 
             -- 1. 员工报销来源如果核销中间表未带供应商，需反查原 HEC 发票员工编号并转换为 EBS 员工供应商。
-            IF R_INVOICE.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE) AND L_VENDOR_ID IS NULL THEN
+            IF R_INVOICE.PROXY_USER IN (G_DOC_SOURCE, 'HEC') AND L_VENDOR_ID IS NULL THEN
                BEGIN
                   SELECT RIH.VENDOR_NUM
                     INTO V_EMPLOYEE_NO
@@ -1474,12 +1551,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
            FROM CUX_ERP_PREPAY_NUM_APPLY CPA,
                 HR_OPERATING_UNITS HOU
           -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
-          WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = CPA.ORG_ID
-            AND (P_COMPANY_CODE IS NULL OR
-                CPA.ORG_ID = P_COMPANY_CODE)
-            AND (CPA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
-            AND CPA.OBJECT_VERSION_NUMBER = 2
-            AND CPA.REQUEST_ID = L_LOCK_REQUEST_ID
+         WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = CPA.ORG_ID
+           AND (P_COMPANY_CODE IS NULL OR
+               CPA.ORG_ID = P_COMPANY_CODE)
+           AND (CPA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
+           AND CPA.PROXY_USER = G_DOC_SOURCE
+           AND CPA.OBJECT_VERSION_NUMBER = 2
+           AND CPA.REQUEST_ID = L_LOCK_REQUEST_ID
           GROUP BY CPA.APPLY_NUM,
                    HOU.ORGANIZATION_ID,
                    CPA.ORG_ID
@@ -1966,6 +2044,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                  R_PREPAY_H.EMS_CHECK_NUM, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始处理 HEC 预付款发票:' || R_PREPAY_H.CHECK_REQUEST_NUMBER, P_PACKAGE_NAME => G_PKG_NAME);
+
+         -- 1.1 生成预付款标准发票前，必须确认费控已传入待处理付款计划。
+         VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       => R_PREPAY_H.CHECK_REQUEST_NUMBER,
+                                          P_DOC_TYPE      => 'PREPAY_INVOICE',
+                                          X_RETURN_STATUS => X_RETURN_STATUS,
+                                          X_MSG_DATA      => X_RETURN_MSG);
+         IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            V_RETCODE    := G_STATUS_ERROR;
+            V_ERROR_CODE := '1043';
+            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
+            RAISE ERROR1_EXP;
+         END IF;
 
          -- 员工类付款如果未传供应商，需要先按员工信息创建/获取 EBS 员工供应商。
          -- 普通供应商付款则直接沿用 HEC 头表传入的 VENDOR_ID/VENDOR_SITE_ID。
@@ -3326,7 +3416,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          V_ERROR_MSG      := '开始处理 HEC 应付发票:' || R_INVOICES_H.INVOICE_NUM;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
 
-         -- 2. HEC 员工报销来源可能没有供应商主数据，先按员工和银行信息创建/补齐员工供应商。
+         -- 2. HEC 应付发票生成 AP 标准发票前，必须确认费控已传入待处理付款计划。
+         VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       => R_INVOICES_H.INVOICE_NUM,
+                                          P_DOC_TYPE      => 'REIMB_INVOICE',
+                                          X_RETURN_STATUS => X_RETURN_STATUS,
+                                          X_MSG_DATA      => X_RETURN_MSG);
+         IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            V_RETCODE    := G_STATUS_ERROR;
+            V_ERROR_CODE := '1043';
+            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
+            RAISE ERROR1_EXP;
+         END IF;
+
+         -- 3. HEC 员工报销来源可能没有供应商主数据，先按员工和银行信息创建/补齐员工供应商。
          IF R_INVOICES_H.PROXY_USER = G_FK_PROXY_CODE AND L_VENDOR_ID IS NULL THEN
             CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER(X_RETURN_STATUS    => X_RETURN_STATUS,
                                                                  X_RETURN_MSG       => X_RETURN_MSG,
@@ -4793,12 +4895,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
            FROM CUX_ERP_PREPAY_NUM_APPLY CPA,
                 HR_OPERATING_UNITS HOU
           -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
-          WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = CPA.ORG_ID
-            AND (P_COMPANY_CODE IS NULL OR
-                CPA.ORG_ID = P_COMPANY_CODE)
-            AND (CPA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
-            AND ((NVL(P_ONLY_NEW, 'N') = 'Y' AND
-                 CPA.INT_STATUS = G_STATUS_NEW)
+         WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = CPA.ORG_ID
+           AND (P_COMPANY_CODE IS NULL OR
+               CPA.ORG_ID = P_COMPANY_CODE)
+           AND (CPA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
+           AND CPA.PROXY_USER = G_DOC_SOURCE
+           AND ((NVL(P_ONLY_NEW, 'N') = 'Y' AND
+                CPA.INT_STATUS = G_STATUS_NEW)
               OR (NVL(P_ONLY_NEW, 'N') <> 'Y' AND
                  CPA.INT_STATUS IN
                  (G_STATUS_NEW,
@@ -6163,28 +6266,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       UPDATE CUX_PAYMENT_SCHEDULES CPS
          SET CPS.INT_STATUS = P_STATUS_CODE,
              CPS.INT_MES    = P_ERROR_MSG,
-             CPS.PAYMENT_RESULT_STATUS =
-                CASE
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_SUCCESS,
-                                          G_PAY_STATUS_LEGACY_SUCCESS) THEN
-                    'SUCCESS'
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_FAILED,
-                                          G_PAY_STATUS_LEGACY_FAILED) THEN
-                    'FAILED'
-                   ELSE
-                    CPS.PAYMENT_RESULT_STATUS
-                END,
-             CPS.PAYMENT_RESULT_MESSAGE =
-                CASE
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_SUCCESS,
-                                          G_PAY_STATUS_LEGACY_SUCCESS) THEN
-                    NULL
-                   WHEN P_STATUS_CODE IN (G_PAY_STATUS_FAILED,
-                                          G_PAY_STATUS_LEGACY_FAILED) THEN
-                    SUBSTR(P_ERROR_MSG, 1, 4000)
-                   ELSE
-                    CPS.PAYMENT_RESULT_MESSAGE
-                END,
              CPS.LAST_UPDATE_DATE = SYSDATE
        WHERE CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
          AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
@@ -6598,6 +6679,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 CPS.VENDOR_ID,
                 CPS.ORG_ID,
                 CPS.PLANNED_PAYMENT_ID,
+                CPS.SOURCE_ID,
                 CPS.CURRENCY_CODE,
                 CPS.DUE_DATE,
                 CPS.GROSS_AMOUNT,
@@ -6946,7 +7028,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                          L_REMIT_TO_SUPPLIER_SITE,
                          L_REMIT_TO_SUPPLIER_SITE_ID,
                           L_RELATIONSHIP_ID,
-                          REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                          REC_INS_SCHEDULE_LINES.SOURCE_ID,
                           REC_INS_SCHEDULE_LINES.REQUEST_NO);
                       LOG_PAY_SCHEDULE('插入付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
                                        '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
@@ -7125,6 +7207,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 CPS.VENDOR_ID,
                 CPS.ORG_ID,
                 CPS.PLANNED_PAYMENT_ID,
+                CPS.SOURCE_ID,
                 CPS.CURRENCY_CODE,
                 CPS.DUE_DATE,
                 CPS.GROSS_AMOUNT,
@@ -7419,7 +7502,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                             L_REMIT_TO_SUPPLIER_SITE,
                             L_REMIT_TO_SUPPLIER_SITE_ID,
                             L_RELATIONSHIP_ID,
-                            REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                            REC_UPD_SCHEDULE_LINES.SOURCE_ID,
                             REC_UPD_SCHEDULE_LINES.REQUEST_NO,
                             REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
 
@@ -7635,7 +7718,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                L_REMIT_TO_SUPPLIER_SITE,
                                L_REMIT_TO_SUPPLIER_SITE_ID,
                                 L_RELATIONSHIP_ID,
-                                REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                REC_UPD_SCHEDULE_LINES.SOURCE_ID,
                                 REC_UPD_SCHEDULE_LINES.REQUEST_NO,
                                 REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
                             LOG_PAY_SCHEDULE('插入拆分付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
@@ -7828,6 +7911,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                               CPS.PAYMENT_PRIORITY,
                               CPS.PAYMENT_METHOD,
                               CPS.PLANNED_PAYMENT_ID,
+                              CPS.SOURCE_ID,
                               HOU.ORGANIZATION_ID    ORG_ID,
                               CPS.UPDATE_FLAG
                          FROM CUX_PAYMENT_SCHEDULES CPS,
@@ -8072,7 +8156,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       DATA.REMIT_TO_SUPPLIER_SITE,
                       DATA.REMIT_TO_SUPPLIER_SITE_ID,
                        DATA.RELATIONSHIP_ID,
-                       UPD_DATA.PLANNED_PAYMENT_ID,
+                       UPD_DATA.SOURCE_ID,
                        UPD_DATA.REQUEST_NO,
                        UPD_DATA.INTERFACE_ID);
                   LOG_PAY_SCHEDULE('无单号拆分插入付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
@@ -8228,7 +8312,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       DATA.REMIT_TO_SUPPLIER_SITE,
                       DATA.REMIT_TO_SUPPLIER_SITE_ID,
                        DATA.RELATIONSHIP_ID,
-                       UPD_DATA.PLANNED_PAYMENT_ID,
+                       UPD_DATA.SOURCE_ID,
                        UPD_DATA.REQUEST_NO,
                        UPD_DATA.INTERFACE_ID);
                   LOG_PAY_SCHEDULE('无单号余额拆分插入处理金额付款计划完成，INVOICE_ID=' ||
@@ -8332,7 +8416,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       DATA.REMIT_TO_SUPPLIER_SITE,
                       DATA.REMIT_TO_SUPPLIER_SITE_ID,
                        DATA.RELATIONSHIP_ID,
-                       UPD_DATA.PLANNED_PAYMENT_ID,
+                       UPD_DATA.SOURCE_ID,
                        UPD_DATA.REQUEST_NO,
                        UPD_DATA.INTERFACE_ID);
                   LOG_PAY_SCHEDULE('无单号余额拆分插入剩余金额付款计划完成，INVOICE_ID=' ||
@@ -8388,9 +8472,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             END LOOP;
             -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
             UPDATE CUX_PAYMENT_SCHEDULES CPS
-               SET CPS.INT_STATUS             = G_PAY_STATUS_SUCCESS,
-                   CPS.PAYMENT_RESULT_STATUS  = 'SUCCESS',
-                   CPS.PAYMENT_RESULT_MESSAGE = NULL
+               SET CPS.INT_STATUS = G_PAY_STATUS_SUCCESS
              WHERE 1 = 1
                AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                AND (P_LOCK_REQUEST_ID IS NULL OR
@@ -8408,10 +8490,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             WHEN L_EXCEPTION THEN
                ROLLBACK;
                UPDATE CUX_PAYMENT_SCHEDULES CPS
-                  SET CPS.INT_STATUS             = G_PAY_STATUS_FAILED,
-                      CPS.INT_MES                = L_MSG,
-                      CPS.PAYMENT_RESULT_STATUS  = 'FAILED',
-                      CPS.PAYMENT_RESULT_MESSAGE = SUBSTR(L_MSG, 1, 4000)
+                  SET CPS.INT_STATUS = G_PAY_STATUS_FAILED,
+                      CPS.INT_MES    = L_MSG
                 WHERE 1 = 1
                   AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                   AND (P_LOCK_REQUEST_ID IS NULL OR
@@ -8957,11 +9037,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
       CURSOR CUR_PAYMENT_CONFIRM IS
-         SELECT BUSINESS_CODE, EMPLOYEE_ID, DOCUMENT_COMPANY_CODE, PAYMENT_TIME
-           FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
-                        PF.ATTRIBUTE2 EMPLOYEE_ID,
-                        HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
-                        TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
+         SELECT BUSINESS_CODE, EMPLOYEE_ID, DOCUMENT_COMPANY_CODE, ORDER_TYPE, PAYMENT_TIME
+            FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
+                         PF.ATTRIBUTE2 EMPLOYEE_ID,
+                         HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
+                         CASE
+                             WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                              '1'
+                             ELSE
+                              '0'
+                         END ORDER_TYPE,
+                         TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
                    FROM AP_INVOICES_ALL AI,
                         AP_PAYMENT_SCHEDULES_ALL APS,
                         AP_INVOICE_PAYMENTS_ALL AIP,
@@ -8977,14 +9063,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     AND AIP.CHECK_ID = AC.CHECK_ID
                     AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
                     AND AI.ORG_ID = HOU.ORGANIZATION_ID
-                    AND APS.CREATED_BY = FU.USER_ID
+                    AND AC.CREATED_BY = FU.USER_ID
                     AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
                     AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
-                    AND APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)
+                    AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
                     AND EXISTS (
                         SELECT 1
                           FROM CUX_PAYMENT_SCHEDULES CPS2
-                         WHERE TO_CHAR(CPS2.PLANNED_PAYMENT_ID) = APS.ATTRIBUTE2
+                         WHERE CPS2.SOURCE_ID = APS.ATTRIBUTE2
                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
                     )
                     -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
@@ -8993,6 +9079,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                   GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
                            PF.ATTRIBUTE2,
                            HOU.SHORT_CODE,
+                           CASE
+                              WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                               '1'
+                              ELSE
+                               '0'
+                           END,
                            AI.INVOICE_DATE
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
                   ORDER BY MAX(AC.CHECK_DATE) DESC)
@@ -9033,12 +9125,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          L_JSON_BODY := L_JSON_BODY || '{' ||
             '"businessCode":"' || REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
             '"comment":"",' ||
-            '"corporateFlag":true,' ||
-            '"createPaymentJournal":true,' ||
-            '"documentCompanyCode":"' || REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-            '"employeeID":"' || REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-            '"orderType":0,' ||
-            '"payAccountNumber":"",' ||
+             '"corporateFlag":true,' ||
+             '"createPaymentJournal":true,' ||
+             '"documentCompanyCode":"' || REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+             '"employeeID":"' || REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+             '"orderType":' || NVL(REC.ORDER_TYPE, '0') || ',' ||
+             '"payAccountNumber":"",' ||
             '"payCompanyCode":"",' ||
             '"paymentTime":"' || NVL(REC.PAYMENT_TIME, '') || '"' ||
             '}';
