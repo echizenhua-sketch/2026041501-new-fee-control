@@ -70,7 +70,8 @@ SELECT INTERFACE_ID,
 PROMPT ===== 修正核销中间表为可重跑状态 =====
 BEGIN
    UPDATE EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY CPA
-      SET CPA.VENDOR_ID             = 294192,
+      SET CPA.PROXY_USER            = 'HEC',
+          CPA.VENDOR_ID             = 294192,
           CPA.VENDOR_SITE_ID        = 17478,
           CPA.CURRENCY_CODE         = 'CNY',
           CPA.PREPAY_NUM            = 'BG260600069',
@@ -78,7 +79,7 @@ BEGIN
           CPA.AMOUNT                = 10,
           CPA.INT_STATUS            = 'NEW',
           CPA.INT_CODE              = NULL,
-          CPA.INT_MES               = '手工修正后模拟处理：释放旧请求241522046锁并补齐供应商、币种',
+          CPA.INT_MES               = '手工修正后模拟处理：释放旧请求241522046锁并补齐代理来源、供应商、币种',
           CPA.OBJECT_VERSION_NUMBER = 1,
           CPA.REQUEST_ID            = NULL,
           CPA.LAST_UPDATE_DATE      = SYSDATE,
