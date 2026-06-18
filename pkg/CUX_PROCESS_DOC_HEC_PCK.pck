@@ -7956,6 +7956,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                    APS.PAYMENT_NUM;
    -- UPDATE_PAY_SCHEDULE2 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
+      X_RETURN_STATUS := 'S';
+      X_RETURN_MSG    := NULL;
       X_ERR_COUNT := 0;
       LOG_PAY_SCHEDULE('UPDATE_PAY_SCHEDULE2批次开始，P_ORG_ID=' || NVL(TO_CHAR(P_ORG_ID), 'ALL') ||
                        '，P_USER=' || NVL(P_USER, 'ALL') ||
@@ -8538,7 +8540,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             END LOOP;
             -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
             UPDATE CUX_PAYMENT_SCHEDULES CPS
-               SET CPS.INT_STATUS = G_PAY_STATUS_SUCCESS
+               SET CPS.INT_STATUS       = G_PAY_STATUS_SUCCESS,
+                   CPS.INT_MES          = NULL,
+                   CPS.LAST_UPDATE_DATE = SYSDATE
              WHERE 1 = 1
                AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                AND (P_LOCK_REQUEST_ID IS NULL OR
@@ -8555,16 +8559,51 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          EXCEPTION
             WHEN L_EXCEPTION THEN
                ROLLBACK;
+               X_RETURN_STATUS := 'E';
+               X_RETURN_MSG    := SUBSTRB('UPDATE_PAY_SCHEDULE2接口行失败，INTERFACE_ID=' ||
+                                          UPD_DATA.INTERFACE_ID || '，错误：' || L_MSG,
+                                          1,
+                                          2000);
                UPDATE CUX_PAYMENT_SCHEDULES CPS
                   SET CPS.INT_STATUS = G_PAY_STATUS_FAILED,
-                      CPS.INT_MES    = L_MSG
+                      CPS.INT_MES          = SUBSTRB(L_MSG, 1, 500),
+                      CPS.LAST_UPDATE_DATE = SYSDATE
+                 WHERE 1 = 1
+                   AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
+                   AND (P_LOCK_REQUEST_ID IS NULL OR
+                      (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                      CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+               COMMIT;
+               -- 1.10 无单号付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                                '条无单号付款计划' ||
+                                TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
+            WHEN OTHERS THEN
+               ROLLBACK;
+               L_MSG           := SUBSTRB('无单号付款计划处理异常，INTERFACE_ID=' ||
+                                         UPD_DATA.INTERFACE_ID ||
+                                         '，SQLCODE=' || SQLCODE ||
+                                         '，SQLERRM=' || SUBSTR(SQLERRM, 1, 300),
+                                         1,
+                                         500);
+               X_ERR_COUNT     := X_ERR_COUNT + 1;
+               X_RETURN_STATUS := 'E';
+               X_RETURN_MSG    := SUBSTRB(L_MSG || '，Backtrace=' ||
+                                          DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                          1,
+                                          2000);
+               UPDATE CUX_PAYMENT_SCHEDULES CPS
+                  SET CPS.INT_STATUS       = G_PAY_STATUS_FAILED,
+                      CPS.INT_MES          = L_MSG,
+                      CPS.LAST_UPDATE_DATE = SYSDATE
                 WHERE 1 = 1
                   AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
                   AND (P_LOCK_REQUEST_ID IS NULL OR
                       (CPS.OBJECT_VERSION_NUMBER = 2 AND
                       CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
                COMMIT;
-               -- 1.10 无单号付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
                LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
                                 '条无单号付款计划' ||
                                 TO_CHAR(UPD_DATA.INTERFACE_ID) ||
@@ -8616,6 +8655,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_LOCK_MSG      VARCHAR2(4000);
       L_LOCK_COUNT    NUMBER := 0;
       L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+      L_SUCCESS_CNT   NUMBER := 0;
+      L_FINAL_ERROR_CNT NUMBER := 0;
+      L_PENDING_CNT   NUMBER := 0;
    -- PROCESS_PAYMENT_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       RETCODE := '0';
@@ -8728,12 +8770,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                              P_INVOICE_NUM   => P_INVOICE_NUM,
                              P_USER          => P_USER,
                              P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
-         IF V_RETURN_STATUS = 'E' THEN
+         IF NVL(V_ERR_COUNT, 0) > 0 THEN
+            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
+         ELSIF V_RETURN_STATUS = 'E' THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
             ERRBUF      := V_RETURN_MSG;
             LOG_PAY_SCHEDULE(V_RETURN_MSG);
-         ELSIF V_ERR_COUNT > 0 THEN
-            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
          END IF;
       -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
       EXCEPTION
@@ -8757,12 +8799,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                              P_INVOICE_NUM   => P_INVOICE_NUM,
                              P_USER          => P_USER,
                              P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
-         IF V_RETURN_STATUS = 'E' THEN
+         IF NVL(V_ERR_COUNT, 0) > 0 THEN
+            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
+         ELSIF V_RETURN_STATUS = 'E' THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
             ERRBUF      := V_RETURN_MSG;
             LOG_PAY_SCHEDULE(V_RETURN_MSG);
-         ELSIF V_ERR_COUNT > 0 THEN
-            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
          END IF;
       -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
       EXCEPTION
@@ -8785,12 +8827,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                               P_ORG_ID        => L_ORG_ID,
                               P_USER          => P_USER,
                               P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
-         IF V_RETURN_STATUS = 'E' THEN
+         IF NVL(V_ERR_COUNT, 0) > 0 THEN
+            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
+         ELSIF V_RETURN_STATUS = 'E' THEN
             L_ERROR_CNT := L_ERROR_CNT + 1;
             ERRBUF      := V_RETURN_MSG;
             LOG_PAY_SCHEDULE(V_RETURN_MSG);
-         ELSIF V_ERR_COUNT > 0 THEN
-            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
          END IF;
       -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
       EXCEPTION
@@ -8805,13 +8847,64 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       END;
       LOG_PAY_SCHEDULE('--------------更新付款计划结束(无单据号)-------------');
 
-      -- 7. 汇总三段处理结果。任一阶段出现错误时整体返回错误，明细错误已回写 CUX_PAYMENT_SCHEDULES。
-      IF L_ERROR_CNT > 0 THEN
+      -- 7.1 三段逻辑结束后仍未生成最终状态的锁定行，统一转 ERROR，避免并发请求显示成功但明细停留在处理中。
+      UPDATE CUX_PAYMENT_SCHEDULES CPS
+         SET CPS.INT_STATUS       = G_PAY_STATUS_FAILED,
+             CPS.INT_MES          = SUBSTRB('付款计划处理结束时仍未生成结果，可能原因：发票/OU/供应商等条件未命中处理游标，请检查接口数据',
+                                            1,
+                                            500),
+             CPS.LAST_UPDATE_DATE = SYSDATE
+       WHERE CPS.OBJECT_VERSION_NUMBER = 2
+         AND CPS.REQUEST_ID = L_LOCK_REQUEST_ID
+         AND CPS.INT_STATUS NOT IN (G_PAY_STATUS_SUCCESS,
+                                    G_PAY_STATUS_FAILED,
+                                    G_PAY_STATUS_LEGACY_SUCCESS,
+                                    G_PAY_STATUS_LEGACY_FAILED);
+
+      L_PENDING_CNT := SQL%ROWCOUNT;
+      IF L_PENDING_CNT > 0 THEN
+         LOG_PAY_SCHEDULE('付款计划处理完成后存在未生成结果的锁定行，已回写失败，数量=' ||
+                          TO_CHAR(L_PENDING_CNT) ||
+                          '，LOCK_REQUEST_ID=' || TO_CHAR(L_LOCK_REQUEST_ID));
+         COMMIT;
+      END IF;
+
+      -- 7.2 按本请求锁定行的最终状态统计结果，避免按发票分组处理时错误数与接口行数不一致。
+      SELECT NVL(SUM(CASE
+                        WHEN CPS.INT_STATUS IN (G_PAY_STATUS_SUCCESS,
+                                                G_PAY_STATUS_LEGACY_SUCCESS) THEN
+                         1
+                        ELSE
+                         0
+                     END),
+                 0),
+             NVL(SUM(CASE
+                        WHEN CPS.INT_STATUS IN (G_PAY_STATUS_FAILED,
+                                                G_PAY_STATUS_LEGACY_FAILED) THEN
+                         1
+                        ELSE
+                         0
+                     END),
+                 0)
+        INTO L_SUCCESS_CNT,
+             L_FINAL_ERROR_CNT
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.OBJECT_VERSION_NUMBER = 2
+         AND CPS.REQUEST_ID = L_LOCK_REQUEST_ID;
+
+      -- 7.3 汇总三段处理结果。按并发请求规范区分全部成功、部分失败和全部失败，明细错误已回写 CUX_PAYMENT_SCHEDULES。
+      IF L_FINAL_ERROR_CNT > 0 AND L_SUCCESS_CNT > 0 THEN
+         RETCODE := '1';
+         ERRBUF  := 'HEC 付款计划处理完成，部分记录失败，成功=' ||
+                    TO_CHAR(L_SUCCESS_CNT) ||
+                    '，失败=' || TO_CHAR(L_FINAL_ERROR_CNT);
+      ELSIF L_FINAL_ERROR_CNT > 0 THEN
          RETCODE := '2';
-         ERRBUF  := NVL(ERRBUF, 'HEC 付款计划处理完成，存在失败记录，失败数=' || L_ERROR_CNT);
+         ERRBUF  := 'HEC 付款计划处理完成，全部记录失败，成功=0，失败=' ||
+                    TO_CHAR(L_FINAL_ERROR_CNT);
       ELSE
          RETCODE := '0';
-         ERRBUF  := 'HEC 付款计划处理完成';
+         ERRBUF  := 'HEC 付款计划处理完成，成功=' || TO_CHAR(L_SUCCESS_CNT) || '，失败=0';
       END IF;
 
       RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
