@@ -1,0 +1,32 @@
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+SET TIMING ON;
+SET LINESIZE 220;
+SET PAGESIZE 1000;
+WHENEVER SQLERROR EXIT SQL.SQLCODE;
+
+PROMPT ============================================================
+PROMPT 回滚 CUX_REIMB_INVOICE_H 头级防重唯一索引（SOURCE+ORG_ID+INVOICE_NUM）
+PROMPT 说明：删除函数唯一索引 CUX_REIMB_INVOICE_H_U1。
+PROMPT       注意：PL/SQL 包内的内存防重口径需配套回退由源码版本控制处理。
+PROMPT ============================================================
+
+DECLARE
+   L_COUNT NUMBER;
+BEGIN
+   -- 1. 索引存在才删除，避免重复执行报错
+   SELECT COUNT(1)
+     INTO L_COUNT
+     FROM ALL_INDEXES
+    WHERE OWNER = 'EMSTOERP'
+      AND INDEX_NAME = 'CUX_REIMB_INVOICE_H_U1';
+
+   IF L_COUNT > 0 THEN
+      EXECUTE IMMEDIATE 'DROP INDEX EMSTOERP.CUX_REIMB_INVOICE_H_U1';
+      DBMS_OUTPUT.PUT_LINE('已删除唯一索引：CUX_REIMB_INVOICE_H_U1');
+   ELSE
+      DBMS_OUTPUT.PUT_LINE('索引不存在，跳过：CUX_REIMB_INVOICE_H_U1');
+   END IF;
+END;
+/
+
+EXIT;

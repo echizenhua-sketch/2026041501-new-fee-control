@@ -2727,28 +2727,34 @@ END CUX_DOC_HEC_PCK;
                  L_API_NAME);
       END IF;
 
-      LOG_MSG('开始校验应付发票来源头ID幂等性，SOURCE=' ||
-              L_HEADER_REC.SOURCE || ', SOURCE_ID=' ||
-              L_HEADER_REC.SOURCE_ID, L_API_NAME);
-      -- 3.1 校验应付发票来源头 ID 幂等性，口径与唯一索引 SOURCE + SOURCE_ID 保持一致。
+      -- V1.5 2026-06-18 echizen_hua: 头级防重口径由 SOURCE + SOURCE_ID 调整为
+      --      SOURCE + ORG_ID + INVOICE_NUM，与新唯一索引保持一致。
+      LOG_MSG('开始校验应付发票头防重，SOURCE=' ||
+              L_HEADER_REC.SOURCE || ', ORG_ID=' ||
+              L_HEADER_REC.ORG_ID || ', INVOICE_NUM=' ||
+              L_HEADER_REC.INVOICE_NUM, L_API_NAME);
+      -- 3.1 校验应付发票头防重，口径与唯一索引 SOURCE + ORG_ID + INVOICE_NUM 保持一致：
+      --     同一来源、同一公司下发票号不允许重复接收。
       SELECT COUNT(1)
         INTO L_EXISTS
         FROM DUAL
        WHERE EXISTS (SELECT 1
                        FROM CUX_REIMB_INVOICE_H
                       WHERE SOURCE = L_HEADER_REC.SOURCE
-                        AND SOURCE_ID = L_HEADER_REC.SOURCE_ID);
+                        AND ORG_ID = L_HEADER_REC.ORG_ID
+                        AND INVOICE_NUM = L_HEADER_REC.INVOICE_NUM);
 
       IF L_EXISTS > 0 THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票来源头ID已存在，SOURCE=' ||
-                            L_HEADER_REC.SOURCE || '，SOURCE_ID=' ||
-                            L_HEADER_REC.SOURCE_ID || '，不允许重复接收;';
+         X_RETURN_MESG   := '发票已存在，SOURCE=' ||
+                            L_HEADER_REC.SOURCE || '，ORG_ID=' ||
+                            L_HEADER_REC.ORG_ID || '，INVOICE_NUM=' ||
+                            L_HEADER_REC.INVOICE_NUM || '，不允许重复接收;';
          LOG_MSG(X_RETURN_MESG, L_API_NAME);
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      -- 4.1 使用数据库唯一索引兜底并发场景下的 SOURCE + SOURCE_ID 重复写入。
+      -- 4.1 使用数据库唯一索引兜底并发场景下的 SOURCE + ORG_ID + INVOICE_NUM 重复写入。
       BEGIN
          INSERT INTO CUX_REIMB_INVOICE_H
             (INVOICE_INTERFACE_ID,
@@ -2895,9 +2901,10 @@ END CUX_DOC_HEC_PCK;
       EXCEPTION
          WHEN DUP_VAL_ON_INDEX THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MESG   := '发票来源头ID已存在，SOURCE=' ||
-                               L_HEADER_REC.SOURCE || '，SOURCE_ID=' ||
-                               L_HEADER_REC.SOURCE_ID || '，不允许重复接收;';
+            X_RETURN_MESG   := '发票已存在，SOURCE=' ||
+                               L_HEADER_REC.SOURCE || '，ORG_ID=' ||
+                               L_HEADER_REC.ORG_ID || '，INVOICE_NUM=' ||
+                               L_HEADER_REC.INVOICE_NUM || '，不允许重复接收;';
             LOG_MSG(X_RETURN_MESG, L_API_NAME);
             RAISE FND_API.G_EXC_ERROR;
       END;
