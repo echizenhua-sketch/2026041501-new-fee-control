@@ -51,6 +51,7 @@ END;
 PROMPT ===== 处理前核销中间表 =====
 SELECT INTERFACE_ID,
        ORG_ID COMPANY_CODE,
+       PROXY_USER,
        APPLY_NUM,
        PREPAY_NUM,
        EMS_CHECK_NUM,
@@ -70,7 +71,7 @@ SELECT INTERFACE_ID,
 PROMPT ===== 修正核销中间表为可重跑状态 =====
 BEGIN
    UPDATE EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY CPA
-      SET CPA.PROXY_USER            = 'HEC',
+      SET CPA.PROXY_USER            = 'N_HEC',
           CPA.VENDOR_ID             = 294192,
           CPA.VENDOR_SITE_ID        = 17478,
           CPA.CURRENCY_CODE         = 'CNY',
@@ -79,7 +80,7 @@ BEGIN
           CPA.AMOUNT                = 10,
           CPA.INT_STATUS            = 'NEW',
           CPA.INT_CODE              = NULL,
-          CPA.INT_MES               = '手工修正后模拟处理：释放旧请求241522046锁并补齐代理来源、供应商、币种',
+          CPA.INT_MES               = '手工修正后模拟处理：释放旧请求241522046锁并保留N_HEC代理来源、补齐供应商、币种',
           CPA.OBJECT_VERSION_NUMBER = 1,
           CPA.REQUEST_ID            = NULL,
           CPA.LAST_UPDATE_DATE      = SYSDATE,
@@ -112,6 +113,7 @@ END;
 PROMPT ===== 处理后核销中间表 =====
 SELECT INTERFACE_ID,
        ORG_ID COMPANY_CODE,
+       PROXY_USER,
        APPLY_NUM,
        PREPAY_NUM,
        EMS_CHECK_NUM,
