@@ -26,8 +26,10 @@ DECLARE
       ' CASE WHEN SOURCE = ''N_HEC'' THEN INVOICE_NUM END)';
    L_COUNT      NUMBER;
    L_DUP_CNT    NUMBER;
+   L_OLD_COLS   VARCHAR2(200);
 BEGIN
-   -- 1. 索引已存在则跳过，避免重复创建报错
+   -- 1. 旧 U1 索引为旧口径 (SOURCE, SOURCE_ID)，需先 DROP 再以新口径重建。
+   --    仅当现有 U1 为非函数列且列组合不是新口径时才 DROP，避免误删已重建的新索引。
    SELECT COUNT(1)
      INTO L_COUNT
      FROM ALL_INDEXES
@@ -35,8 +37,26 @@ BEGIN
       AND INDEX_NAME = L_INDEX_NAME;
 
    IF L_COUNT > 0 THEN
-      DBMS_OUTPUT.PUT_LINE('索引已存在，跳过：' || L_INDEX_NAME);
-      RETURN;
+      -- 取现有 U1 的列组合（函数索引列会显示为 SYS_NC 隐藏列名）
+      SELECT LISTAGG(COLUMN_NAME, ',') WITHIN GROUP(ORDER BY COLUMN_POSITION)
+        INTO L_OLD_COLS
+        FROM ALL_IND_COLUMNS
+       WHERE INDEX_OWNER = 'EMSTOERP'
+         AND INDEX_NAME = L_INDEX_NAME;
+
+      -- 新口径为函数索引，列名是 SYS_NC* 隐藏列；旧口径为明文 SOURCE,SOURCE_ID。
+      -- 若现有列组合是明文 SOURCE,SOURCE_ID（旧口径），则 DROP 重建。
+      IF L_OLD_COLS = 'SOURCE,SOURCE_ID' THEN
+         DBMS_OUTPUT.PUT_LINE('检测到旧口径唯一索引 ' || L_INDEX_NAME ||
+                              ' = (' || L_OLD_COLS || ')，准备 DROP 后以新口径重建。');
+         EXECUTE IMMEDIATE 'DROP INDEX EMSTOERP.' || L_INDEX_NAME;
+         DBMS_OUTPUT.PUT_LINE('已删除旧索引：' || L_INDEX_NAME);
+      ELSE
+         DBMS_OUTPUT.PUT_LINE('索引 ' || L_INDEX_NAME ||
+                              ' 已存在且非旧口径(当前列=' || L_OLD_COLS ||
+                              ')，视为已重建，跳过。');
+         RETURN;
+      END IF;
    END IF;
 
    -- 2. 预检 N_HEC 来源现有数据是否已存在 SOURCE+ORG_ID+INVOICE_NUM 重复，重复会导致建唯一索引失败

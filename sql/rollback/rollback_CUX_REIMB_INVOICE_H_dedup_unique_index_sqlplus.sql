@@ -6,8 +6,13 @@ WHENEVER SQLERROR EXIT SQL.SQLCODE;
 
 PROMPT ============================================================
 PROMPT 回滚 CUX_REIMB_INVOICE_H 头级防重唯一索引（SOURCE+ORG_ID+INVOICE_NUM）
-PROMPT 说明：删除函数唯一索引 CUX_REIMB_INVOICE_H_U1。
-PROMPT       注意：PL/SQL 包内的内存防重口径需配套回退由源码版本控制处理。
+PROMPT 说明：删除新口径函数唯一索引 CUX_REIMB_INVOICE_H_U1。
+PROMPT       注意：
+PROMPT       1. PL/SQL 包内的内存防重口径需配套回退由源码版本控制处理。
+PROMPT       2. 本脚本不会自动恢复旧口径索引 (SOURCE, SOURCE_ID)；
+PROMPT          如需恢复旧索引，请手动执行：
+PROMPT          CREATE UNIQUE INDEX EMSTOERP.CUX_REIMB_INVOICE_H_U1
+PROMPT            ON EMSTOERP.CUX_REIMB_INVOICE_H (SOURCE, SOURCE_ID);
 PROMPT ============================================================
 
 DECLARE
