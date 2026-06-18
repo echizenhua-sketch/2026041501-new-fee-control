@@ -5716,6 +5716,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_LOCK_REQUEST_ID NUMBER;
       L_EFFECTIVE_BATCH_NAME VARCHAR2(50);
       L_DEBUG_FLAG VARCHAR2(1);
+      L_SUCCESS_CNT NUMBER := 0;
+      L_FINAL_ERROR_CNT NUMBER := 0;
+      L_PENDING_CNT NUMBER := 0;
 
       -- 主处理只读取本请求已锁定、且公司编码能映射到 EBS OU 的发票头。
       -- H.ORG_ID 是 SHORT_CODE；HOU.ORGANIZATION_ID 才是 AP 接口和职责初始化需要的 ORG_ID。
@@ -5924,15 +5927,67 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '接口无满足条件的数据可供处理，或数据已被其他请求锁定', P_PACKAGE_NAME => G_PKG_NAME);
       END IF;
 
-      -- 6. 汇总本次请求成功/失败数量，单张失败时并发请求整体返回错误状态。
-      IF L_ERROR_CNT > 0 THEN
+      -- 6.1 主游标结束后仍停留在 NEW 的锁定行，统一转 ERROR，避免并发请求成功但明细仍显示处理中。
+      UPDATE CUX_REIMB_INVOICE_H H
+         SET H.INT_STATUS        = G_STATUS_ERROR,
+             H.INT_CODE          = 'NO_PROCESS_RESULT',
+             H.INT_MES           = SUBSTRB('应付发票处理结束时仍未生成结果，可能原因：OU/发票号/分组等条件未命中处理游标，请检查接口数据',
+                                           1,
+                                           500),
+             H.LAST_UPDATE_DATE  = SYSDATE,
+             H.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+             H.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+       WHERE H.OBJECT_VERSION_NUMBER = 2
+         AND H.REQUEST_ID = L_LOCK_REQUEST_ID
+         AND H.INT_STATUS = G_STATUS_NEW;
+
+      L_PENDING_CNT := SQL%ROWCOUNT;
+      IF L_PENDING_CNT > 0 THEN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票处理完成后存在未生成结果的锁定行，已回写失败，数量=' ||
+                  TO_CHAR(L_PENDING_CNT) ||
+                  '，LOCK_REQUEST_ID=' || TO_CHAR(L_LOCK_REQUEST_ID),
+                  P_MODULE => 'PROCESS_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.COMMIT_STATUS(P_MODULE => 'PROCESS_REIMB_INVOICE',
+                  P_REASON => '应付发票未完成锁定行回写失败');
+      END IF;
+
+      -- 6.2 按本请求锁定行的最终状态统计结果，避免只按过程变量判断导致部分成功场景返回码过重。
+      SELECT NVL(SUM(CASE
+                        WHEN H.INT_STATUS = G_STATUS_COMPLETE THEN
+                         1
+                        ELSE
+                         0
+                     END),
+                 0),
+             NVL(SUM(CASE
+                        WHEN H.INT_STATUS IN (G_STATUS_ERROR,
+                                              G_STATUS_IMPORT_SUCCESS,
+                                              G_STATUS_VALIDATE_FAILED) THEN
+                         1
+                        ELSE
+                         0
+                     END),
+                 0)
+        INTO L_SUCCESS_CNT,
+             L_FINAL_ERROR_CNT
+        FROM CUX_REIMB_INVOICE_H H
+       WHERE H.OBJECT_VERSION_NUMBER = 2
+         AND H.REQUEST_ID = L_LOCK_REQUEST_ID;
+
+      -- 6.3 汇总本次请求成功/失败数量，返回码按 0=成功、1=部分失败、2=全部失败或流程错误。
+      IF L_FINAL_ERROR_CNT > 0 AND L_SUCCESS_CNT > 0 THEN
+         RETCODE := '1';
+         ERRBUF  := 'HEC 应付发票处理完成，部分记录失败，成功=' ||
+                    TO_CHAR(L_SUCCESS_CNT) ||
+                    '，失败=' || TO_CHAR(L_FINAL_ERROR_CNT);
+      ELSIF L_FINAL_ERROR_CNT > 0 THEN
          RETCODE := '2';
-         ERRBUF  := 'HEC 应付发票处理完成，成功=' ||
-                    TO_CHAR(L_TOTAL_CNT - L_ERROR_CNT) ||
-                    '，失败=' || TO_CHAR(L_ERROR_CNT);
+         ERRBUF  := 'HEC 应付发票处理完成，全部记录失败，成功=0，失败=' ||
+                    TO_CHAR(L_FINAL_ERROR_CNT);
       ELSE
          RETCODE := '0';
-         ERRBUF  := 'HEC 应付发票处理完成，处理数=' || TO_CHAR(L_TOTAL_CNT);
+         ERRBUF  := 'HEC 应付发票处理完成，成功=' || TO_CHAR(L_SUCCESS_CNT) || '，失败=0';
       END IF;
 
       -- 7. 正常结束统一释放本请求剩余锁定记录，已处理完成的业务状态不在解锁方法中覆盖。
