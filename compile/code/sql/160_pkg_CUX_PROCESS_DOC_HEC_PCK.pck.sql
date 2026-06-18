@@ -23,7 +23,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Purpose     :   处理 HEC 应付发票中间表数据，生成并验证 AP 发票
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误
                         P_COMPANY_CODE                 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
                         P_BATCH_NAME                   AP 发票批名
                         P_GROUP_ID                     HEC 接收批/组标识
@@ -71,7 +71,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Purpose     :   处理 HEC 发票核销中间表数据，将 AP 标准发票与预付款发票核销
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误
                         P_COMPANY_CODE                 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
                         P_APPLY_NUM                    标准发票号码/APPLY_NUM，传入时只处理单张发票核销
    *    Update History
@@ -5686,7 +5686,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Purpose     :   处理 HEC 应付发票中间表数据，生成并验证 AP 发票
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误
                         P_COMPANY_CODE                 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
                         P_BATCH_NAME                   AP 发票批名
                         P_GROUP_ID                     HEC 接收批/组标识
