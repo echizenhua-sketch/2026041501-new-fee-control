@@ -14,7 +14,7 @@ PROMPT      避免 ORA-01452 建索引失败。
 PROMPT   3. 默认预览，不创建索引；确认后设置 P_EXECUTE_DDL=Y 执行。
 PROMPT ============================================================
 
-DEFINE P_EXECUTE_DDL = 'N'
+DEFINE P_EXECUTE_DDL = 'Y'
 
 DECLARE
    -- 索引名与表达式：仅 SOURCE='N_HEC' 的记录参与唯一约束，其余记录索引键为 NULL 不占用唯一性
