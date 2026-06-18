@@ -985,6 +985,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_HOLDS_COUNT           NUMBER := 0;
       L_APPROVAL_STATUS       VARCHAR2(50);
       L_FUNDS_RETURN_CODE     VARCHAR2(50);
+      L_APPLY_ERROR_CNT       NUMBER := 0;
       ERROR1_EXP EXCEPTION;
 
       -- 主游标读取当前标准发票号下的核销关系；带锁调用时只处理本请求 REQUEST_ID 锁定的数据。
@@ -1322,20 +1323,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           P_PREPAY_NUM  => V_PREPAY_INVOICE_NUM,
                                           P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
                                           P_DO_COMMIT => 'Y');
-               -- 6.2 验证失败需要返回错误码，让 PROCESS_PREPAY_APPLY 汇总时计入失败单据。
-               RETCODE := CASE
-                             WHEN V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
-                              '2'
-                             ELSE
-                              '0'
-                          END;
+               -- 6.2 验证失败需要累计错误数，避免同一 APPLY_NUM 后续成功记录覆盖失败返回码。
+               IF V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
+                  L_APPLY_ERROR_CNT := L_APPLY_ERROR_CNT + 1;
+                  RETCODE           := '2';
+               END IF;
                ERRBUF := V_ERROR_MSG;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
             END IF;
          EXCEPTION
             -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
             WHEN ERROR1_EXP THEN
-               RETCODE := '2';
+               L_APPLY_ERROR_CNT := L_APPLY_ERROR_CNT + 1;
+               RETCODE           := '2';
                ROLLBACK;
                UPDATE_PREPAY_APPLY_STATUS(P_INTERFACE_ID => R_INVOICE.INTERFACE_ID,
                                           P_RETURN_STA  => G_STATUS_ERROR,
@@ -1346,7 +1346,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                ERRBUF := V_ERROR_MSG;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
             WHEN OTHERS THEN
-               RETCODE      := '2';
+               L_APPLY_ERROR_CNT := L_APPLY_ERROR_CNT + 1;
+               RETCODE           := '2';
                V_ERROR_CODE := '1011';
                V_ERROR_MSG  := SUBSTRB(CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_ONE_PREPAY_APPLY',
                                                            P_BIZ_KEY    => 'APPLY_NUM=' || R_INVOICE.APPLY_NUM ||
@@ -1367,6 +1368,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
          END;
       END LOOP;
+
+      -- 7. 同一 APPLY_NUM 下可能包含多条核销关系；只要任一关系失败，整张标准发票返回错误。
+      IF L_APPLY_ERROR_CNT > 0 THEN
+         RETCODE := '2';
+      ELSE
+         RETCODE := '0';
+      END IF;
    END PROCESS_ONE_PREPAY_APPLY;
 
    /*===============================================================
@@ -1760,8 +1768,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
                                 P_RELEASE_MSG  => 'HEC 预付款核销流程结束，释放本请求锁定');
 
-      -- 6. 汇总请求结果；只要存在单张失败，整体返回错误，便于并发请求监控发现异常。
-      IF L_ERROR_CNT > 0 THEN
+      -- 6. 汇总请求结果：全部成功返回 0，部分失败返回 1，全部失败或流程级异常返回 2。
+      IF L_ERROR_CNT > 0 AND L_ERROR_CNT < L_TOTAL_CNT THEN
+         RETCODE := '1';
+         ERRBUF  := 'HEC 预付款核销处理完成，成功=' ||
+                    TO_CHAR(L_TOTAL_CNT - L_ERROR_CNT) ||
+                    '，失败=' || TO_CHAR(L_ERROR_CNT);
+      ELSIF L_ERROR_CNT > 0 THEN
          RETCODE := '2';
          ERRBUF  := 'HEC 预付款核销处理完成，成功=' ||
                     TO_CHAR(L_TOTAL_CNT - L_ERROR_CNT) ||
@@ -5046,15 +5059,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
               NVL(TO_CHAR(P_INTERFACE_ID), 'ALL') ||
               '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID, P_MODULE => 'RELEASE_PREPAY_APPLY_LOCK', P_PACKAGE_NAME => G_PKG_NAME);
 
-      -- 只释放当前请求 REQUEST_ID 锁定的记录；已处理成 COMPLETE/ERROR 的业务结果不被解锁信息覆盖。
+      -- 只释放当前请求 REQUEST_ID 锁定的记录；已处理成 COMPLETE/ERROR/VALIDATE_FAILED 的业务结果不被解锁信息覆盖。
       UPDATE CUX_ERP_PREPAY_NUM_APPLY A
          SET A.OBJECT_VERSION_NUMBER = 1,
              A.INT_MES               = CASE
-                                          WHEN A.INT_STATUS IN
-                                               (G_STATUS_COMPLETE, G_STATUS_ERROR) THEN
-                                           A.INT_MES
-                                          ELSE
-                                           SUBSTRB(P_RELEASE_MSG, 1, 1000)
+                                           WHEN A.INT_STATUS IN
+                                                (G_STATUS_COMPLETE, G_STATUS_ERROR, G_STATUS_VALIDATE_FAILED) THEN
+                                            A.INT_MES
+                                           ELSE
+                                            SUBSTRB(P_RELEASE_MSG, 1, 1000)
                                        END,
              A.LAST_UPDATE_DATE      = SYSDATE,
              A.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
