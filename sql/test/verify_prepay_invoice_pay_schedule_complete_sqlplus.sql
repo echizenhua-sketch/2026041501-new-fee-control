@@ -83,8 +83,8 @@ BEGIN
    UPDATE EMSTOERP.CUX_PAYMENT_SCHEDULES PS
       SET PS.INT_STATUS             = 'NEW',
           PS.INT_MES                = NULL,
-          PS.PAYMENT_RESULT_STATUS  = NULL,
-          PS.PAYMENT_RESULT_MESSAGE = NULL,
+          PS.PAYMENT_RESULT_STATUS  = 'KEEP_BY_CODEX',
+          PS.PAYMENT_RESULT_MESSAGE = 'CODEX验证: 付款结果状态应由付款回传流程维护',
           PS.OBJECT_VERSION_NUMBER  = 1,
           PS.REQUEST_ID             = NULL,
           PS.LAST_UPDATE_DATE       = SYSDATE
@@ -199,7 +199,8 @@ BEGIN
       AND PS.ORG_ID = H.ORG_ID
       AND PS.UPDATE_FLAG = 'N'
       AND PS.INT_STATUS = 'COMPLETED'
-      AND PS.PAYMENT_RESULT_STATUS = 'SUCCESS'
+      AND PS.PAYMENT_RESULT_STATUS = 'KEEP_BY_CODEX'
+      AND PS.PAYMENT_RESULT_MESSAGE = 'CODEX验证: 付款结果状态应由付款回传流程维护'
       AND PS.INT_MES LIKE '预付款发票已生成标准发票%';
 
    IF L_CNT <> 1 THEN

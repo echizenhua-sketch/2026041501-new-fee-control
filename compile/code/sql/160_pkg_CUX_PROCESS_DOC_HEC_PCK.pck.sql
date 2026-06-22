@@ -824,11 +824,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
               P_PACKAGE_NAME => G_PKG_NAME);
 
       -- 2. 按预付款申请编号和公司编码回写 UPDATE_FLAG=N 的付款计划接口行。
+      --    付款结果状态由付款结果回传流程维护，本步骤只维护付款计划接口处理状态。
       UPDATE CUX_PAYMENT_SCHEDULES CPS
          SET CPS.INT_STATUS             = G_PAY_STATUS_SUCCESS,
              CPS.INT_MES                = SUBSTRB(L_SUCCESS_MSG, 1, 500),
-             CPS.PAYMENT_RESULT_STATUS  = 'SUCCESS',
-             CPS.PAYMENT_RESULT_MESSAGE = SUBSTRB(L_SUCCESS_MSG, 1, 4000),
              CPS.OBJECT_VERSION_NUMBER  = 1,
              CPS.REQUEST_ID             = L_REQUEST_ID,
              CPS.LAST_UPDATE_DATE       = SYSDATE
