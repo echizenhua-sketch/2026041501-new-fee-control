@@ -795,6 +795,86 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    END UPDATE_PREPAY_INVOICE_STATUS;
 
    /*============================================================================
+   Procedure :  UPDATE_PREPAY_PAY_SCHEDULE_STATUS
+   Purpose   :  预付款发票生成并验证成功后，同步回写对应付款计划接口行完成状态。
+               V1.0 2026-06-22 echizen_hua: 按 CHECK_REQUEST_NUMBER 回写
+               CUX_PAYMENT_SCHEDULES，避免预付款发票已生成但付款计划接口表仍显示未处理。
+   ==============================================================================*/
+   PROCEDURE UPDATE_PREPAY_PAY_SCHEDULE_STATUS(X_RETURN_STATUS        OUT NOCOPY VARCHAR2,
+                                               X_MSG_DATA             OUT NOCOPY VARCHAR2,
+                                               P_CHECK_REQUEST_NUMBER IN VARCHAR2,
+                                               P_SHORT_CODE           IN NUMBER,
+                                               P_AP_INVOICE_ID        IN NUMBER,
+                                               P_LOCK_REQUEST_ID      IN NUMBER DEFAULT NULL) IS
+      L_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PREPAY_LOCK_REQUEST_ID);
+      L_ROW_COUNT  NUMBER := 0;
+      L_SUCCESS_MSG VARCHAR2(1000);
+   BEGIN
+      -- 1. 初始化返回值并记录入口参数，便于并发日志追踪付款计划接口行回写。
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_MSG_DATA      := NULL;
+      L_SUCCESS_MSG   := '预付款发票已生成标准发票，付款计划接口行同步完成，单据号=' ||
+                         P_CHECK_REQUEST_NUMBER || '，AP发票ID=' || P_AP_INVOICE_ID;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始回写预付款发票对应付款计划完成状态，CHECK_REQUEST_NUMBER=' ||
+              P_CHECK_REQUEST_NUMBER || '，SHORT_CODE=' || P_SHORT_CODE ||
+              '，AP_INVOICE_ID=' || P_AP_INVOICE_ID ||
+              '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'),
+              P_MODULE => 'UPDATE_PREPAY_PAY_SCHEDULE_STATUS',
+              P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 2. 按预付款申请编号和公司编码回写 UPDATE_FLAG=N 的付款计划接口行。
+      UPDATE CUX_PAYMENT_SCHEDULES CPS
+         SET CPS.INT_STATUS             = G_PAY_STATUS_SUCCESS,
+             CPS.INT_MES                = SUBSTRB(L_SUCCESS_MSG, 1, 500),
+             CPS.PAYMENT_RESULT_STATUS  = 'SUCCESS',
+             CPS.PAYMENT_RESULT_MESSAGE = SUBSTRB(L_SUCCESS_MSG, 1, 4000),
+             CPS.OBJECT_VERSION_NUMBER  = 1,
+             CPS.REQUEST_ID             = L_REQUEST_ID,
+             CPS.LAST_UPDATE_DATE       = SYSDATE
+       WHERE CPS.EXPENSE_DOC_NUM = P_CHECK_REQUEST_NUMBER
+         AND CPS.ORG_ID = P_SHORT_CODE
+         AND CPS.UPDATE_FLAG = 'N'
+         AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                G_PAY_STATUS_FAILED,
+                                G_PAY_STATUS_SUCCESS,
+                                G_PAY_STATUS_LEGACY_UNPROCESS,
+                                G_PAY_STATUS_LEGACY_FAILED,
+                                G_PAY_STATUS_LEGACY_SUCCESS);
+
+      L_ROW_COUNT := SQL%ROWCOUNT;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '预付款发票对应付款计划完成状态回写结束，CHECK_REQUEST_NUMBER=' ||
+              P_CHECK_REQUEST_NUMBER || '，影响行数=' || L_ROW_COUNT,
+              P_MODULE => 'UPDATE_PREPAY_PAY_SCHEDULE_STATUS',
+              P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 3. 前置校验已要求付款计划存在；成功后回写未命中时按业务错误返回，避免接口状态漏更新。
+      IF L_ROW_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := '预付款发票已生成但未回写到对应付款计划接口行，单据号=' ||
+                            P_CHECK_REQUEST_NUMBER || '，ORG_ID=' || P_SHORT_CODE ||
+                            '，UPDATE_FLAG=N';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA,
+                 P_MODULE => 'UPDATE_PREPAY_PAY_SCHEDULE_STATUS',
+                 P_PACKAGE_NAME => G_PKG_NAME);
+      END IF;
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 4. 回写异常转为业务错误，由外层保留预付款发票阶段状态并输出具体原因。
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := SUBSTRB('回写预付款发票对应付款计划完成状态异常，单据号=' ||
+                                    NVL(P_CHECK_REQUEST_NUMBER, 'NULL') ||
+                                    '，错误：' || SQLCODE || SQLERRM,
+                                    1,
+                                    1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA ||
+                 '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                 P_MODULE => 'UPDATE_PREPAY_PAY_SCHEDULE_STATUS',
+                 P_PACKAGE_NAME => G_PKG_NAME);
+   END UPDATE_PREPAY_PAY_SCHEDULE_STATUS;
+
+   /*============================================================================
    Procedure :  UPDATE_PREPAY_APPLY_STATUS
    Purpose   :  统一回写 HEC 发票核销处理中间表状态，状态范围为 NEW/COMPLETE/ERROR
                V1.1 2026-05-07 echizen_hua: 支持按当前锁请求 ID 防御性回写，避免并发场景误更新非本请求记录
@@ -2718,6 +2798,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             V_ERROR_MSG  := '预付款发票处理完成，付款申请编号=' ||
                             R_PREPAY_H.CHECK_REQUEST_NUMBER ||
                             '，AP发票ID=' || V_AP_INVOICE_ID;
+
+            -- 19.1 标准预付款发票生成并验证成功后，同步回写对应付款计划接口行完成状态。
+            UPDATE_PREPAY_PAY_SCHEDULE_STATUS(X_RETURN_STATUS        => X_RETURN_STATUS,
+                                              X_MSG_DATA             => X_RETURN_MSG,
+                                              P_CHECK_REQUEST_NUMBER => R_PREPAY_H.CHECK_REQUEST_NUMBER,
+                                              P_SHORT_CODE           => R_PREPAY_H.SHORT_CODE,
+                                              P_AP_INVOICE_ID        => V_AP_INVOICE_ID,
+                                              P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID);
+            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '1044';
+               V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
+               RAISE ERROR1_EXP;
+            END IF;
 
             UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => R_PREPAY_H.CHECK_REQUEST_ID,
                                          P_RETURN_STA       => G_STATUS_COMPLETE,
