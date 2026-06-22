@@ -1231,6 +1231,8 @@ END CUX_DATABASE_HEC_PKG_V2;
                        -- 10.1 公司编码必须落在 ALPHA_GL_COM 值集(1015871)内，过滤 10/20/30 等非法人账套经营组织
                     AND HOU.SHORT_CODE = FFV.FLEX_VALUE
                     AND FFV.FLEX_VALUE_SET_ID = 1015871
+                       -- 10.2 客户主数据仅同步有效状态，过滤停用客户
+                    AND HCA.STATUS = 'A'
                     AND (I_CUSTOMER_CODE IS NULL OR HCA.ACCOUNT_NUMBER = I_CUSTOMER_CODE)) BASE_DATA
           GROUP BY BASE_DATA.CODE,
                    BASE_DATA.NAME,
