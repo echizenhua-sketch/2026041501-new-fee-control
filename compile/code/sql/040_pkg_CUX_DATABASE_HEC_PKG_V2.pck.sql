@@ -1193,7 +1193,8 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
 
-      CURSOR CUR_CUSTOMER_INFO(I_CUSTOMER_CODE IN VARCHAR2) IS
+      CURSOR CUR_CUSTOMER_INFO(I_OPERATE_DATE  IN DATE,
+                               I_CUSTOMER_CODE IN VARCHAR2) IS
          SELECT 'customer' ITEM_TYPE,
                 BASE_DATA.CODE,
                 BASE_DATA.NAME,
@@ -1233,6 +1234,13 @@ END CUX_DATABASE_HEC_PKG_V2;
                     AND FFV.FLEX_VALUE_SET_ID = 1015871
                        -- 10.2 客户主数据仅同步有效状态，过滤停用客户
                     AND HCA.STATUS = 'A'
+                       -- 10.3 客户及关联地点、公司编码任一维护后进入增量同步
+                    AND (HCA.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                        HP.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                        HPS.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                        HCSU.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                        HCAS.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                        FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE)
                     AND (I_CUSTOMER_CODE IS NULL OR HCA.ACCOUNT_NUMBER = I_CUSTOMER_CODE)) BASE_DATA
           GROUP BY BASE_DATA.CODE,
                    BASE_DATA.NAME,
@@ -1292,7 +1300,7 @@ END CUX_DATABASE_HEC_PKG_V2;
 
       -- 13 写入JSON数组开始标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
-      OPEN CUR_CUSTOMER_INFO(L_CUSTOMER_CODE);
+      OPEN CUR_CUSTOMER_INFO(L_OPERATE_DATE, L_CUSTOMER_CODE);
 
       -- 14 循环处理业务数据
       LOOP
