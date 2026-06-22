@@ -2370,13 +2370,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                              I_PARTY_ID  IN NUMBER) IS
          SELECT DISTINCT IEBA.EXT_BANK_ACCOUNT_ID ACCOUNT_ID,
                          NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) BANK_ACCOUNT,
-                         CASE
-                            WHEN IEBA.BANK_ID IS NOT NULL OR IEBA.BRANCH_ID IS NOT NULL OR
-                                 IEB.BRANCH_NUMBER IS NOT NULL THEN
-                             'BANKCARD_ACCOUNT'
-                            ELSE
-                             'ALIPAY_LOGON_ID'
-                         END ACCOUNT_TYPE,
+                         'BANKCARD_ACCOUNT' ACCOUNT_TYPE,
                          NULL PRIMARY_FLAG,
                          NULL OWNER_NAME,
                          -- 1.1 供应商银行户名直接取银行账户名称，不再按银行/分行信息置空
