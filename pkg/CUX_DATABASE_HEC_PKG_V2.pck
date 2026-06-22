@@ -423,7 +423,7 @@ END CUX_DATABASE_HEC_PKG_V2;
    G_REQUEST_ID NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    G_DEFAULT_OPERATE_DATE CONSTANT DATE := DATE '1990-01-01';
    -- 系统上线日：供应商主信息有效日期需覆盖该日期才同步到费控
-   G_GO_LIVE_DATE         CONSTANT DATE := DATE '2026-05-22';
+   G_GO_LIVE_DATE         CONSTANT DATE := DATE '2026-06-22';
    G_FETCH_LIMIT          CONSTANT PLS_INTEGER := 200;
    --G_BUFFER_LIMIT         CONSTANT PLS_INTEGER := 28000;
    G_LOG_INTERVAL CONSTANT PLS_INTEGER := 200;
@@ -1233,7 +1233,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                     AND HOU.SHORT_CODE = FFV.FLEX_VALUE
                     AND FFV.FLEX_VALUE_SET_ID = 1015871
                        -- 10.2 客户主数据仅同步有效状态，过滤停用客户
-                    AND HCA.STATUS = 'A'
+                    --AND HCA.STATUS = 'A'
                        -- 10.3 客户及关联地点、公司编码任一维护后进入增量同步
                     AND (HCA.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
                         HP.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
