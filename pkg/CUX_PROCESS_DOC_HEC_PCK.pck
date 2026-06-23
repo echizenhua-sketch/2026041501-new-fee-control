@@ -1012,11 +1012,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 CPA.CHECK_REQUEST_ID,
                 CPA.CHECK_REQUEST_NUMBER
            FROM CUX_ERP_PREPAY_NUM_APPLY CPA
-         WHERE CPA.PROXY_USER IN (G_DOC_SOURCE, 'HEC')
-           AND EXISTS (SELECT 1
-                         FROM HR_OPERATING_UNITS HOU
-                        WHERE HOU.SHORT_CODE = CPA.ORG_ID
-                          AND HOU.ORGANIZATION_ID = P_ORG_ID)
+         WHERE ((CPA.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
+                EXISTS (SELECT 1
+                          FROM HR_OPERATING_UNITS HOU
+                         WHERE HOU.SHORT_CODE = CPA.ORG_ID
+                           AND HOU.ORGANIZATION_ID = P_ORG_ID))
+             OR (NVL(CPA.PROXY_USER, '#NULL#') NOT IN
+                (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
+                CPA.ORG_ID = P_ORG_ID))
             AND CPA.APPLY_NUM = P_INVOICE_NUM
             AND ((P_LOCK_REQUEST_ID IS NOT NULL AND
                  CPA.OBJECT_VERSION_NUMBER = 2 AND
@@ -1048,7 +1051,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             -- 单行处理保留原业务校验和 AP 标准核销 API 调用，不再用 INT_STATUS=PROCESSING 承担并发锁职责。
 
             -- 1. 员工报销来源如果核销中间表未带供应商，需反查原 HEC 发票员工编号并转换为 EBS 员工供应商。
-            IF R_INVOICE.PROXY_USER IN (G_DOC_SOURCE, 'HEC') AND L_VENDOR_ID IS NULL THEN
+            IF R_INVOICE.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE) AND L_VENDOR_ID IS NULL THEN
                BEGIN
                   SELECT RIH.VENDOR_NUM
                     INTO V_EMPLOYEE_NO
@@ -1618,7 +1621,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
            AND (P_COMPANY_CODE IS NULL OR
                CPA.ORG_ID = P_COMPANY_CODE)
            AND (CPA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
-           AND CPA.PROXY_USER = G_DOC_SOURCE
+           AND CPA.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE)
            AND CPA.OBJECT_VERSION_NUMBER = 2
            AND CPA.REQUEST_ID = L_LOCK_REQUEST_ID
           GROUP BY CPA.APPLY_NUM,
@@ -3151,6 +3154,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_SUCCESS_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配成功生成接口行的 HEC 行数
       L_SKIPPED_PO_LINE_MSG   VARCHAR2(4000); -- PO 跳过行摘要，便于日志和最终错误提示
       L_CURRENT_SKIP_MSG      VARCHAR2(1000); -- 当前 PO 跳过行原因
+      L_VALIDATE_WARNING_MSG  VARCHAR2(1000); -- AP 发票已生成但验证未通过时的提示，最终视同发票处理完成
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -3500,6 +3504,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          L_VENDOR_SITE_ID := R_INVOICES_H.VENDOR_SITE_ID;
          L_IF_BW          := NULL;
          V_AP_BATCH_ID    := NULL;
+         L_VALIDATE_WARNING_MSG := NULL;
 
          V_INVOICE_NUMBER := R_INVOICES_H.INVOICE_NUM;
          V_ERROR_MSG      := '开始处理 HEC 应付发票:' || R_INVOICES_H.INVOICE_NUM;
@@ -4725,7 +4730,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '发票验证成功.', P_PACKAGE_NAME => G_PKG_NAME);
          ELSE
             V_RETCODE    := G_STATUS_VALIDATE_FAILED;
-            -- 16.3 识别“头行金额不一致且暂挂”场景：发票已生成，但保留 VALIDATE_FAILED 阶段状态供后续人工处理。
+            -- 16.3 识别“头行金额不一致且暂挂”场景：发票已生成后验证未通过不再阻断后续付款计划。
             BEGIN
                SELECT NVL(AIA.INVOICE_AMOUNT, 0),
                       (SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
@@ -4774,15 +4779,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
                                '，HOLDS_COUNT=' || V_HOLDS_COUNT;
             END IF;
-            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
-                                  P_RETURN_STA           => G_STATUS_VALIDATE_FAILED,
-                                  P_RETURN_CODE          => V_ERROR_CODE,
-                                  P_RETURN_MES           => V_ERROR_MSG,
-                                  P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
-                                  P_DO_COMMIT            => 'Y');
-            RETCODE := '2';
-            ERRBUF  := V_ERROR_MSG;
-            RETURN;
+            -- 16.4 AP 发票已经生成时，验证失败只作为提示保留；继续创建付款计划，最终回写 COMPLETE 防止重复处理。
+            L_VALIDATE_WARNING_MSG := SUBSTRB('发票已生成但验证未通过，已视同发票处理完成；' ||
+                                              V_ERROR_MSG,
+                                              1,
+                                              1000);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => L_VALIDATE_WARNING_MSG,
+               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+               P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
           -- 17. HEC 报销发票需要生成付款计划，按来源 G_DOC_SOURCE 控制；其他来源按原逻辑不创建付款计划。
@@ -4857,8 +4862,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          -- 19. 当前发票全链路成功后回写 HEC 应付发票中间表 COMPLETE 状态。
          V_RETCODE    := G_STATUS_COMPLETE;
          V_ERROR_CODE := '0';
-         V_ERROR_MSG  := '发票处理完成，发票编号=' || R_INVOICES_H.INVOICE_NUM ||
-                         '，AP发票ID=' || V_AP_INVOICE_ID;
+         V_ERROR_MSG  := SUBSTRB('发票处理完成，发票编号=' || R_INVOICES_H.INVOICE_NUM ||
+                                 '，AP发票ID=' || V_AP_INVOICE_ID ||
+                                 CASE
+                                    WHEN L_VALIDATE_WARNING_MSG IS NOT NULL THEN
+                                     '；' || L_VALIDATE_WARNING_MSG
+                                    ELSE
+                                     NULL
+                                 END,
+                                 1,
+                                 1000);
 
          UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
                                P_RETURN_STA           => G_STATUS_COMPLETE,
@@ -4988,7 +5001,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
            AND (P_COMPANY_CODE IS NULL OR
                CPA.ORG_ID = P_COMPANY_CODE)
            AND (CPA.APPLY_NUM = P_APPLY_NUM OR P_APPLY_NUM IS NULL)
-           AND CPA.PROXY_USER = G_DOC_SOURCE
+           AND CPA.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE)
            AND ((NVL(P_ONLY_NEW, 'N') = 'Y' AND
                 CPA.INT_STATUS = G_STATUS_NEW)
               OR (NVL(P_ONLY_NEW, 'N') <> 'Y' AND
