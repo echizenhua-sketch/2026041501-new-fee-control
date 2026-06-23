@@ -4785,8 +4785,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             RETURN;
          END IF;
 
-          -- 17. HEC 报销发票需要生成付款计划，其他代理来源按原逻辑不创建付款计划。
-          IF R_INVOICES_H.PROXY_USER = G_FK_PROXY_CODE THEN
+          -- 17. HEC 报销发票需要生成付款计划，按来源 G_DOC_SOURCE 控制；其他来源按原逻辑不创建付款计划。
+          IF R_INVOICES_H.SOURCE = G_DOC_SOURCE THEN
              CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始创建付款计划', P_PACKAGE_NAME => G_PKG_NAME);
              /**
               * @Description
