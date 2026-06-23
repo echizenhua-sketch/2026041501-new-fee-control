@@ -4867,12 +4867,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          -- 18. 如果存在以当前发票号为 APPLY_NUM 的预付款核销申请，发票创建成功后自动触发核销。
          -- V1.1 2026-05-07 echizen_hua: 自动核销也统一使用 OBJECT_VERSION_NUMBER/REQUEST_ID 锁单，
          -- 避免应付发票请求与独立预付款核销请求并发时重复处理同一核销关系。
+         -- 18.1 应付发票重跑时允许重新锁定 ERROR/UNPROCESS/VALIDATE_FAILED/FAILED 等可重试核销关系。
          FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS => L_PREPAY_LOCK_STATUS,
                                   X_MSG_DATA      => L_PREPAY_LOCK_MSG,
                                   X_LOCK_COUNT    => L_PREPAY_LOCK_COUNT,
                                   P_COMPANY_CODE  => R_INVOICES_H.SHORT_CODE,
                                   P_APPLY_NUM     => V_INVOICE_NUMBER,
-                                  P_ONLY_NEW      => 'Y');
+                                  P_ONLY_NEW      => 'N');
 
          IF L_PREPAY_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
             APPEND_POST_PROCESS_MSG('发票核销锁定失败，请到ERP系统手工提交核销请求.发票编码：' ||
