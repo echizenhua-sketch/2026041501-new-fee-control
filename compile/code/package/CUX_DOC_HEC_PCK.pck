@@ -1971,11 +1971,11 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
-     V1.1      2026-05-19   echizen_hua       新增 PO_NUMBER/ITEM_CODE 组合校验：必须同时填或同时为空，
-                                              用于驱动处理包侧 PO 接收匹配路径
+     V1.1      2026-05-19   echizen_hua       新增 PO_NUMBER/ITEM_CODE 组合校验，用于驱动处理包侧 PO 接收匹配路径
      V1.2      2026-06-12   echizen_hua       新增 SEGMENT1~SEGMENT7 有效值和父值校验
-      V1.3      2026-06-15   echizen_hua       新增 PO_NUMBER 有值时采购订单头有效性校验
-      V1.4      2026-06-15   echizen_hua       新增 PO 供应商/地点与发票头供应商/地点一致性校验
+     V1.3      2026-06-15   echizen_hua       新增 PO_NUMBER 有值时采购订单头有效性校验
+     V1.4      2026-06-15   echizen_hua       新增 PO 供应商/地点与发票头供应商/地点一致性校验
+     V1.5      2026-06-23   echizen_hua       放开 PO_NUMBER 与 ITEM_CODE 同填限制，ITEM_CODE 为空时按 PO 号匹配
     ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      IN CUX_REIMB_INVOICE_L%ROWTYPE,
                                           P_LINE_INDEX    IN NUMBER,
@@ -2000,19 +2000,9 @@ END CUX_DOC_HEC_PCK;
       ADD_REQUIRED_MSG(P_LINE_REC.SEGMENT6, L_PREFIX || '.SEGMENT6', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_LINE_REC.SEGMENT7, L_PREFIX || '.SEGMENT7', X_RETURN_MESG);
 
-      -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
-      -- 1.1 PO_NUMBER 与 ITEM_CODE 必须同时填写或同时为空：
-      --     都填  → 处理包走 PO 接收匹配路径；
-      --     都不填 → 处理包走原费用报销路径；
-      --     只填一个 → 报错拦截，避免在处理包侧拿到不完整入参。
-      IF (P_LINE_REC.PO_NUMBER IS NULL) <> (P_LINE_REC.ITEM_CODE IS NULL) THEN
-         APPEND_RETURN_MSG(L_PREFIX ||
-                           '.PO_NUMBER 和 ITEM_CODE 必须同时填写或同时为空，当前 PO_NUMBER=' ||
-                           NVL(P_LINE_REC.PO_NUMBER, '<空>') ||
-                           '，ITEM_CODE=' ||
-                           NVL(P_LINE_REC.ITEM_CODE, '<空>') || ';',
-                           X_RETURN_MESG);
-      END IF;
+      -- 1.1 PO_NUMBER 与 ITEM_CODE 不再要求同时填写：
+      --     PO_NUMBER 有值时走 PO 接收匹配路径，ITEM_CODE 为空表示不限定物料；
+      --     PO_NUMBER 为空时不触发 PO 号前置校验，保持原费用报销接收路径。
 
       -- 1.2 PO_NUMBER 有值时，接收阶段前置校验 PO 头在当前公司下存在且有效，
       --     避免无效采购订单进入中间表后才在处理包 PO 接收匹配阶段失败。
