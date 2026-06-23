@@ -3155,6 +3155,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_SKIPPED_PO_LINE_MSG   VARCHAR2(4000); -- PO 跳过行摘要，便于日志和最终错误提示
       L_CURRENT_SKIP_MSG      VARCHAR2(1000); -- 当前 PO 跳过行原因
       L_VALIDATE_WARNING_MSG  VARCHAR2(1000); -- AP 发票已生成但验证未通过时的提示，最终视同发票处理完成
+      L_POST_PROCESS_MSG      VARCHAR2(2000); -- AP 发票生成后的验证、付款计划、核销提示，不影响发票接口完成状态
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -3272,7 +3273,40 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 L.ITEM_CODE,
                 L.MATCH_QUANTITY
            FROM CUX_REIMB_INVOICE_L L
-          WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
+         WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
+
+      /*===============================================================
+        Program Name:   APPEND_POST_PROCESS_MSG
+        Author      :   echizen_hua
+        Created     :   2026-06-23
+        Purpose     :   追加 AP 发票生成后的后置处理提示
+        Parameters  :
+                     in     P_MSG -- 后置验证、付款计划或核销处理提示
+        Return      :   无
+        Description :   标准 AP 发票生成成功后，应付发票接口状态保持 COMPLETE；
+                        后续验证、付款计划、核销的失败信息只追加到处理信息。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.0      2026-06-23   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE APPEND_POST_PROCESS_MSG(P_MSG IN VARCHAR2) IS
+      BEGIN
+         -- 1. AP 发票已生成后的后置流程提示统一追加到处理信息，不改变发票接口完成状态。
+         IF P_MSG IS NOT NULL THEN
+            L_POST_PROCESS_MSG := SUBSTRB(CASE
+                                             WHEN L_POST_PROCESS_MSG IS NULL THEN
+                                              P_MSG
+                                             ELSE
+                                              L_POST_PROCESS_MSG || '；' || P_MSG
+                                          END,
+                                          1,
+                                          2000);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => P_MSG,
+                                                 P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+         END IF;
+      END APPEND_POST_PROCESS_MSG;
 
       /**
        * @Description
@@ -3504,7 +3538,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          L_VENDOR_SITE_ID := R_INVOICES_H.VENDOR_SITE_ID;
          L_IF_BW          := NULL;
          V_AP_BATCH_ID    := NULL;
+         V_AP_INVOICE_ID  := NULL;
          L_VALIDATE_WARNING_MSG := NULL;
+         L_POST_PROCESS_MSG := NULL;
 
          V_INVOICE_NUMBER := R_INVOICES_H.INVOICE_NUM;
          V_ERROR_MSG      := '开始处理 HEC 应付发票:' || R_INVOICES_H.INVOICE_NUM;
@@ -3635,6 +3671,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             V_ERROR_MSG  := '应付发票已导入 AP，继续执行验证，AP发票ID=' || V_AP_INVOICE_ID;
             -- 执行当前业务步骤，后续根据返回结果继续处理。
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
+
+            -- 4.1 标准 AP 发票已存在即视为发票接口处理完成，后续验证、付款计划、核销仅追加处理信息。
+            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                                  P_RETURN_STA           => G_STATUS_COMPLETE,
+                                  P_RETURN_CODE          => '0',
+                                  P_RETURN_MES           => '发票处理完成，发票编号=' ||
+                                                            R_INVOICES_H.INVOICE_NUM ||
+                                                            '，AP发票ID=' ||
+                                                            V_AP_INVOICE_ID ||
+                                                            '；继续执行后续验证、付款计划和核销处理',
+                                  P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
+                                  P_DO_COMMIT            => 'Y');
 
             /**
              * @Description
@@ -4609,11 +4657,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                      P_ACTION_DESC => '应付发票导入回查成功后',
                                      X_CLEAR_COUNT => L_LINE_VARIANCE_CLEAR_COUNT);
 
-            -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
+            -- 14.3 标准 AP 发票生成成功即视为发票接口处理完成，后续验证、付款计划、核销仅追加处理信息。
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
-                                  P_RETURN_STA           => G_STATUS_IMPORT_SUCCESS,
-                                  P_RETURN_CODE          => 'IMPORT_SUCCESS',
-                                  P_RETURN_MES           => '应付发票已导入 AP，AP发票ID=' || V_AP_INVOICE_ID,
+                                  P_RETURN_STA           => G_STATUS_COMPLETE,
+                                  P_RETURN_CODE          => '0',
+                                  P_RETURN_MES           => '发票处理完成，发票编号=' ||
+                                                            R_INVOICES_H.INVOICE_NUM ||
+                                                            '，AP发票ID=' ||
+                                                            V_AP_INVOICE_ID ||
+                                                            '；继续执行后续验证、付款计划和核销处理',
                                   P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
                                   P_DO_COMMIT            => 'Y');
 
@@ -4780,14 +4832,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                '，HOLDS_COUNT=' || V_HOLDS_COUNT;
             END IF;
             -- 16.4 AP 发票已经生成时，验证失败只作为提示保留；继续创建付款计划，最终回写 COMPLETE 防止重复处理。
-            L_VALIDATE_WARNING_MSG := SUBSTRB('发票已生成但验证未通过，已视同发票处理完成；' ||
+            L_VALIDATE_WARNING_MSG := SUBSTRB('发票已生成但验证未通过；' ||
                                               V_ERROR_MSG,
                                               1,
                                               1000);
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-               P_MSG => L_VALIDATE_WARNING_MSG,
-               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-               P_PACKAGE_NAME => G_PKG_NAME);
+            APPEND_POST_PROCESS_MSG(L_VALIDATE_WARNING_MSG);
          END IF;
 
           -- 17. HEC 报销发票需要生成付款计划，按来源 G_DOC_SOURCE 控制；其他来源按原逻辑不创建付款计划。
@@ -4808,10 +4857,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                             P_ORG_ID        => R_INVOICES_H.ORG_ID,
                                             P_INVOICE_NUM   => R_INVOICES_H.INVOICE_NUM);
              IF X_RETURN_STATUS <> 'S' THEN
-                V_RETCODE    := G_STATUS_ERROR;
-                V_ERROR_CODE := '1036';
-               V_ERROR_MSG  := '创建付款计划失败';
-               RAISE ERROR1_EXP;
+               APPEND_POST_PROCESS_MSG('付款计划创建失败，请检查付款计划接口数据.发票编码：' ||
+                                       R_INVOICES_H.INVOICE_NUM ||
+                                       '，错误：' ||
+                                       NVL(X_RETURN_MSG, '未知错误'));
             END IF;
          END IF;
 
@@ -4826,14 +4875,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_ONLY_NEW      => 'Y');
 
          IF L_PREPAY_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-            V_RETCODE    := G_STATUS_ERROR;
-            V_ERROR_CODE := '1034';
-            V_ERROR_MSG  := '发票核销锁定失败，请到ERP系统手工提交核销请求.发票编码：' ||
-                            V_INVOICE_NUMBER || '，错误：' || L_PREPAY_LOCK_MSG;
-            RAISE ERROR1_EXP;
+            APPEND_POST_PROCESS_MSG('发票核销锁定失败，请到ERP系统手工提交核销请求.发票编码：' ||
+                                    V_INVOICE_NUMBER || '，错误：' ||
+                                    L_PREPAY_LOCK_MSG);
          END IF;
 
-         IF L_PREPAY_LOCK_COUNT > 0 THEN
+         IF L_PREPAY_LOCK_STATUS = FND_API.G_RET_STS_SUCCESS AND
+            L_PREPAY_LOCK_COUNT > 0 THEN
             BEGIN
                PROCESS_ONE_PREPAY_APPLY(RETCODE       => L_PREPAY_RETCODE,
                                         ERRBUF        => L_PREPAY_ERRBUF,
@@ -4847,15 +4895,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                WHEN OTHERS THEN
                   RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
                                             P_RELEASE_MSG  => '应付发票自动核销异常，释放本请求锁定');
-                  RAISE;
+                  L_PREPAY_RETCODE := '2';
+                  L_PREPAY_ERRBUF  := '应付发票自动核销异常：' || SQLCODE || SQLERRM;
             END;
 
             IF NVL(L_PREPAY_RETCODE, '0') <> '0' THEN
-               V_RETCODE    := G_STATUS_ERROR;
-               V_ERROR_CODE := '1034';
-               V_ERROR_MSG  := '发票核销处理失败，请到ERP系统手工提交核销请求.发票编码：' ||
-                               V_INVOICE_NUMBER || '，错误：' || L_PREPAY_ERRBUF;
-               RAISE ERROR1_EXP;
+               APPEND_POST_PROCESS_MSG('发票核销处理失败，请到ERP系统手工提交核销请求.发票编码：' ||
+                                       V_INVOICE_NUMBER || '，错误：' ||
+                                       L_PREPAY_ERRBUF);
             END IF;
          END IF;
 
@@ -4865,8 +4912,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          V_ERROR_MSG  := SUBSTRB('发票处理完成，发票编号=' || R_INVOICES_H.INVOICE_NUM ||
                                  '，AP发票ID=' || V_AP_INVOICE_ID ||
                                  CASE
-                                    WHEN L_VALIDATE_WARNING_MSG IS NOT NULL THEN
-                                     '；' || L_VALIDATE_WARNING_MSG
+                                    WHEN L_POST_PROCESS_MSG IS NOT NULL THEN
+                                     '；后续处理提示：' || L_POST_PROCESS_MSG
                                     ELSE
                                      NULL
                                  END,
@@ -4885,27 +4932,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       END LOOP;
    EXCEPTION
       WHEN ERROR1_EXP THEN
-         -- 20. 业务校验或标准 API 返回错误时，回滚当前发票接口写入并回写 ERROR 状态。
+         -- 20. 业务校验或标准 API 返回错误时，AP 发票已生成则仍回写 COMPLETE，只把错误记录到处理信息。
          ROLLBACK;
-         RETCODE := '2';
          ERRBUF  := V_ERROR_MSG;
-         -- 已导入后的验证失败不回落 ERROR，保留阶段状态便于下次继续验证。
-         UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
-                               P_RETURN_STA           => CASE
-                                                             WHEN V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
-                                                              G_STATUS_VALIDATE_FAILED
-                                                             WHEN V_RETCODE = G_STATUS_IMPORT_SUCCESS OR
-                                                                  V_AP_INVOICE_ID IS NOT NULL THEN
-                                                              G_STATUS_IMPORT_SUCCESS
-                                                             ELSE
-                                                              G_STATUS_ERROR
-                                                          END,
-                               P_RETURN_CODE          => V_ERROR_CODE,
-                               P_RETURN_MES           => V_ERROR_MSG,
-                               P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
-                               P_DO_COMMIT            => 'Y');
+         IF V_AP_INVOICE_ID IS NOT NULL THEN
+            RETCODE := '0';
+            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+                                  P_RETURN_STA           => G_STATUS_COMPLETE,
+                                  P_RETURN_CODE          => NVL(V_ERROR_CODE, '0'),
+                                  P_RETURN_MES           => SUBSTRB('发票处理完成，AP发票ID=' ||
+                                                                    V_AP_INVOICE_ID ||
+                                                                    '；后续处理提示：' ||
+                                                                    V_ERROR_MSG,
+                                                                    1,
+                                                                    1000),
+                                  P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
+                                  P_DO_COMMIT            => 'Y');
+         ELSE
+            RETCODE := '2';
+            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+                                  P_RETURN_STA           => G_STATUS_ERROR,
+                                  P_RETURN_CODE          => V_ERROR_CODE,
+                                  P_RETURN_MES           => V_ERROR_MSG,
+                                  P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
+                                  P_DO_COMMIT            => 'Y');
+         END IF;
       WHEN OTHERS THEN
-         -- 21. 未预期异常统一回滚并回写 ERROR，错误信息保留模块、业务键、请求 ID 和调用栈。
+         -- 21. 未预期异常统一回滚；AP 发票已生成则仍回写 COMPLETE，避免已生成标准发票反复重跑。
          ROLLBACK;
          V_ERROR_CODE := '1025';
          V_ERROR_MSG  := SUBSTRB(CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_ONE_REIMB_INVOICE',
@@ -4914,22 +4967,29 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                      P_EXTRA_MSG  => '生成应付发票失败'),
                                  1,
                                  1000);
-         RETCODE      := '2';
          ERRBUF       := V_ERROR_MSG;
-         UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
-                               P_RETURN_STA           => CASE
-                                                             WHEN V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
-                                                              G_STATUS_VALIDATE_FAILED
-                                                             WHEN V_RETCODE = G_STATUS_IMPORT_SUCCESS OR
-                                                                  V_AP_INVOICE_ID IS NOT NULL THEN
-                                                              G_STATUS_IMPORT_SUCCESS
-                                                             ELSE
-                                                              G_STATUS_ERROR
-                                                          END,
-                               P_RETURN_CODE          => V_ERROR_CODE,
-                               P_RETURN_MES           => V_ERROR_MSG,
-                               P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
-                               P_DO_COMMIT            => 'Y');
+         IF V_AP_INVOICE_ID IS NOT NULL THEN
+            RETCODE := '0';
+            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+                                  P_RETURN_STA           => G_STATUS_COMPLETE,
+                                  P_RETURN_CODE          => V_ERROR_CODE,
+                                  P_RETURN_MES           => SUBSTRB('发票处理完成，AP发票ID=' ||
+                                                                    V_AP_INVOICE_ID ||
+                                                                    '；后续处理提示：' ||
+                                                                    V_ERROR_MSG,
+                                                                    1,
+                                                                    1000),
+                                  P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
+                                  P_DO_COMMIT            => 'Y');
+         ELSE
+            RETCODE := '2';
+            UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+                                  P_RETURN_STA           => G_STATUS_ERROR,
+                                  P_RETURN_CODE          => V_ERROR_CODE,
+                                  P_RETURN_MES           => V_ERROR_MSG,
+                                  P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
+                                  P_DO_COMMIT            => 'Y');
+         END IF;
    END PROCESS_ONE_REIMB_INVOICE;
 
    /*============================================================================
