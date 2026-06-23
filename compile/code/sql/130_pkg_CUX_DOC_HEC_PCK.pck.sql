@@ -2474,6 +2474,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-12   echizen_hua       增加接收期间、采购订单号和物料编码落库
+     V1.2      2026-06-23   echizen_hua       接收期间内新增 PO 匹配行重复与混合行前置校验
    ===============================================================*/
    PROCEDURE SAVE_REIMB_INVOICE_DOC(P_REQUEST_DATA  IN CLOB,
                                     X_SOURCE_NUM    OUT VARCHAR2,
@@ -2488,6 +2489,8 @@ END CUX_DOC_HEC_PCK;
       L_LINE_NO_MAP   T_INDEX_MAP;
       L_SEEN_LINE_MAP T_VARCHAR_FLAG_MAP;
       L_SEEN_SRC_MAP  T_VARCHAR_FLAG_MAP;
+      L_SEEN_PO_ITEM_MAP   T_VARCHAR_FLAG_MAP;
+      L_SEEN_PO_NUMBER_MAP T_VARCHAR_FLAG_MAP;
       L_LINE_JSON     JSON;
       L_LINE_COUNT    NUMBER := 0;
       L_LINE_MSG      VARCHAR2(4000);
@@ -2496,6 +2499,8 @@ END CUX_DOC_HEC_PCK;
       L_LINE_AMOUNT_TOTAL    NUMBER   := 0;
       L_LINE_HAS_NULL_AMOUNT BOOLEAN  := FALSE;
       L_DUP_KEY       VARCHAR2(500);
+      L_PO_ITEM_KEY   VARCHAR2(500);
+      L_PO_NUMBER_KEY VARCHAR2(500);
       L_HAS_LINE_ERROR BOOLEAN;
       L_BULK_IDX      PLS_INTEGER;
       L_BULK_ERR      PLS_INTEGER;
@@ -2662,6 +2667,94 @@ END CUX_DOC_HEC_PCK;
             RAISE FND_API.G_EXC_ERROR;
          END IF;
       END;
+
+      -- 3.0.1.1 接收期间 PO 匹配行防重复：
+      --         1）PO_NUMBER + ITEM_CODE 均有值时，同一组合不允许重复；
+      --         2）只有 PO_NUMBER 有值时，PO_NUMBER 不允许重复；
+      --         3）两种 PO 匹配方式混合时，按 PO_NUMBER 不重复校验；
+      --         4）PO_NUMBER 和 ITEM_CODE 均为空的接收范围行，不允许与 PO 匹配行混合。
+      IF L_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
+         AND L_HEADER_REC.RECEIVE_END_DATE IS NOT NULL THEN
+         DECLARE
+            L_HAS_FULL_PO_ITEM_LINE BOOLEAN := FALSE;
+            L_HAS_PO_ONLY_LINE      BOOLEAN := FALSE;
+            L_HAS_BLANK_PO_LINE     BOOLEAN := FALSE;
+         BEGIN
+            L_SEEN_PO_ITEM_MAP.DELETE;
+            L_SEEN_PO_NUMBER_MAP.DELETE;
+
+            -- 3.0.1.1.1 首轮按各自模式校验重复，并识别本批行的 PO 匹配模式。
+            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+               IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL
+                  AND L_LINE_TBL(I).ITEM_CODE IS NOT NULL THEN
+                  L_HAS_FULL_PO_ITEM_LINE := TRUE;
+                  L_PO_ITEM_KEY := L_LINE_TBL(I).PO_NUMBER || '|' ||
+                                   L_LINE_TBL(I).ITEM_CODE;
+
+                  IF L_SEEN_PO_ITEM_MAP.EXISTS(L_PO_ITEM_KEY) THEN
+                     X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+                     X_RETURN_MESG   := '同一张发票接收期间内 PO_NUMBER+ITEM_CODE重复，' ||
+                                        'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                        '，ITEM_CODE=' || L_LINE_TBL(I).ITEM_CODE ||
+                                        '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
+                     LOG_MSG(X_RETURN_MESG, L_API_NAME);
+                     RAISE FND_API.G_EXC_ERROR;
+                  END IF;
+
+                  L_SEEN_PO_ITEM_MAP(L_PO_ITEM_KEY) := 'Y';
+               ELSIF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
+                  L_HAS_PO_ONLY_LINE := TRUE;
+                  L_PO_NUMBER_KEY := L_LINE_TBL(I).PO_NUMBER;
+
+                  IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
+                     X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+                     X_RETURN_MESG   := '同一张发票接收期间内 PO_NUMBER重复，' ||
+                                        'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                        '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
+                     LOG_MSG(X_RETURN_MESG, L_API_NAME);
+                     RAISE FND_API.G_EXC_ERROR;
+                  END IF;
+
+                  L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
+               ELSIF L_LINE_TBL(I).PO_NUMBER IS NULL
+                     AND L_LINE_TBL(I).ITEM_CODE IS NULL THEN
+                  L_HAS_BLANK_PO_LINE := TRUE;
+               END IF;
+            END LOOP;
+
+            -- 3.0.1.1.2 接收期间内，不允许全空接收范围行与明确 PO 匹配行混合。
+            IF L_HAS_BLANK_PO_LINE
+               AND (L_HAS_FULL_PO_ITEM_LINE OR L_HAS_PO_ONLY_LINE) THEN
+               X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+               X_RETURN_MESG   := '同一张发票接收期间内不允许同时存在PO匹配行和无PO无物料行，' ||
+                                  '请检查 PO_NUMBER、ITEM_CODE;';
+               LOG_MSG(X_RETURN_MESG, L_API_NAME);
+               RAISE FND_API.G_EXC_ERROR;
+            END IF;
+
+            -- 3.0.1.1.3 PO+物料匹配与仅 PO 匹配混合时，统一按 PO_NUMBER 不重复校验。
+            IF L_HAS_FULL_PO_ITEM_LINE AND L_HAS_PO_ONLY_LINE THEN
+               L_SEEN_PO_NUMBER_MAP.DELETE;
+
+               FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+                  IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
+                     L_PO_NUMBER_KEY := L_LINE_TBL(I).PO_NUMBER;
+
+                     IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
+                        X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+                        X_RETURN_MESG   := '同一张发票接收期间内 PO 匹配方式混合时 PO_NUMBER重复，' ||
+                                           'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                           '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
+                        LOG_MSG(X_RETURN_MESG, L_API_NAME);
+                        RAISE FND_API.G_EXC_ERROR;
+                     END IF;
+
+                     L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
+                  END IF;
+               END LOOP;
+            END IF;
+         END;
+      END IF;
 
       -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
       -- 3.0 行存在 PO 匹配（PO_NUMBER 不为空）时，
