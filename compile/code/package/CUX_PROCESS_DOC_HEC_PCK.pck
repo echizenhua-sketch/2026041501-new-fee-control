@@ -9297,7 +9297,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                              ELSE
                               '0'
                          END ORDER_TYPE,
-                         TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD HH24:MI:SS') PAYMENT_TIME
+                         -- 1.1 付款确认回传使用付款凭证日期当天截止时间，避免 DATE 零点早于费控单据提交时间。
+                         TO_CHAR(MAX(AC.CHECK_DATE), 'YYYY-MM-DD') || ' 23:59:59' PAYMENT_TIME
                    FROM AP_INVOICES_ALL AI,
                         AP_PAYMENT_SCHEDULES_ALL APS,
                         AP_INVOICE_PAYMENTS_ALL AIP,
