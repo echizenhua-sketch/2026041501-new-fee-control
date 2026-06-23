@@ -31,6 +31,10 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    G_PAY_STATUS_LEGACY_UNPROCESS CONSTANT VARCHAR2(30) := 'UNPROCESS';
    G_PAY_STATUS_LEGACY_SUCCESS   CONSTANT VARCHAR2(30) := 'SUCCESS';
    G_PAY_STATUS_LEGACY_FAILED    CONSTANT VARCHAR2(30) := 'FAILED';
+   G_RCV_MATCH_STATUS_NEW        CONSTANT VARCHAR2(30) := 'NEW';
+   G_RCV_MATCH_STATUS_COMPLETED  CONSTANT VARCHAR2(30) := 'COMPLETED';
+   G_RCV_MATCH_STATUS_ERROR      CONSTANT VARCHAR2(30) := 'ERROR';
+   G_RCV_MATCH_TIMEOUT_HOURS     CONSTANT NUMBER := 2;
 
    /*===============================================================
    *    Program Name:   LOG_MSG
@@ -152,6 +156,114 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
      ===============================================================*/
    FUNCTION GET_ORG_ID(P_COMPANY_CODE IN NUMBER,
                        P_PROXY_USER   IN VARCHAR2 DEFAULT NULL) RETURN NUMBER;
+
+   /*===============================================================
+   *    Program Name:   RESERVE_PO_RCV_MATCH_QTY
+   *    Author      :   echizen_hua
+   *    Created     :   2026-06-24
+   *    Purpose     :   按 PO 接收事务预占 HEC 应付发票数量匹配额度。
+   *    Parameters  :
+                        in     P_REQUEST_ID            -- 当前处理请求 ID
+                        in     P_INVOICE_INTERFACE_ID  -- HEC 应付发票接口头 ID
+                        in     P_INVOICE_LINE_ID       -- HEC 应付发票接口行 ID
+                        in     P_INVOICE_NUM           -- 发票号码
+                        in     P_SOURCE_ID             -- 来源系统头 ID
+                        in     P_SOURCE_LINE_ID        -- 来源系统行 ID
+                        in     P_RCV_TRANSACTION_ID    -- PO 接收事务 ID
+                        in     P_PO_HEADER_ID          -- PO 头 ID
+                        in     P_PO_LINE_ID            -- PO 行 ID
+                        in     P_PO_LINE_LOCATION_ID   -- PO 发运行 ID
+                        in     P_PO_DISTRIBUTION_ID    -- PO 分配 ID
+                        in     P_ORG_ID                -- 业务实体 ID
+                        in     P_VENDOR_ID             -- 供应商 ID
+                        in     P_MATCHING_BASIS        -- 匹配方式，仅处理 QUANTITY
+                        in     P_ERP_AVAILABLE_QTY     -- EBS 标准 API 返回可开票数量
+                        in     P_EXPECT_MATCH_QTY      -- 当前业务期望匹配数量
+                        in     P_UNIT_PRICE            -- 单价
+                        out    X_MATCH_QTY_ID          -- 本次预占记录 ID
+                        out    X_AVAILABLE_QTY         -- 扣减预占表后的可匹配数量
+                        out    X_RESERVED_QTY          -- 本次实际预占数量
+                        out    X_RETURN_STATUS         -- 返回状态
+                        out    X_RETURN_MSG            -- 返回消息
+   *    Return      :   无
+   *    Description :   自治事务中按 RCV_TRANSACTION_ID 串行计算
+   *                    EBS 可开票数量 - NEW/COMPLETED 已占用数量；
+   *                    有可用数量时写入 NEW 预占记录。
+   *    Update History
+   *    Version    Date         Name             Description
+   *    --------  ----------   ---------------   --------------------
+   *    V1.0      2026-06-24   echizen_hua       Creation
+     ===============================================================*/
+   PROCEDURE RESERVE_PO_RCV_MATCH_QTY(P_REQUEST_ID           IN NUMBER,
+                                      P_INVOICE_INTERFACE_ID IN NUMBER,
+                                      P_INVOICE_LINE_ID      IN NUMBER,
+                                      P_INVOICE_NUM          IN VARCHAR2,
+                                      P_SOURCE_ID            IN VARCHAR2,
+                                      P_SOURCE_LINE_ID       IN VARCHAR2,
+                                      P_RCV_TRANSACTION_ID   IN NUMBER,
+                                      P_PO_HEADER_ID         IN NUMBER,
+                                      P_PO_LINE_ID           IN NUMBER,
+                                      P_PO_LINE_LOCATION_ID  IN NUMBER,
+                                      P_PO_DISTRIBUTION_ID   IN NUMBER,
+                                      P_ORG_ID               IN NUMBER,
+                                      P_VENDOR_ID            IN NUMBER,
+                                      P_MATCHING_BASIS       IN VARCHAR2,
+                                      P_ERP_AVAILABLE_QTY    IN NUMBER,
+                                      P_EXPECT_MATCH_QTY     IN NUMBER,
+                                      P_UNIT_PRICE           IN NUMBER,
+                                      X_MATCH_QTY_ID         OUT NUMBER,
+                                      X_AVAILABLE_QTY        OUT NUMBER,
+                                      X_RESERVED_QTY         OUT NUMBER,
+                                      X_RETURN_STATUS        OUT VARCHAR2,
+                                      X_RETURN_MSG           OUT VARCHAR2);
+
+   /*===============================================================
+   *    Program Name:   COMPLETE_PO_RCV_MATCH_QTY
+   *    Author      :   echizen_hua
+   *    Created     :   2026-06-24
+   *    Purpose     :   AP 标准发票生成成功后确认 PO 接收数量预占。
+   *    Parameters  :
+                        in     P_INVOICE_INTERFACE_ID  -- HEC 应付发票接口头 ID
+                        in     P_REQUEST_ID            -- 当前处理请求 ID
+                        out    X_RETURN_STATUS         -- 返回状态
+                        out    X_RETURN_MSG            -- 返回消息
+   *    Return      :   无
+   *    Description :   自治事务将当前发票仍处于 NEW 的预占记录更新为 COMPLETED；
+   *                    发票已生成但验证失败也调用本方法，避免重复占用同一接收数量。
+   *    Update History
+   *    Version    Date         Name             Description
+   *    --------  ----------   ---------------   --------------------
+   *    V1.0      2026-06-24   echizen_hua       Creation
+     ===============================================================*/
+   PROCEDURE COMPLETE_PO_RCV_MATCH_QTY(P_INVOICE_INTERFACE_ID IN NUMBER,
+                                       P_REQUEST_ID           IN NUMBER,
+                                       X_RETURN_STATUS        OUT VARCHAR2,
+                                       X_RETURN_MSG           OUT VARCHAR2);
+
+   /*===============================================================
+   *    Program Name:   ERROR_PO_RCV_MATCH_QTY
+   *    Author      :   echizen_hua
+   *    Created     :   2026-06-24
+   *    Purpose     :   AP 标准发票未生成时释放 PO 接收数量预占。
+   *    Parameters  :
+                        in     P_INVOICE_INTERFACE_ID  -- HEC 应付发票接口头 ID
+                        in     P_REQUEST_ID            -- 当前处理请求 ID
+                        in     P_ERROR_MSG             -- 失败原因
+                        out    X_RETURN_STATUS         -- 返回状态
+                        out    X_RETURN_MSG            -- 返回消息
+   *    Return      :   无
+   *    Description :   自治事务将当前发票仍处于 NEW 的预占记录更新为 ERROR，
+   *                    ERROR 记录不再参与后续可匹配数量扣减。
+   *    Update History
+   *    Version    Date         Name             Description
+   *    --------  ----------   ---------------   --------------------
+   *    V1.0      2026-06-24   echizen_hua       Creation
+     ===============================================================*/
+   PROCEDURE ERROR_PO_RCV_MATCH_QTY(P_INVOICE_INTERFACE_ID IN NUMBER,
+                                    P_REQUEST_ID           IN NUMBER,
+                                    P_ERROR_MSG            IN VARCHAR2,
+                                    X_RETURN_STATUS        OUT VARCHAR2,
+                                    X_RETURN_MSG           OUT VARCHAR2);
 
 END CUX_PROCESS_DOC_HEC_UTIL_PKG;
 /
@@ -362,6 +474,345 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
 
       RETURN L_ORG_ID;
    END GET_ORG_ID;
+
+   /*===============================================================
+   *    Program Name:   CLEAN_STALE_PO_RCV_MATCH_QTY
+   *    Author      :   echizen_hua
+   *    Created     :   2026-06-24
+   *    Purpose     :   清理超时且请求不再运行的 PO 接收数量 NEW 预占。
+   *    Parameters  :
+                        in     P_RCV_TRANSACTION_ID    -- PO 接收事务 ID，为空时清理全部
+                        out    X_RELEASE_COUNT         -- 本次释放记录数
+   *    Return      :   无
+   *    Description :   供 RESERVE_PO_RCV_MATCH_QTY 在同一自治事务中调用，
+   *                    将超过 G_RCV_MATCH_TIMEOUT_HOURS 且并发请求不在等待/运行的 NEW 记录改为 ERROR。
+   *    Update History
+   *    Version    Date         Name             Description
+   *    --------  ----------   ---------------   --------------------
+   *    V1.0      2026-06-24   echizen_hua       Creation
+     ===============================================================*/
+   PROCEDURE CLEAN_STALE_PO_RCV_MATCH_QTY(P_RCV_TRANSACTION_ID IN NUMBER,
+                                          X_RELEASE_COUNT      OUT NUMBER) IS
+   BEGIN
+      -- 1. 释放超过 2 小时且请求已不在运行/等待状态的 NEW 预占记录，避免异常中断长期占用接收数量。
+      X_RELEASE_COUNT := 0;
+
+      UPDATE CUX_HEC_PO_RCV_MATCH_QTY Q
+         SET Q.STATUS            = G_RCV_MATCH_STATUS_ERROR,
+             Q.ERROR_MSG         = SUBSTRB('NEW 预占超过 ' ||
+                                           G_RCV_MATCH_TIMEOUT_HOURS ||
+                                           ' 小时且请求未运行，自动释放预占数量',
+                                           1,
+                                           1000),
+             Q.LAST_UPDATE_DATE  = SYSDATE,
+             Q.LAST_UPDATED_BY   = NVL(FND_GLOBAL.USER_ID, -1),
+             Q.LAST_UPDATE_LOGIN = NVL(FND_GLOBAL.LOGIN_ID, -1)
+       WHERE Q.STATUS = G_RCV_MATCH_STATUS_NEW
+         AND Q.CREATION_DATE < SYSDATE - G_RCV_MATCH_TIMEOUT_HOURS / 24
+         AND (P_RCV_TRANSACTION_ID IS NULL OR
+             Q.RCV_TRANSACTION_ID = P_RCV_TRANSACTION_ID)
+         AND NOT EXISTS
+       (SELECT 1
+                FROM FND_CONCURRENT_REQUESTS FCR
+               WHERE FCR.REQUEST_ID = Q.REQUEST_ID
+                 AND FCR.PHASE_CODE IN ('P', 'R'));
+
+      X_RELEASE_COUNT := SQL%ROWCOUNT;
+   END CLEAN_STALE_PO_RCV_MATCH_QTY;
+
+   PROCEDURE RESERVE_PO_RCV_MATCH_QTY(P_REQUEST_ID           IN NUMBER,
+                                      P_INVOICE_INTERFACE_ID IN NUMBER,
+                                      P_INVOICE_LINE_ID      IN NUMBER,
+                                      P_INVOICE_NUM          IN VARCHAR2,
+                                      P_SOURCE_ID            IN VARCHAR2,
+                                      P_SOURCE_LINE_ID       IN VARCHAR2,
+                                      P_RCV_TRANSACTION_ID   IN NUMBER,
+                                      P_PO_HEADER_ID         IN NUMBER,
+                                      P_PO_LINE_ID           IN NUMBER,
+                                      P_PO_LINE_LOCATION_ID  IN NUMBER,
+                                      P_PO_DISTRIBUTION_ID   IN NUMBER,
+                                      P_ORG_ID               IN NUMBER,
+                                      P_VENDOR_ID            IN NUMBER,
+                                      P_MATCHING_BASIS       IN VARCHAR2,
+                                      P_ERP_AVAILABLE_QTY    IN NUMBER,
+                                      P_EXPECT_MATCH_QTY     IN NUMBER,
+                                      P_UNIT_PRICE           IN NUMBER,
+                                      X_MATCH_QTY_ID         OUT NUMBER,
+                                      X_AVAILABLE_QTY        OUT NUMBER,
+                                      X_RESERVED_QTY         OUT NUMBER,
+                                      X_RETURN_STATUS        OUT VARCHAR2,
+                                      X_RETURN_MSG           OUT VARCHAR2) IS
+      L_LOCKHANDLE      VARCHAR2(128);
+      L_LOCK_RESULT     NUMBER;
+      L_OCCUPIED_QTY    NUMBER := 0;
+      L_RELEASE_COUNT   NUMBER := 0;
+      L_RESERVED_AMOUNT NUMBER;
+      PRAGMA AUTONOMOUS_TRANSACTION;
+   BEGIN
+      -- 1. 初始化返回值，仅处理 QUANTITY 数量匹配；AMOUNT 匹配保持原主流程逻辑。
+      X_MATCH_QTY_ID  := NULL;
+      X_AVAILABLE_QTY := 0;
+      X_RESERVED_QTY  := 0;
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MSG    := NULL;
+
+      IF NVL(P_MATCHING_BASIS, 'QUANTITY') <> 'QUANTITY' THEN
+         X_RETURN_MSG := '非 QUANTITY 匹配不执行 PO 接收数量预占，MATCHING_BASIS=' ||
+                         P_MATCHING_BASIS;
+         COMMIT;
+         RETURN;
+      END IF;
+
+      IF P_RCV_TRANSACTION_ID IS NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MSG    := 'PO 接收数量预占失败：RCV_TRANSACTION_ID 为空';
+         ROLLBACK;
+         RETURN;
+      END IF;
+
+      IF NVL(P_ERP_AVAILABLE_QTY, 0) <= 0 OR
+         NVL(P_EXPECT_MATCH_QTY, 0) <= 0 THEN
+         X_RETURN_MSG := 'PO 接收数量无可预占数量，ERP_AVAILABLE_QTY=' ||
+                         NVL(TO_CHAR(P_ERP_AVAILABLE_QTY), 'NULL') ||
+                         '，EXPECT_MATCH_QTY=' ||
+                         NVL(TO_CHAR(P_EXPECT_MATCH_QTY), 'NULL');
+         COMMIT;
+         RETURN;
+      END IF;
+
+      -- 2. 同一 RCV_TRANSACTION_ID 使用 DBMS_LOCK 串行化，防止两个请求同时看到相同可用数量。
+      DBMS_LOCK.ALLOCATE_UNIQUE(LOCKNAME        => 'CUX_HEC_PO_RCV_MATCH_QTY_' ||
+                                                   P_RCV_TRANSACTION_ID,
+                                LOCKHANDLE      => L_LOCKHANDLE,
+                                EXPIRATION_SECS => 86400);
+      L_LOCK_RESULT := DBMS_LOCK.REQUEST(LOCKHANDLE        => L_LOCKHANDLE,
+                                         LOCKMODE          => DBMS_LOCK.X_MODE,
+                                         TIMEOUT           => 30,
+                                         RELEASE_ON_COMMIT => TRUE);
+
+      IF L_LOCK_RESULT NOT IN (0, 4) THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MSG    := 'PO 接收数量预占加锁失败，RCV_TRANSACTION_ID=' ||
+                            P_RCV_TRANSACTION_ID || '，LOCK_RESULT=' ||
+                            L_LOCK_RESULT;
+         ROLLBACK;
+         RETURN;
+      END IF;
+
+      -- 3. 先释放当前接收事务下超时 NEW 记录，再统计 NEW/COMPLETED 已占用数量。
+      CLEAN_STALE_PO_RCV_MATCH_QTY(P_RCV_TRANSACTION_ID => P_RCV_TRANSACTION_ID,
+                                   X_RELEASE_COUNT      => L_RELEASE_COUNT);
+
+      SELECT NVL(SUM(NVL(Q.RESERVED_QTY, 0)), 0)
+        INTO L_OCCUPIED_QTY
+        FROM CUX_HEC_PO_RCV_MATCH_QTY Q
+       WHERE Q.RCV_TRANSACTION_ID = P_RCV_TRANSACTION_ID
+         AND Q.MATCHING_BASIS = 'QUANTITY'
+         AND Q.STATUS IN
+             (G_RCV_MATCH_STATUS_NEW, G_RCV_MATCH_STATUS_COMPLETED);
+
+      X_AVAILABLE_QTY := GREATEST(NVL(P_ERP_AVAILABLE_QTY, 0) -
+                                  NVL(L_OCCUPIED_QTY, 0),
+                                  0);
+      X_RESERVED_QTY  := LEAST(X_AVAILABLE_QTY, P_EXPECT_MATCH_QTY);
+
+      IF NVL(X_RESERVED_QTY, 0) <= 0 THEN
+         X_RETURN_MSG := 'PO 接收数量已无剩余可预占数量，RCV_TRANSACTION_ID=' ||
+                         P_RCV_TRANSACTION_ID || '，ERP_AVAILABLE_QTY=' ||
+                         P_ERP_AVAILABLE_QTY || '，OCCUPIED_QTY=' ||
+                         L_OCCUPIED_QTY || '，释放超时NEW数量=' ||
+                         L_RELEASE_COUNT;
+         COMMIT;
+         RETURN;
+      END IF;
+
+      -- 4. 写入 NEW 预占记录，COMMIT 后其它并发请求立即可见。
+      SELECT CUX_HEC_PO_RCV_MATCH_QTY_S.NEXTVAL
+        INTO X_MATCH_QTY_ID
+        FROM DUAL;
+
+      L_RESERVED_AMOUNT := CASE
+                              WHEN P_UNIT_PRICE IS NOT NULL THEN
+                               X_RESERVED_QTY * P_UNIT_PRICE
+                              ELSE
+                               NULL
+                           END;
+
+      INSERT INTO CUX_HEC_PO_RCV_MATCH_QTY
+         (MATCH_QTY_ID,
+          REQUEST_ID,
+          INVOICE_INTERFACE_ID,
+          INVOICE_LINE_ID,
+          INVOICE_NUM,
+          SOURCE_ID,
+          SOURCE_LINE_ID,
+          RCV_TRANSACTION_ID,
+          PO_HEADER_ID,
+          PO_LINE_ID,
+          PO_LINE_LOCATION_ID,
+          PO_DISTRIBUTION_ID,
+          ORG_ID,
+          VENDOR_ID,
+          MATCHING_BASIS,
+          ERP_AVAILABLE_QTY,
+          OCCUPIED_QTY,
+          AVAILABLE_QTY,
+          RESERVED_QTY,
+          UNIT_PRICE,
+          RESERVED_AMOUNT,
+          STATUS,
+          CREATED_BY,
+          CREATION_DATE,
+          LAST_UPDATED_BY,
+          LAST_UPDATE_DATE,
+          LAST_UPDATE_LOGIN)
+      VALUES
+         (X_MATCH_QTY_ID,
+          P_REQUEST_ID,
+          P_INVOICE_INTERFACE_ID,
+          P_INVOICE_LINE_ID,
+          SUBSTRB(P_INVOICE_NUM, 1, 50),
+          SUBSTRB(P_SOURCE_ID, 1, 50),
+          SUBSTRB(P_SOURCE_LINE_ID, 1, 50),
+          P_RCV_TRANSACTION_ID,
+          P_PO_HEADER_ID,
+          P_PO_LINE_ID,
+          P_PO_LINE_LOCATION_ID,
+          P_PO_DISTRIBUTION_ID,
+          P_ORG_ID,
+          P_VENDOR_ID,
+          'QUANTITY',
+          P_ERP_AVAILABLE_QTY,
+          L_OCCUPIED_QTY,
+          X_AVAILABLE_QTY,
+          X_RESERVED_QTY,
+          P_UNIT_PRICE,
+          L_RESERVED_AMOUNT,
+          G_RCV_MATCH_STATUS_NEW,
+          NVL(FND_GLOBAL.USER_ID, -1),
+          SYSDATE,
+          NVL(FND_GLOBAL.USER_ID, -1),
+          SYSDATE,
+          NVL(FND_GLOBAL.LOGIN_ID, -1));
+
+      COMMIT;
+
+      X_RETURN_MSG := 'PO 接收数量预占成功，MATCH_QTY_ID=' ||
+                      X_MATCH_QTY_ID || '，RCV_TRANSACTION_ID=' ||
+                      P_RCV_TRANSACTION_ID || '，ERP_AVAILABLE_QTY=' ||
+                      P_ERP_AVAILABLE_QTY || '，OCCUPIED_QTY=' ||
+                      L_OCCUPIED_QTY || '，AVAILABLE_QTY=' ||
+                      X_AVAILABLE_QTY || '，RESERVED_QTY=' ||
+                      X_RESERVED_QTY || '，释放超时NEW数量=' ||
+                      L_RELEASE_COUNT;
+
+      LOG_MSG(P_MSG    => X_RETURN_MSG,
+              P_MODULE => 'RESERVE_PO_RCV_MATCH_QTY');
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+         X_MATCH_QTY_ID  := NULL;
+         X_AVAILABLE_QTY := 0;
+         X_RESERVED_QTY  := 0;
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MSG    := SUBSTRB('PO 接收数量预占异常，RCV_TRANSACTION_ID=' ||
+                                    P_RCV_TRANSACTION_ID || '，错误：' ||
+                                    SQLCODE || SQLERRM || '，Backtrace=' ||
+                                    DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                    1,
+                                    2000);
+         LOG_MSG(P_MSG    => X_RETURN_MSG,
+                 P_MODULE => 'RESERVE_PO_RCV_MATCH_QTY');
+   END RESERVE_PO_RCV_MATCH_QTY;
+
+   PROCEDURE COMPLETE_PO_RCV_MATCH_QTY(P_INVOICE_INTERFACE_ID IN NUMBER,
+                                       P_REQUEST_ID           IN NUMBER,
+                                       X_RETURN_STATUS        OUT VARCHAR2,
+                                       X_RETURN_MSG           OUT VARCHAR2) IS
+      L_UPDATE_COUNT NUMBER := 0;
+      PRAGMA AUTONOMOUS_TRANSACTION;
+   BEGIN
+      -- 1. AP 发票已生成后，当前发票的 NEW 预占转为 COMPLETED，后续继续占用可开票数量。
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MSG    := NULL;
+
+      UPDATE CUX_HEC_PO_RCV_MATCH_QTY Q
+         SET Q.STATUS            = G_RCV_MATCH_STATUS_COMPLETED,
+             Q.ERROR_MSG         = NULL,
+             Q.LAST_UPDATE_DATE  = SYSDATE,
+             Q.LAST_UPDATED_BY   = NVL(FND_GLOBAL.USER_ID, -1),
+             Q.LAST_UPDATE_LOGIN = NVL(FND_GLOBAL.LOGIN_ID, -1)
+       WHERE Q.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID
+         AND (P_REQUEST_ID IS NULL OR Q.REQUEST_ID = P_REQUEST_ID)
+         AND Q.STATUS = G_RCV_MATCH_STATUS_NEW;
+
+      L_UPDATE_COUNT := SQL%ROWCOUNT;
+      COMMIT;
+
+      X_RETURN_MSG := 'PO 接收数量预占确认完成，INVOICE_INTERFACE_ID=' ||
+                      P_INVOICE_INTERFACE_ID || '，REQUEST_ID=' ||
+                      NVL(TO_CHAR(P_REQUEST_ID), 'NULL') || '，更新数量=' ||
+                      L_UPDATE_COUNT;
+      LOG_MSG(P_MSG    => X_RETURN_MSG,
+              P_MODULE => 'COMPLETE_PO_RCV_MATCH_QTY');
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MSG    := SUBSTRB('确认 PO 接收数量预占失败，INVOICE_INTERFACE_ID=' ||
+                                    P_INVOICE_INTERFACE_ID || '，REQUEST_ID=' ||
+                                    NVL(TO_CHAR(P_REQUEST_ID), 'NULL') ||
+                                    '，错误：' || SQLCODE || SQLERRM,
+                                    1,
+                                    2000);
+         LOG_MSG(P_MSG    => X_RETURN_MSG,
+                 P_MODULE => 'COMPLETE_PO_RCV_MATCH_QTY');
+   END COMPLETE_PO_RCV_MATCH_QTY;
+
+   PROCEDURE ERROR_PO_RCV_MATCH_QTY(P_INVOICE_INTERFACE_ID IN NUMBER,
+                                    P_REQUEST_ID           IN NUMBER,
+                                    P_ERROR_MSG            IN VARCHAR2,
+                                    X_RETURN_STATUS        OUT VARCHAR2,
+                                    X_RETURN_MSG           OUT VARCHAR2) IS
+      L_UPDATE_COUNT NUMBER := 0;
+      PRAGMA AUTONOMOUS_TRANSACTION;
+   BEGIN
+      -- 1. AP 发票未生成时释放当前发票 NEW 预占；ERROR 不参与后续占用扣减。
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MSG    := NULL;
+
+      UPDATE CUX_HEC_PO_RCV_MATCH_QTY Q
+         SET Q.STATUS            = G_RCV_MATCH_STATUS_ERROR,
+             Q.ERROR_MSG         = SUBSTRB(P_ERROR_MSG, 1, 1000),
+             Q.LAST_UPDATE_DATE  = SYSDATE,
+             Q.LAST_UPDATED_BY   = NVL(FND_GLOBAL.USER_ID, -1),
+             Q.LAST_UPDATE_LOGIN = NVL(FND_GLOBAL.LOGIN_ID, -1)
+       WHERE Q.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID
+         AND (P_REQUEST_ID IS NULL OR Q.REQUEST_ID = P_REQUEST_ID)
+         AND Q.STATUS = G_RCV_MATCH_STATUS_NEW;
+
+      L_UPDATE_COUNT := SQL%ROWCOUNT;
+      COMMIT;
+
+      X_RETURN_MSG := 'PO 接收数量预占失败释放完成，INVOICE_INTERFACE_ID=' ||
+                      P_INVOICE_INTERFACE_ID || '，REQUEST_ID=' ||
+                      NVL(TO_CHAR(P_REQUEST_ID), 'NULL') || '，更新数量=' ||
+                      L_UPDATE_COUNT;
+      LOG_MSG(P_MSG    => X_RETURN_MSG,
+              P_MODULE => 'ERROR_PO_RCV_MATCH_QTY');
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MSG    := SUBSTRB('释放 PO 接收数量预占失败，INVOICE_INTERFACE_ID=' ||
+                                    P_INVOICE_INTERFACE_ID || '，REQUEST_ID=' ||
+                                    NVL(TO_CHAR(P_REQUEST_ID), 'NULL') ||
+                                    '，错误：' || SQLCODE || SQLERRM,
+                                    1,
+                                    2000);
+         LOG_MSG(P_MSG    => X_RETURN_MSG,
+                 P_MODULE => 'ERROR_PO_RCV_MATCH_QTY');
+   END ERROR_PO_RCV_MATCH_QTY;
 
 END CUX_PROCESS_DOC_HEC_UTIL_PKG;
 /

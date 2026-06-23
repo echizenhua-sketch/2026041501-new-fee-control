@@ -3156,6 +3156,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_CURRENT_SKIP_MSG      VARCHAR2(1000); -- 当前 PO 跳过行原因
       L_VALIDATE_WARNING_MSG  VARCHAR2(1000); -- AP 发票已生成但验证未通过时的提示，最终视同发票处理完成
       L_POST_PROCESS_MSG      VARCHAR2(2000); -- AP 发票生成后的验证、付款计划、核销提示，不影响发票接口完成状态
+      L_RCV_MATCH_QTY_ID      NUMBER;         -- PO 接收数量预占记录 ID
+      L_RCV_MATCH_AVAILABLE_QTY NUMBER;        -- 扣减预占表后的可匹配数量
+      L_RCV_MATCH_RESERVED_QTY  NUMBER;        -- 本次实际预占的 PO 接收数量
+      L_RCV_MATCH_STATUS      VARCHAR2(1);     -- PO 接收数量预占方法返回状态
+      L_RCV_MATCH_MSG         VARCHAR2(2000);  -- PO 接收数量预占方法返回消息
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -4163,7 +4168,61 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                            P_PACKAGE_NAME => G_PKG_NAME);
                         CONTINUE;
                      END IF;
-                     L_QTY_INVOICED_OUT := L_MATCH_QTY_OUT;
+
+                     -- 12.A.2.2.1 QUANTITY 匹配写接口行前，先按接收事务预占可开票数量，防止并发或多行重复占用。
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.RESERVE_PO_RCV_MATCH_QTY(
+                        P_REQUEST_ID           => P_LOCK_REQUEST_ID,
+                        P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                        P_INVOICE_LINE_ID      => R_INVOICES_L.INVOICE_LINE_ID,
+                        P_INVOICE_NUM          => R_INVOICES_H.INVOICE_NUM,
+                        P_SOURCE_ID            => R_INVOICES_H.EMS_INVOICE_ID,
+                        P_SOURCE_LINE_ID       => R_INVOICES_L.INVOICE_LINE_ID,
+                        P_RCV_TRANSACTION_ID   => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                        P_PO_HEADER_ID         => L_RECEIPT_LINES(I).PO_HEADER_ID,
+                        P_PO_LINE_ID           => L_RECEIPT_LINES(I).PO_LINE_ID,
+                        P_PO_LINE_LOCATION_ID  => L_RECEIPT_LINES(I).PO_LINE_LOCATION_ID,
+                        P_PO_DISTRIBUTION_ID   => NULL,
+                        P_ORG_ID               => P_ORG_ID,
+                        P_VENDOR_ID            => L_VENDOR_ID,
+                        P_MATCHING_BASIS       => L_RECEIPT_LINES(I).MATCHING_BASIS,
+                        P_ERP_AVAILABLE_QTY    => L_QTY_INVOICED,
+                        P_EXPECT_MATCH_QTY     => L_MATCH_QTY_OUT,
+                        P_UNIT_PRICE           => L_RECEIPT_LINES(I).UNIT_PRICE,
+                        X_MATCH_QTY_ID         => L_RCV_MATCH_QTY_ID,
+                        X_AVAILABLE_QTY        => L_RCV_MATCH_AVAILABLE_QTY,
+                        X_RESERVED_QTY         => L_RCV_MATCH_RESERVED_QTY,
+                        X_RETURN_STATUS        => L_RCV_MATCH_STATUS,
+                        X_RETURN_MSG           => L_RCV_MATCH_MSG);
+
+                     IF L_RCV_MATCH_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+                        V_RETCODE    := G_STATUS_ERROR;
+                        V_ERROR_CODE := '1043';
+                        V_ERROR_MSG  := SUBSTRB('PO 接收数量预占失败，行号=' ||
+                                                R_INVOICES_L.LINE_NUMBER ||
+                                                '，RT_ID=' ||
+                                                L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                                '，错误：' || L_RCV_MATCH_MSG,
+                                                1,
+                                                1000);
+                        SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                              P_PROCESS_MSG     => V_ERROR_MSG);
+                        RAISE ERROR1_EXP;
+                     END IF;
+
+                     IF NVL(L_RCV_MATCH_RESERVED_QTY, 0) <= 0 THEN
+                        CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                           P_MSG => '跳过 QTY 预占后无剩余数量的事务，RT_ID=' ||
+                                    L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                    '，标准可开票数量=' || L_QTY_INVOICED ||
+                                    '，预占后可用数量=' || L_RCV_MATCH_AVAILABLE_QTY ||
+                                    '，期望匹配数量=' || L_MATCH_QTY_OUT ||
+                                    '，说明=' || L_RCV_MATCH_MSG,
+                           P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                           P_PACKAGE_NAME => G_PKG_NAME);
+                        CONTINUE;
+                     END IF;
+
+                     L_QTY_INVOICED_OUT := L_RCV_MATCH_RESERVED_QTY;
                      L_UNIT_PRICE_OUT   := L_RECEIPT_LINES(I).UNIT_PRICE;
                      L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED_OUT * L_RECEIPT_LINES(I).UNIT_PRICE,
                                                  L_CCY_PRECISION);
@@ -4174,6 +4233,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         P_MSG => 'PO 接收事务匹配数量确认，RT_ID=' ||
                                  L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
                                  '，可开票数量=' || L_QTY_INVOICED ||
+                                 '，预占后可用数量=' || L_RCV_MATCH_AVAILABLE_QTY ||
+                                 '，预占记录ID=' || L_RCV_MATCH_QTY_ID ||
                                  '，本次匹配数量=' || L_QTY_INVOICED_OUT ||
                                  '，剩余 MATCH_QUANTITY=' || NVL(TO_CHAR(L_REMAIN_MATCH_QTY), '未限制') ||
                                  '，单价=' || L_UNIT_PRICE_OUT ||
@@ -4642,6 +4703,24 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     '，BATCH_ID=' || NVL(TO_CHAR(V_AP_BATCH_ID), 'NULL') ||
                     '，ORG_ID=' || P_ORG_ID, P_MODULE => 'PROCESS_ONE_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            -- 14.0 PO 数量匹配预占转完成：AP 标准发票已生成后即占用接收数量，后续验证失败也不释放。
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.COMPLETE_PO_RCV_MATCH_QTY(
+               P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+               P_REQUEST_ID           => P_LOCK_REQUEST_ID,
+               X_RETURN_STATUS        => L_RCV_MATCH_STATUS,
+               X_RETURN_MSG           => L_RCV_MATCH_MSG);
+            IF L_RCV_MATCH_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '1044';
+               V_ERROR_MSG  := SUBSTRB('AP 发票已生成，但确认 PO 接收数量预占失败，INVOICE_INTERFACE_ID=' ||
+                                       R_INVOICES_H.INVOICE_INTERFACE_ID ||
+                                       '，AP发票ID=' || V_AP_INVOICE_ID ||
+                                       '，错误：' || L_RCV_MATCH_MSG,
+                                       1,
+                                       1000);
+               RAISE ERROR1_EXP;
+            END IF;
+
             /**
              * @Description
                 v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
@@ -4937,6 +5016,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          ROLLBACK;
          ERRBUF  := V_ERROR_MSG;
          IF V_AP_INVOICE_ID IS NOT NULL THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.COMPLETE_PO_RCV_MATCH_QTY(
+               P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+               P_REQUEST_ID           => P_LOCK_REQUEST_ID,
+               X_RETURN_STATUS        => L_RCV_MATCH_STATUS,
+               X_RETURN_MSG           => L_RCV_MATCH_MSG);
             RETCODE := '0';
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_COMPLETE,
@@ -4950,6 +5034,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
                                   P_DO_COMMIT            => 'Y');
          ELSE
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.ERROR_PO_RCV_MATCH_QTY(
+               P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+               P_REQUEST_ID           => P_LOCK_REQUEST_ID,
+               P_ERROR_MSG            => V_ERROR_MSG,
+               X_RETURN_STATUS        => L_RCV_MATCH_STATUS,
+               X_RETURN_MSG           => L_RCV_MATCH_MSG);
             RETCODE := '2';
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_ERROR,
@@ -4970,6 +5060,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                  1000);
          ERRBUF       := V_ERROR_MSG;
          IF V_AP_INVOICE_ID IS NOT NULL THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.COMPLETE_PO_RCV_MATCH_QTY(
+               P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+               P_REQUEST_ID           => P_LOCK_REQUEST_ID,
+               X_RETURN_STATUS        => L_RCV_MATCH_STATUS,
+               X_RETURN_MSG           => L_RCV_MATCH_MSG);
             RETCODE := '0';
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_COMPLETE,
@@ -4983,6 +5078,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
                                   P_DO_COMMIT            => 'Y');
          ELSE
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.ERROR_PO_RCV_MATCH_QTY(
+               P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
+               P_REQUEST_ID           => P_LOCK_REQUEST_ID,
+               P_ERROR_MSG            => V_ERROR_MSG,
+               X_RETURN_STATUS        => L_RCV_MATCH_STATUS,
+               X_RETURN_MSG           => L_RCV_MATCH_MSG);
             RETCODE := '2';
             UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
                                   P_RETURN_STA           => G_STATUS_ERROR,
