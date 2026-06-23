@@ -3602,30 +3602,33 @@ END CUX_DOC_HEC_PCK;
       X_APPLY_REC.PROXY_USER           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
       X_APPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_APPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
-      X_APPLY_REC.VENDOR_ID            := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
-      -- 1.1 VENDOR_ID 为空时，按 VENDOR_CODE 反查 PO_VENDORS，与预付款发票接收保持一致。
-      IF X_APPLY_REC.VENDOR_ID IS NULL THEN
-         L_VENDOR_CODE := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_CODE');
-         IF L_VENDOR_CODE IS NOT NULL THEN
-            LOG_MSG('VENDOR_ID 为空，开始按供应商编码回填，VENDOR_CODE=' || L_VENDOR_CODE,
+      L_VENDOR_CODE                    := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_ID');
+      -- 1.1 VENDOR_ID 入参按供应商编码 vendor_number 接收；未传时保持为空，由后续处理链路按既有逻辑判断。
+      IF L_VENDOR_CODE IS NOT NULL THEN
+         LOG_MSG('VENDOR_ID 入参按供应商编码回填，VENDOR_NUMBER=' || L_VENDOR_CODE,
+                 'PARSE_PREPAY_NUM_APPLY');
+         BEGIN
+            SELECT PV.VENDOR_ID INTO X_APPLY_REC.VENDOR_ID
+              FROM PO_VENDORS PV
+             WHERE PV.SEGMENT1 = L_VENDOR_CODE
+               AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+            LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_NUMBER=' || L_VENDOR_CODE ||
+                    ', VENDOR_ID=' || X_APPLY_REC.VENDOR_ID,
                     'PARSE_PREPAY_NUM_APPLY');
-            BEGIN
-               SELECT PV.VENDOR_ID INTO X_APPLY_REC.VENDOR_ID
-                 FROM PO_VENDORS PV
-                WHERE PV.SEGMENT1 = L_VENDOR_CODE
-                  AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
-               LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_CODE=' || L_VENDOR_CODE ||
-                       ', VENDOR_ID=' || X_APPLY_REC.VENDOR_ID,
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('VENDOR_ID 供应商编码无效，未找到有效供应商，VENDOR_NUMBER=' || L_VENDOR_CODE,
                        'PARSE_PREPAY_NUM_APPLY');
-            EXCEPTION
-               WHEN NO_DATA_FOUND THEN
-                  LOG_MSG('按供应商编码未找到有效供应商，VENDOR_CODE=' || L_VENDOR_CODE,
-                          'PARSE_PREPAY_NUM_APPLY');
-               WHEN TOO_MANY_ROWS THEN
-                  LOG_MSG('按供应商编码找到多个有效供应商，VENDOR_CODE=' || L_VENDOR_CODE,
-                          'PARSE_PREPAY_NUM_APPLY');
-            END;
-         END IF;
+               RAISE_APPLICATION_ERROR(-20001,
+                                       'VENDOR_ID 供应商编码无效，未找到有效供应商，VENDOR_NUMBER=' ||
+                                       L_VENDOR_CODE);
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('VENDOR_ID 供应商编码无效，匹配到多个有效供应商，VENDOR_NUMBER=' || L_VENDOR_CODE,
+                       'PARSE_PREPAY_NUM_APPLY');
+               RAISE_APPLICATION_ERROR(-20002,
+                                       'VENDOR_ID 供应商编码无效，匹配到多个有效供应商，VENDOR_NUMBER=' ||
+                                       L_VENDOR_CODE);
+         END;
       END IF;
       X_APPLY_REC.PREPAY_NUM           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PREPAY_NUM');
       X_APPLY_REC.AMOUNT               := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
@@ -3648,20 +3651,6 @@ END CUX_DOC_HEC_PCK;
       IF X_APPLY_REC.APPLY_DATE IS NULL THEN
          X_APPLY_REC.APPLY_DATE := TRUNC(SYSDATE);
          LOG_MSG('APPLY_DATE 为空，按 SYSDATE 回填=' || TO_CHAR(X_APPLY_REC.APPLY_DATE, 'YYYY-MM-DD'),
-                 'PARSE_PREPAY_NUM_APPLY');
-      END IF;
-      -- 1.4 EMS_CHECK_ID 为空时按 SOURCE_ID 回填，保留来源追溯。
-      IF X_APPLY_REC.EMS_CHECK_ID IS NULL AND X_APPLY_REC.SOURCE_ID IS NOT NULL
-         AND REGEXP_LIKE(X_APPLY_REC.SOURCE_ID, '^\d+$') THEN
-         X_APPLY_REC.EMS_CHECK_ID := TO_NUMBER(X_APPLY_REC.SOURCE_ID);
-         LOG_MSG('EMS_CHECK_ID 为空，按 SOURCE_ID 回填=' || X_APPLY_REC.EMS_CHECK_ID,
-                 'PARSE_PREPAY_NUM_APPLY');
-      END IF;
-      -- 1.5 EMS_INVOICE_ID 为空时按 SOURCE_ID 回填。
-      IF X_APPLY_REC.EMS_INVOICE_ID IS NULL AND X_APPLY_REC.SOURCE_ID IS NOT NULL
-         AND REGEXP_LIKE(X_APPLY_REC.SOURCE_ID, '^\d+$') THEN
-         X_APPLY_REC.EMS_INVOICE_ID := TO_NUMBER(X_APPLY_REC.SOURCE_ID);
-         LOG_MSG('EMS_INVOICE_ID 为空，按 SOURCE_ID 回填=' || X_APPLY_REC.EMS_INVOICE_ID,
                  'PARSE_PREPAY_NUM_APPLY');
       END IF;
       -- 1.6 EMS_INVOICE_NUM 为空时按 SOURCE_ID 回填。
