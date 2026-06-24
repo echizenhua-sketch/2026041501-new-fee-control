@@ -2669,10 +2669,11 @@ END CUX_DOC_HEC_PCK;
       END;
 
       -- 3.0.1.1 接收期间 PO 匹配行防重复：
-      --         1）PO_NUMBER + ITEM_CODE 均有值时，同一组合不允许重复；
-      --         2）只有 PO_NUMBER 有值时，PO_NUMBER 不允许重复；
+      --         1）PO_NUMBER + ITEM_CODE 均有值且 MATCH_QUANTITY 为空时，同一组合不允许重复；
+      --         2）只有 PO_NUMBER 有值且 MATCH_QUANTITY 为空时，PO_NUMBER 不允许重复；
       --         3）两种 PO 匹配方式混合时，按 PO_NUMBER 不重复校验；
       --         4）PO_NUMBER 和 ITEM_CODE 均为空的接收范围行，不允许与 PO 匹配行混合。
+      --         5）MATCH_QUANTITY 不为空时表示限量匹配，允许同一 PO 或 PO+物料拆多行。
       IF L_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
          AND L_HEADER_REC.RECEIVE_END_DATE IS NOT NULL THEN
          DECLARE
@@ -2684,6 +2685,7 @@ END CUX_DOC_HEC_PCK;
             L_SEEN_PO_NUMBER_MAP.DELETE;
 
             -- 3.0.1.1.1 首轮按各自模式校验重复，并识别本批行的 PO 匹配模式。
+            --             仅 MATCH_QUANTITY 为空的全量匹配行参与重复判断；限量匹配行允许拆行。
             FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
                IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL
                   AND L_LINE_TBL(I).ITEM_CODE IS NOT NULL THEN
@@ -2691,31 +2693,35 @@ END CUX_DOC_HEC_PCK;
                   L_PO_ITEM_KEY := L_LINE_TBL(I).PO_NUMBER || '|' ||
                                    L_LINE_TBL(I).ITEM_CODE;
 
-                  IF L_SEEN_PO_ITEM_MAP.EXISTS(L_PO_ITEM_KEY) THEN
-                     X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-                     X_RETURN_MESG   := '同一张发票接收期间内 PO_NUMBER+ITEM_CODE重复，' ||
-                                        'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                        '，ITEM_CODE=' || L_LINE_TBL(I).ITEM_CODE ||
-                                        '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
-                     LOG_MSG(X_RETURN_MESG, L_API_NAME);
-                     RAISE FND_API.G_EXC_ERROR;
-                  END IF;
+                  IF L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
+                     IF L_SEEN_PO_ITEM_MAP.EXISTS(L_PO_ITEM_KEY) THEN
+                        X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+                        X_RETURN_MESG   := '同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER+ITEM_CODE重复，' ||
+                                           'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                           '，ITEM_CODE=' || L_LINE_TBL(I).ITEM_CODE ||
+                                           '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
+                        LOG_MSG(X_RETURN_MESG, L_API_NAME);
+                        RAISE FND_API.G_EXC_ERROR;
+                     END IF;
 
-                  L_SEEN_PO_ITEM_MAP(L_PO_ITEM_KEY) := 'Y';
+                     L_SEEN_PO_ITEM_MAP(L_PO_ITEM_KEY) := 'Y';
+                  END IF;
                ELSIF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
                   L_HAS_PO_ONLY_LINE := TRUE;
                   L_PO_NUMBER_KEY := L_LINE_TBL(I).PO_NUMBER;
 
-                  IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
-                     X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-                     X_RETURN_MESG   := '同一张发票接收期间内 PO_NUMBER重复，' ||
-                                        'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                        '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
-                     LOG_MSG(X_RETURN_MESG, L_API_NAME);
-                     RAISE FND_API.G_EXC_ERROR;
-                  END IF;
+                  IF L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
+                     IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
+                        X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+                        X_RETURN_MESG   := '同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER重复，' ||
+                                           'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                           '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
+                        LOG_MSG(X_RETURN_MESG, L_API_NAME);
+                        RAISE FND_API.G_EXC_ERROR;
+                     END IF;
 
-                  L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
+                     L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
+                  END IF;
                ELSIF L_LINE_TBL(I).PO_NUMBER IS NULL
                      AND L_LINE_TBL(I).ITEM_CODE IS NULL THEN
                   L_HAS_BLANK_PO_LINE := TRUE;
@@ -2732,17 +2738,18 @@ END CUX_DOC_HEC_PCK;
                RAISE FND_API.G_EXC_ERROR;
             END IF;
 
-            -- 3.0.1.1.3 PO+物料匹配与仅 PO 匹配混合时，统一按 PO_NUMBER 不重复校验。
+            -- 3.0.1.1.3 PO+物料匹配与仅 PO 匹配混合时，仅 MATCH_QUANTITY 为空的全量匹配行按 PO_NUMBER 不重复校验。
             IF L_HAS_FULL_PO_ITEM_LINE AND L_HAS_PO_ONLY_LINE THEN
                L_SEEN_PO_NUMBER_MAP.DELETE;
 
                FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
-                  IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
+                  IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL
+                     AND L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
                      L_PO_NUMBER_KEY := L_LINE_TBL(I).PO_NUMBER;
 
                      IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
                         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-                        X_RETURN_MESG   := '同一张发票接收期间内 PO 匹配方式混合时 PO_NUMBER重复，' ||
+                        X_RETURN_MESG   := '同一张发票接收期间内 PO 匹配方式混合且MATCH_QUANTITY为空时PO_NUMBER重复，' ||
                                            'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
                                            '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
                         LOG_MSG(X_RETURN_MESG, L_API_NAME);
