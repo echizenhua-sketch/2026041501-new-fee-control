@@ -4316,6 +4316,7 @@ END CUX_DOC_HEC_PCK;
      Return      :   无
      Description :
                   字段直接按 CUX_ERP_PREPAY_NUM_UPAPPLY 表字段名读取；
+                  VENDOR_ID 入参按供应商编码 vendor_number 接收并转换为真实供应商 ID；
                   INTERFACE_ID 强制使用序列生成，不接收外部传入；
                   OBJECT_VERSION_NUMBER 默认置 1，REQUEST_ID 保留为空。
 
@@ -4326,6 +4327,7 @@ END CUX_DOC_HEC_PCK;
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_NUM_UPAPPLY(P_JSON_DATA   IN JSON,
                                       X_UPAPPLY_REC IN OUT CUX_ERP_PREPAY_NUM_UPAPPLY%ROWTYPE) IS
+      L_VENDOR_CODE VARCHAR2(30);
    BEGIN
       LOG_MSG('开始解析取消核销信息数据', 'PARSE_PREPAY_NUM_UPAPPLY');
 
@@ -4334,7 +4336,34 @@ END CUX_DOC_HEC_PCK;
       X_UPAPPLY_REC.PROXY_USER           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
       X_UPAPPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_UPAPPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
-      X_UPAPPLY_REC.VENDOR_ID            := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
+      L_VENDOR_CODE                      := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_ID');
+      -- 1.1 VENDOR_ID 入参按供应商编码 vendor_number 接收；未传时保持为空，由后续处理链路按既有逻辑判断。
+      IF L_VENDOR_CODE IS NOT NULL THEN
+         LOG_MSG('VENDOR_ID 入参按供应商编码回填，VENDOR_NUMBER=' || L_VENDOR_CODE,
+                 'PARSE_PREPAY_NUM_UPAPPLY');
+         BEGIN
+            SELECT PV.VENDOR_ID INTO X_UPAPPLY_REC.VENDOR_ID
+              FROM PO_VENDORS PV
+             WHERE PV.SEGMENT1 = L_VENDOR_CODE
+               AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE;
+            LOG_MSG('按供应商编码回填 VENDOR_ID 成功，VENDOR_NUMBER=' || L_VENDOR_CODE ||
+                    ', VENDOR_ID=' || X_UPAPPLY_REC.VENDOR_ID,
+                    'PARSE_PREPAY_NUM_UPAPPLY');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('VENDOR_ID 供应商编码无效，未找到有效供应商，VENDOR_NUMBER=' || L_VENDOR_CODE,
+                       'PARSE_PREPAY_NUM_UPAPPLY');
+               RAISE_APPLICATION_ERROR(-20001,
+                                       'VENDOR_ID 供应商编码无效，未找到有效供应商，VENDOR_NUMBER=' ||
+                                       L_VENDOR_CODE);
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('VENDOR_ID 供应商编码无效，匹配到多个有效供应商，VENDOR_NUMBER=' || L_VENDOR_CODE,
+                       'PARSE_PREPAY_NUM_UPAPPLY');
+               RAISE_APPLICATION_ERROR(-20002,
+                                       'VENDOR_ID 供应商编码无效，匹配到多个有效供应商，VENDOR_NUMBER=' ||
+                                       L_VENDOR_CODE);
+         END;
+      END IF;
       X_UPAPPLY_REC.PREPAY_NUM           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PREPAY_NUM');
       X_UPAPPLY_REC.AMOUNT               := GET_NUMBER_VALUE(P_JSON_DATA, 'AMOUNT');
       X_UPAPPLY_REC.CURRENCY_CODE        := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
