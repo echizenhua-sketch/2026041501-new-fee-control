@@ -21,6 +21,12 @@ COLUMN INVOICE_NUM FORMAT A45
 COLUMN INT_STATUS FORMAT A20
 COLUMN INT_MES FORMAT A180
 
+VARIABLE G_TEST_START VARCHAR2(30);
+BEGIN
+   :G_TEST_START := TO_CHAR(SYSDATE, 'YYYY-MM-DD HH24:MI:SS');
+END;
+/
+
 PROMPT 0. 清理历史同名测试数据
 DELETE FROM EMSTOERP.CUX_REIMB_INVOICE_L L
  WHERE L.INVOICE_INTERFACE_ID IN
@@ -117,15 +123,32 @@ END;
 /
 
 PROMPT
-PROMPT 2. 断言落表状态
-SELECT 'EXPECT_QTY_DUP_ALLOW_MIDDATA' AS TEST_ITEM,
+PROMPT 2. 断言接收日志状态
+SELECT 'EXPECT_QTY_DUP_BYPASS_DUP_VALIDATION' AS TEST_ITEM,
        CASE
           WHEN EXISTS
                (SELECT 1
-                  FROM EMSTOERP.CUX_REIMB_INVOICE_H H
-                 WHERE H.SOURCE_ID = 'CODEX_PO_DUP_QTY_ALLOW_20260624')
+                  FROM CUX_ERP_2_HEC_LOG L
+                 WHERE L.FUNCTION_NAME = 'RECEIVE_REIMB_INVOICE'
+                   AND L.SOURCE_CODE = 'DOC_HEC'
+                   AND L.CREATION_DATE >=
+                       TO_DATE(:G_TEST_START, 'YYYY-MM-DD HH24:MI:SS')
+                   AND DBMS_LOB.INSTR(L.REQ_MSG,
+                                      'CODEX_PO_DUP_QTY_ALLOW_20260624') > 0
+                   AND NVL(DBMS_LOB.INSTR(L.RET_MSG,
+                                          'MATCH_QUANTITY为空的PO_NUMBER+ITEM_CODE重复'),
+                           0) = 0
+                   AND NVL(DBMS_LOB.INSTR(L.RET_MSG,
+                                          'MATCH_QUANTITY为空的PO_NUMBER重复'),
+                           0) = 0
+                   AND NVL(INSTR(L.ERR_MSG,
+                                 'MATCH_QUANTITY为空的PO_NUMBER+ITEM_CODE重复'),
+                           0) = 0
+                   AND NVL(INSTR(L.ERR_MSG,
+                                 'MATCH_QUANTITY为空的PO_NUMBER重复'),
+                           0) = 0)
           THEN 'PASS'
-          ELSE 'FAIL: MATCH_QUANTITY 有值重复场景未落入中间表'
+          ELSE 'FAIL: MATCH_QUANTITY 有值重复场景仍命中空数量重复校验'
        END AS RESULT
   FROM DUAL;
 
