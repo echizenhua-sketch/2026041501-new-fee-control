@@ -9960,6 +9960,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_VENDOR_SITE_ID        NUMBER;
       V_UNAPPLY_AMOUNT        NUMBER;
       V_TOTAL_UNAPPLIED       NUMBER;
+      L_UNAPPLY_REMAIN_AMOUNT NUMBER;
+      L_SCHEDULE_ADD_AMOUNT   NUMBER;
       V_PERIOD_NAME           VARCHAR2(30);
       V_PREPAY_INCLUDED       VARCHAR2(1);
       V_API_ERROR_MSG         VARCHAR2(2000);
@@ -10204,17 +10206,46 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                    LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
              WHERE INVOICE_ID = V_INVOICE_ID;
 
-            -- 10.2 vinsion@2026-06-02 修复：同步恢复付款计划 AMOUNT_REMAINING 和 PAYMENT_STATUS_FLAG
-            UPDATE AP_PAYMENT_SCHEDULES_ALL
-               SET AMOUNT_REMAINING    = AMOUNT_REMAINING + V_TOTAL_UNAPPLIED,
-                   PAYMENT_STATUS_FLAG = CASE
-                     WHEN (AMOUNT_REMAINING + V_TOTAL_UNAPPLIED) >= GROSS_AMOUNT THEN 'N'
-                     ELSE 'P'
-                   END,
-                   LAST_UPDATE_DATE    = SYSDATE,
-                   LAST_UPDATED_BY     = NVL(FND_GLOBAL.USER_ID, -1),
-                   LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
-             WHERE INVOICE_ID = V_INVOICE_ID;
+            -- 10.2 取消核销金额按计划付款行金额从大到小恢复，单行余额最多恢复到计划行金额。
+            L_UNAPPLY_REMAIN_AMOUNT := V_TOTAL_UNAPPLIED;
+            FOR R_PAY_SCHEDULE IN (SELECT APS.PAYMENT_NUM,
+                                          APS.GROSS_AMOUNT,
+                                          NVL(APS.AMOUNT_REMAINING, 0) AMOUNT_REMAINING
+                                     FROM AP_PAYMENT_SCHEDULES_ALL APS
+                                    WHERE APS.INVOICE_ID = V_INVOICE_ID
+                                      AND NVL(APS.AMOUNT_REMAINING, 0) < APS.GROSS_AMOUNT
+                                    ORDER BY APS.GROSS_AMOUNT DESC,
+                                             APS.PAYMENT_NUM)
+            LOOP
+               EXIT WHEN L_UNAPPLY_REMAIN_AMOUNT <= 0;
+
+               -- 10.2.1 本行只补足到 GROSS_AMOUNT，超过部分继续补下一条计划付款行。
+               L_SCHEDULE_ADD_AMOUNT := LEAST(L_UNAPPLY_REMAIN_AMOUNT,
+                                              R_PAY_SCHEDULE.GROSS_AMOUNT -
+                                              R_PAY_SCHEDULE.AMOUNT_REMAINING);
+
+               UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                  SET APS.AMOUNT_REMAINING    = NVL(APS.AMOUNT_REMAINING, 0) + L_SCHEDULE_ADD_AMOUNT,
+                      APS.PAYMENT_STATUS_FLAG = CASE
+                        WHEN (NVL(APS.AMOUNT_REMAINING, 0) + L_SCHEDULE_ADD_AMOUNT) >= APS.GROSS_AMOUNT THEN 'N'
+                        ELSE 'P'
+                      END,
+                      APS.LAST_UPDATE_DATE    = SYSDATE,
+                      APS.LAST_UPDATED_BY     = NVL(FND_GLOBAL.USER_ID, -1),
+                      APS.LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+                WHERE APS.INVOICE_ID = V_INVOICE_ID
+                  AND APS.PAYMENT_NUM = R_PAY_SCHEDULE.PAYMENT_NUM;
+
+               L_UNAPPLY_REMAIN_AMOUNT := L_UNAPPLY_REMAIN_AMOUNT - L_SCHEDULE_ADD_AMOUNT;
+            END LOOP;
+
+            IF L_UNAPPLY_REMAIN_AMOUNT > 0 THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '2013';
+               V_ERROR_MSG  := '取消核销金额超过付款计划可恢复余额，剩余金额=' ||
+                               L_UNAPPLY_REMAIN_AMOUNT;
+               RAISE ERROR1_EXP;
+            END IF;
 
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销后更新标准发票已付金额和付款计划，INVOICE_ID=' || V_INVOICE_ID ||
                     '，减少金额=' || V_TOTAL_UNAPPLIED ||
