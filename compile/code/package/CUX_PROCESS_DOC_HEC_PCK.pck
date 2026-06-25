@@ -2150,7 +2150,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                  P_VENDOR_SITE_CODE => R_PREPAY_H.VENDOR_ADDRESS,
                                                                  P_BANK_ID          => R_PREPAY_H.ERP_BANK_PARTY_ID,
                                                                  P_BRANCH_ID        => R_PREPAY_H.ERP_BRANCH_PARTY_ID,
-                                                                 P_BANK_ACCOUNT     => R_PREPAY_H.OPP_ACCOUNT_CODE);
+                                                                 P_BANK_ACCOUNT     => NVL(R_PREPAY_H.OPP_ACCOUNT_CODE,
+                                                                                           R_PREPAY_H.ATTRIBUTE4));
 
             IF X_RETURN_STATUS = 'S' THEN
                L_VENDOR_ID      := X_VENDOR_ID;
@@ -2160,7 +2161,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             ELSE
                V_RETCODE    := G_STATUS_ERROR;
                V_ERROR_CODE := '1000';
-               V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 250);
+               V_ERROR_MSG  := SUBSTRB(NVL(X_RETURN_MSG,
+                                           '员工供应商创建/补齐失败，请检查员工、供应商地点或银行账号信息'),
+                                      1,
+                                      250);
                RAISE ERROR1_EXP;
             END IF;
          END IF;
