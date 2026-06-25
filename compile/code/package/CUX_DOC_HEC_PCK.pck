@@ -2476,6 +2476,7 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-12   echizen_hua       增加接收期间、采购订单号和物料编码落库
      V1.2      2026-06-23   echizen_hua       接收期间内新增 PO 匹配行重复与混合行前置校验
+     V1.3      2026-06-25   echizen_hua       LINE 改用 JSON_TABLE 一次解析，并批量校验 PO 与科目段
    ===============================================================*/
    PROCEDURE SAVE_REIMB_INVOICE_DOC(P_REQUEST_DATA  IN CLOB,
                                     X_SOURCE_NUM    OUT VARCHAR2,
@@ -2483,7 +2484,6 @@ END CUX_DOC_HEC_PCK;
                                     X_RETURN_MESG   OUT VARCHAR2) IS
       L_API_NAME      VARCHAR2(50) := 'SAVE_REIMB_INVOICE_DOC';
       L_JSON_DATA     JSON;
-      L_JSON_LIST     JSON_LIST;
       L_HEADER_REC    CUX_REIMB_INVOICE_H%ROWTYPE;
       L_LINE_REC      CUX_REIMB_INVOICE_L%ROWTYPE;
       L_LINE_TBL      T_REIMB_INVOICE_LINE_TBL;
@@ -2492,8 +2492,18 @@ END CUX_DOC_HEC_PCK;
       L_SEEN_SRC_MAP  T_VARCHAR_FLAG_MAP;
       L_SEEN_PO_ITEM_MAP   T_VARCHAR_FLAG_MAP;
       L_SEEN_PO_NUMBER_MAP T_VARCHAR_FLAG_MAP;
-      L_LINE_JSON     JSON;
+      TYPE T_NUMBER_MAP IS TABLE OF NUMBER INDEX BY VARCHAR2(500);
+      TYPE T_MSG_MAP IS TABLE OF VARCHAR2(1000) INDEX BY VARCHAR2(500);
+      L_PO_COUNT_MAP          T_NUMBER_MAP;
+      L_PO_VENDOR_ID_MAP      T_NUMBER_MAP;
+      L_PO_VENDOR_SITE_ID_MAP T_NUMBER_MAP;
+      L_SEGMENT_MSG_MAP       T_MSG_MAP;
+      L_DISTINCT_PO_MAP       T_VARCHAR_FLAG_MAP;
+      L_SEGMENT_VALUE_MAP     T_VARCHAR_FLAG_MAP;
+      L_PO_NUMBER_LIST        SYS.ODCIVARCHAR2LIST := SYS.ODCIVARCHAR2LIST();
+      L_SEGMENT_VALUE_LIST    SYS.ODCIVARCHAR2LIST := SYS.ODCIVARCHAR2LIST();
       L_LINE_COUNT    NUMBER := 0;
+      L_RAW_LINE_COUNT NUMBER := 0;
       L_LINE_MSG      VARCHAR2(4000);
       L_ALL_LINE_MSG  VARCHAR2(4000);
       L_EXISTS        NUMBER;
@@ -2502,11 +2512,70 @@ END CUX_DOC_HEC_PCK;
       L_DUP_KEY       VARCHAR2(500);
       L_PO_ITEM_KEY   VARCHAR2(500);
       L_PO_NUMBER_KEY VARCHAR2(500);
-      L_HAS_LINE_ERROR BOOLEAN;
       L_BULK_IDX      PLS_INTEGER;
       L_BULK_ERR      PLS_INTEGER;
       E_BULK_ERRORS   EXCEPTION;
       PRAGMA EXCEPTION_INIT(E_BULK_ERRORS, -24381);
+
+      FUNCTION GET_NUMBER_TEXT_VALUE(P_TEXT IN VARCHAR2,
+                                     P_KEY  IN VARCHAR2) RETURN NUMBER IS
+         L_NUMBER_TEXT     VARCHAR2(200);
+         L_NUMBER_TEXT_RAW VARCHAR2(200);
+      BEGIN
+         L_NUMBER_TEXT     := P_TEXT;
+         L_NUMBER_TEXT_RAW := P_TEXT;
+
+         IF L_NUMBER_TEXT IS NULL THEN
+            RETURN NULL;
+         END IF;
+
+         L_NUMBER_TEXT := TRIM(L_NUMBER_TEXT);
+
+         IF NOT REGEXP_LIKE(L_NUMBER_TEXT,
+                            '^[+-]?(([[:digit:]]+(\.[[:digit:]]*)?)|(\.[[:digit:]]+))([eE][+-]?[[:digit:]]+)?$') THEN
+            RAISE_APPLICATION_ERROR(-20002,
+                                    '字段【' || P_KEY || '】数字格式错误，当前值=' ||
+                                    L_NUMBER_TEXT_RAW || '，请传入合法数字');
+         END IF;
+
+         RETURN TO_NUMBER(L_NUMBER_TEXT);
+      EXCEPTION
+         WHEN OTHERS THEN
+            LOG_MSG('数字文本解析失败: KEY=' || P_KEY || ', 原始值=' ||
+                    L_NUMBER_TEXT_RAW || ', ERR=' || SQLERRM,
+                    L_API_NAME);
+         RAISE;
+      END GET_NUMBER_TEXT_VALUE;
+
+      PROCEDURE ADD_DISTINCT_PO(P_PO_NUMBER IN VARCHAR2) IS
+      BEGIN
+         IF P_PO_NUMBER IS NULL THEN
+            RETURN;
+         END IF;
+
+         IF NOT L_DISTINCT_PO_MAP.EXISTS(P_PO_NUMBER) THEN
+            L_DISTINCT_PO_MAP(P_PO_NUMBER) := 'Y';
+            L_PO_NUMBER_LIST.EXTEND;
+            L_PO_NUMBER_LIST(L_PO_NUMBER_LIST.COUNT) := P_PO_NUMBER;
+         END IF;
+      END ADD_DISTINCT_PO;
+
+      PROCEDURE ADD_DISTINCT_SEGMENT(P_SEGMENT_NAME  IN VARCHAR2,
+                                     P_SEGMENT_VALUE IN VARCHAR2) IS
+         L_SEGMENT_KEY VARCHAR2(500);
+      BEGIN
+         IF P_SEGMENT_VALUE IS NULL THEN
+            RETURN;
+         END IF;
+
+         L_SEGMENT_KEY := P_SEGMENT_NAME || '|' || P_SEGMENT_VALUE;
+
+         IF NOT L_SEGMENT_VALUE_MAP.EXISTS(L_SEGMENT_KEY) THEN
+            L_SEGMENT_VALUE_MAP(L_SEGMENT_KEY) := 'Y';
+            L_SEGMENT_VALUE_LIST.EXTEND;
+            L_SEGMENT_VALUE_LIST(L_SEGMENT_VALUE_LIST.COUNT) := L_SEGMENT_KEY;
+         END IF;
+      END ADD_DISTINCT_SEGMENT;
    BEGIN
       LOG_MSG(L_API_NAME || ' 开始处理', L_API_NAME);
 
@@ -2533,9 +2602,171 @@ END CUX_DOC_HEC_PCK;
                                     X_RETURN_MESG   => X_RETURN_MESG);
       RAISE_EXCEPTION(X_RETURN_STATUS);
 
-      -- 1.1 解析 LINE 数组异常时保留原始 SQLERRM，便于定位报文结构问题。
+      -- 2.1 使用 JSON_TABLE 一次性展开 LINE 数组，避免大批量行逐行 PLJSON 解析超时。
+      L_ALL_LINE_MSG := NULL;
       BEGIN
-         L_JSON_LIST := JSON_EXT.GET_JSON_LIST(L_JSON_DATA, 'LINE');
+         FOR REC_LINE IN (SELECT JT.*
+                            FROM JSON_TABLE(P_REQUEST_DATA,
+                                            '$.LINE[*]'
+                                            COLUMNS(RN FOR ORDINALITY,
+                                                    SOURCE_LINE_ID VARCHAR2(4000) PATH '$.SOURCE_LINE_ID' NULL ON ERROR,
+                                                    LINE_NUMBER_TXT VARCHAR2(4000) PATH '$.LINE_NUMBER' NULL ON ERROR,
+                                                    DESCRIPTION VARCHAR2(4000) PATH '$.DESCRIPTION' NULL ON ERROR,
+                                                    ENTERED_AMOUNT_TXT VARCHAR2(4000) PATH '$.ENTERED_AMOUNT' NULL ON ERROR,
+                                                    PO_NUMBER VARCHAR2(4000) PATH '$.PO_NUMBER' NULL ON ERROR,
+                                                    ITEM_CODE VARCHAR2(4000) PATH '$.ITEM_CODE' NULL ON ERROR,
+                                                    MATCH_QUANTITY_TXT VARCHAR2(4000) PATH '$.MATCH_QUANTITY' NULL ON ERROR,
+                                                    ATTRIBUTE1 VARCHAR2(4000) PATH '$.ATTRIBUTE1' NULL ON ERROR,
+                                                    ATTRIBUTE2 VARCHAR2(4000) PATH '$.ATTRIBUTE2' NULL ON ERROR,
+                                                    ATTRIBUTE3 VARCHAR2(4000) PATH '$.ATTRIBUTE3' NULL ON ERROR,
+                                                    ATTRIBUTE4 VARCHAR2(4000) PATH '$.ATTRIBUTE4' NULL ON ERROR,
+                                                    ATTRIBUTE5 VARCHAR2(4000) PATH '$.ATTRIBUTE5' NULL ON ERROR,
+                                                    ATTRIBUTE6 VARCHAR2(4000) PATH '$.ATTRIBUTE6' NULL ON ERROR,
+                                                    ATTRIBUTE7 VARCHAR2(4000) PATH '$.ATTRIBUTE7' NULL ON ERROR,
+                                                    ATTRIBUTE8 VARCHAR2(4000) PATH '$.ATTRIBUTE8' NULL ON ERROR,
+                                                    ATTRIBUTE9 VARCHAR2(4000) PATH '$.ATTRIBUTE9' NULL ON ERROR,
+                                                    ATTRIBUTE10 VARCHAR2(4000) PATH '$.ATTRIBUTE10' NULL ON ERROR,
+                                                    ATTRIBUTE11 VARCHAR2(4000) PATH '$.ATTRIBUTE11' NULL ON ERROR,
+                                                    ATTRIBUTE12 VARCHAR2(4000) PATH '$.ATTRIBUTE12' NULL ON ERROR,
+                                                    ATTRIBUTE13 VARCHAR2(4000) PATH '$.ATTRIBUTE13' NULL ON ERROR,
+                                                    ATTRIBUTE14 VARCHAR2(4000) PATH '$.ATTRIBUTE14' NULL ON ERROR,
+                                                    ATTRIBUTE15 VARCHAR2(4000) PATH '$.ATTRIBUTE15' NULL ON ERROR,
+                                                    CODE_COMBINATION_ID_TXT VARCHAR2(4000) PATH '$.CODE_COMBINATION_ID' NULL ON ERROR,
+                                                    SEGMENT1 VARCHAR2(4000) PATH '$.SEGMENT1' NULL ON ERROR,
+                                                    SEGMENT2 VARCHAR2(4000) PATH '$.SEGMENT2' NULL ON ERROR,
+                                                    SEGMENT3 VARCHAR2(4000) PATH '$.SEGMENT3' NULL ON ERROR,
+                                                    SEGMENT4 VARCHAR2(4000) PATH '$.SEGMENT4' NULL ON ERROR,
+                                                    SEGMENT5 VARCHAR2(4000) PATH '$.SEGMENT5' NULL ON ERROR,
+                                                    SEGMENT6 VARCHAR2(4000) PATH '$.SEGMENT6' NULL ON ERROR,
+                                                    SEGMENT7 VARCHAR2(4000) PATH '$.SEGMENT7' NULL ON ERROR,
+                                                    SEGMENT8 VARCHAR2(4000) PATH '$.SEGMENT8' NULL ON ERROR,
+                                                    SEGMENT9 VARCHAR2(4000) PATH '$.SEGMENT9' NULL ON ERROR,
+                                                    SEGMENT10 VARCHAR2(4000) PATH '$.SEGMENT10' NULL ON ERROR,
+                                                    SEGMENT11 VARCHAR2(4000) PATH '$.SEGMENT11' NULL ON ERROR,
+                                                    SEGMENT12 VARCHAR2(4000) PATH '$.SEGMENT12' NULL ON ERROR,
+                                                    SEGMENT13 VARCHAR2(4000) PATH '$.SEGMENT13' NULL ON ERROR,
+                                                    SEGMENT14 VARCHAR2(4000) PATH '$.SEGMENT14' NULL ON ERROR,
+                                                    SEGMENT15 VARCHAR2(4000) PATH '$.SEGMENT15' NULL ON ERROR)) JT
+                           ORDER BY JT.RN) LOOP
+            L_RAW_LINE_COUNT := REC_LINE.RN;
+            L_LINE_REC       := NULL;
+            L_LINE_MSG       := NULL;
+
+            -- 2.1.1 行字段赋值仍落到表 %ROWTYPE，长度和数字格式错误按原始行号返回。
+            BEGIN
+               L_LINE_REC.INVOICE_INTERFACE_ID := L_HEADER_REC.INVOICE_INTERFACE_ID;
+               L_LINE_REC.INVOICE_LINE_ID      := EMSTOERP.CUX_REIMB_INVOICE_L_S.NEXTVAL;
+               L_LINE_REC.SOURCE_LINE_ID       := REC_LINE.SOURCE_LINE_ID;
+               L_LINE_REC.LINE_NUMBER          := NVL(GET_NUMBER_TEXT_VALUE(REC_LINE.LINE_NUMBER_TXT, 'LINE_NUMBER'),
+                                                      REC_LINE.RN);
+               L_LINE_REC.DESCRIPTION          := REC_LINE.DESCRIPTION;
+               L_LINE_REC.ENTERED_AMOUNT       := GET_NUMBER_TEXT_VALUE(REC_LINE.ENTERED_AMOUNT_TXT, 'ENTERED_AMOUNT');
+               L_LINE_REC.PO_NUMBER            := REC_LINE.PO_NUMBER;
+               L_LINE_REC.ITEM_CODE            := REC_LINE.ITEM_CODE;
+               L_LINE_REC.MATCH_QUANTITY       := GET_NUMBER_TEXT_VALUE(REC_LINE.MATCH_QUANTITY_TXT, 'MATCH_QUANTITY');
+               L_LINE_REC.ATTRIBUTE1           := REC_LINE.ATTRIBUTE1;
+               L_LINE_REC.ATTRIBUTE2           := REC_LINE.ATTRIBUTE2;
+               L_LINE_REC.ATTRIBUTE3           := REC_LINE.ATTRIBUTE3;
+               L_LINE_REC.ATTRIBUTE4           := REC_LINE.ATTRIBUTE4;
+               L_LINE_REC.ATTRIBUTE5           := REC_LINE.ATTRIBUTE5;
+               L_LINE_REC.ATTRIBUTE6           := REC_LINE.ATTRIBUTE6;
+               L_LINE_REC.ATTRIBUTE7           := REC_LINE.ATTRIBUTE7;
+               L_LINE_REC.ATTRIBUTE8           := REC_LINE.ATTRIBUTE8;
+               L_LINE_REC.ATTRIBUTE9           := REC_LINE.ATTRIBUTE9;
+               L_LINE_REC.ATTRIBUTE10          := REC_LINE.ATTRIBUTE10;
+               L_LINE_REC.ATTRIBUTE11          := REC_LINE.ATTRIBUTE11;
+               L_LINE_REC.ATTRIBUTE12          := REC_LINE.ATTRIBUTE12;
+               L_LINE_REC.ATTRIBUTE13          := REC_LINE.ATTRIBUTE13;
+               L_LINE_REC.ATTRIBUTE14          := REC_LINE.ATTRIBUTE14;
+               L_LINE_REC.ATTRIBUTE15          := REC_LINE.ATTRIBUTE15;
+               L_LINE_REC.CODE_COMBINATION_ID  := GET_NUMBER_TEXT_VALUE(REC_LINE.CODE_COMBINATION_ID_TXT, 'CODE_COMBINATION_ID');
+               L_LINE_REC.SEGMENT1             := REC_LINE.SEGMENT1;
+               L_LINE_REC.SEGMENT2             := REC_LINE.SEGMENT2;
+               L_LINE_REC.SEGMENT3             := REC_LINE.SEGMENT3;
+               L_LINE_REC.SEGMENT4             := REC_LINE.SEGMENT4;
+               L_LINE_REC.SEGMENT5             := REC_LINE.SEGMENT5;
+               L_LINE_REC.SEGMENT6             := REC_LINE.SEGMENT6;
+               L_LINE_REC.SEGMENT7             := REC_LINE.SEGMENT7;
+               L_LINE_REC.SEGMENT8             := REC_LINE.SEGMENT8;
+               L_LINE_REC.SEGMENT9             := REC_LINE.SEGMENT9;
+               L_LINE_REC.SEGMENT10            := REC_LINE.SEGMENT10;
+               L_LINE_REC.SEGMENT11            := REC_LINE.SEGMENT11;
+               L_LINE_REC.SEGMENT12            := REC_LINE.SEGMENT12;
+               L_LINE_REC.SEGMENT13            := REC_LINE.SEGMENT13;
+               L_LINE_REC.SEGMENT14            := REC_LINE.SEGMENT14;
+               L_LINE_REC.SEGMENT15            := REC_LINE.SEGMENT15;
+               L_LINE_REC.PROCESS_STATUS       := G_NEW_STATUS;
+               L_LINE_REC.PROCESS_MSG          := NULL;
+               L_LINE_REC.CREATION_DATE        := SYSDATE;
+               L_LINE_REC.CREATED_BY           := GET_USER_ID;
+               L_LINE_REC.LAST_UPDATE_DATE     := SYSDATE;
+               L_LINE_REC.LAST_UPDATED_BY      := GET_USER_ID;
+               L_LINE_REC.LAST_UPDATE_LOGIN    := GET_LOGIN_ID;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_LINE_MSG := '第' || REC_LINE.RN || '行解析失败:' ||
+                                REGEXP_REPLACE(REPLACE_LINE_FEED(SQLERRM),
+                                               '^ORA-[0-9]+: ',
+                                               '');
+                  APPEND_RETURN_MSG(L_LINE_MSG || ';', L_ALL_LINE_MSG);
+                  LOG_MSG('发票行解析失败，行序号=' || REC_LINE.RN || '：' || SQLERRM,
+                          L_API_NAME);
+            END;
+
+            IF L_LINE_MSG IS NULL THEN
+               ADD_REQUIRED_MSG(L_LINE_REC.SOURCE_LINE_ID, '第' || REC_LINE.RN || '行.SOURCE_LINE_ID', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.ENTERED_AMOUNT, '第' || REC_LINE.RN || '行.ENTERED_AMOUNT', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.SEGMENT1, '第' || REC_LINE.RN || '行.SEGMENT1', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.SEGMENT2, '第' || REC_LINE.RN || '行.SEGMENT2', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.SEGMENT3, '第' || REC_LINE.RN || '行.SEGMENT3', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.SEGMENT4, '第' || REC_LINE.RN || '行.SEGMENT4', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.SEGMENT5, '第' || REC_LINE.RN || '行.SEGMENT5', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.SEGMENT6, '第' || REC_LINE.RN || '行.SEGMENT6', L_LINE_MSG);
+               ADD_REQUIRED_MSG(L_LINE_REC.SEGMENT7, '第' || REC_LINE.RN || '行.SEGMENT7', L_LINE_MSG);
+
+               L_DUP_KEY := TO_CHAR(L_LINE_REC.LINE_NUMBER);
+               IF L_SEEN_LINE_MAP.EXISTS(L_DUP_KEY) THEN
+                  APPEND_RETURN_MSG('第' || REC_LINE.RN || '行.LINE_NUMBER重复，值=' ||
+                                    L_DUP_KEY || ';',
+                                    L_LINE_MSG);
+               ELSE
+                  L_SEEN_LINE_MAP(L_DUP_KEY) := 'Y';
+               END IF;
+
+               L_DUP_KEY := NVL(L_LINE_REC.SOURCE_LINE_ID, '#NULL#');
+               IF L_SEEN_SRC_MAP.EXISTS(L_DUP_KEY) THEN
+                  APPEND_RETURN_MSG('第' || REC_LINE.RN || '行.SOURCE_LINE_ID重复，值=' ||
+                                    L_DUP_KEY || ';',
+                                    L_LINE_MSG);
+               ELSE
+                  L_SEEN_SRC_MAP(L_DUP_KEY) := 'Y';
+               END IF;
+
+               IF L_LINE_MSG IS NULL THEN
+               L_LINE_COUNT := L_LINE_COUNT + 1;
+               -- 记录行金额是否存在 NULL，用于头行金额一致性校验前提判断
+               IF L_LINE_REC.ENTERED_AMOUNT IS NULL THEN
+                  L_LINE_HAS_NULL_AMOUNT := TRUE;
+               END IF;
+               L_LINE_AMOUNT_TOTAL := L_LINE_AMOUNT_TOTAL + NVL(L_LINE_REC.ENTERED_AMOUNT, 0);
+               L_LINE_TBL(L_LINE_COUNT) := L_LINE_REC;
+               L_LINE_NO_MAP(L_LINE_COUNT) := REC_LINE.RN;
+               -- 2.1.2 解析成功的行同步收集 distinct 校验键，后续批量 SQL 不再重复解析大 JSON。
+               ADD_DISTINCT_PO(L_LINE_REC.PO_NUMBER);
+               ADD_DISTINCT_SEGMENT('SEGMENT1', L_LINE_REC.SEGMENT1);
+               ADD_DISTINCT_SEGMENT('SEGMENT2', L_LINE_REC.SEGMENT2);
+               ADD_DISTINCT_SEGMENT('SEGMENT3', L_LINE_REC.SEGMENT3);
+               ADD_DISTINCT_SEGMENT('SEGMENT4', L_LINE_REC.SEGMENT4);
+               ADD_DISTINCT_SEGMENT('SEGMENT5', L_LINE_REC.SEGMENT5);
+               ADD_DISTINCT_SEGMENT('SEGMENT6', L_LINE_REC.SEGMENT6);
+               ADD_DISTINCT_SEGMENT('SEGMENT7', L_LINE_REC.SEGMENT7);
+               ELSE
+                  APPEND_RETURN_MSG(L_LINE_MSG || ';', L_ALL_LINE_MSG);
+                  LOG_MSG('发票行基础校验失败，行序号=' || REC_LINE.RN || '：' || L_LINE_MSG,
+                          L_API_NAME);
+               END IF;
+            END IF;
+         END LOOP;
       EXCEPTION
          WHEN OTHERS THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
@@ -2544,132 +2775,260 @@ END CUX_DOC_HEC_PCK;
             RAISE FND_API.G_EXC_ERROR;
       END;
 
-      IF L_JSON_LIST IS NULL THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '字段【LINE】不能为空，且必须是发票行数组;';
-         LOG_MSG(X_RETURN_MESG, L_API_NAME);
-         RAISE FND_API.G_EXC_ERROR;
-      END IF;
-
-      IF L_JSON_LIST.COUNT = 0 THEN
+      IF L_RAW_LINE_COUNT = 0 THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '字段【LINE】不能为空，至少需要一条发票行;';
          LOG_MSG(X_RETURN_MESG, L_API_NAME);
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      -- 2.1 行校验收集全部错误后统一返回，不再遇到首个错误即停止。
-      L_ALL_LINE_MSG := NULL;
-      LOG_MSG('应付发票LINE数组解析完成，行数=' || L_JSON_LIST.COUNT, L_API_NAME);
-      FOR I IN 1 .. L_JSON_LIST.COUNT LOOP
-         L_LINE_REC       := NULL;
-         L_LINE_MSG       := NULL;
-         L_HAS_LINE_ERROR := FALSE;
-
-         -- 2.1 捕获行级解析异常，数字和日期格式错误按原始 LINE 行号汇总返回。
-         BEGIN
-            L_LINE_JSON := JSON(L_JSON_LIST.GET(I));
-
-            PARSE_REIMB_INVOICE_LINE(P_LINE_JSON  => L_LINE_JSON,
-                                     P_HEADER_ID  => L_HEADER_REC.INVOICE_INTERFACE_ID,
-                                     P_LINE_INDEX => I,
-                                     X_LINE_REC   => L_LINE_REC);
-         EXCEPTION
-            WHEN OTHERS THEN
-               L_HAS_LINE_ERROR := TRUE;
-               X_RETURN_STATUS  := FND_API.G_RET_STS_ERROR;
-               L_LINE_MSG       := '第' || I || '行解析失败:' ||
-                                   REGEXP_REPLACE(REPLACE_LINE_FEED(SQLERRM),
-                                                  '^ORA-[0-9]+: ',
-                                                  '');
-               APPEND_RETURN_MSG(L_LINE_MSG || ';', L_ALL_LINE_MSG);
-               LOG_MSG('发票行解析失败，行序号=' || I || '：' || SQLERRM,
-                       L_API_NAME);
-         END;
-
-         IF NOT L_HAS_LINE_ERROR THEN
-             VALIDATE_REIMB_INVOICE_LINE(P_LINE_REC      => L_LINE_REC,
-                                         P_LINE_INDEX    => I,
-                                         P_COMPANY_CODE  => L_HEADER_REC.ORG_ID,
-                                         P_HEADER_VENDOR_ID => L_HEADER_REC.VENDOR_ID,
-                                         P_HEADER_VENDOR_SITE_ID => L_HEADER_REC.VENDOR_SITE_ID,
-                                         X_RETURN_STATUS => X_RETURN_STATUS,
-                                         X_RETURN_MESG   => L_LINE_MSG);
-
-            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-               L_HAS_LINE_ERROR := TRUE;
-               APPEND_RETURN_MSG(L_LINE_MSG || ';', L_ALL_LINE_MSG);
-               LOG_MSG('发票行校验失败，行序号=' || I || '：' || L_LINE_MSG, L_API_NAME);
-            ELSE
-            L_DUP_KEY := TO_CHAR(L_LINE_REC.LINE_NUMBER);
-            IF L_SEEN_LINE_MAP.EXISTS(L_DUP_KEY) THEN
-               L_HAS_LINE_ERROR := TRUE;
-               APPEND_RETURN_MSG('第' || I || '行.LINE_NUMBER重复，值=' ||
-                                 L_DUP_KEY || ';',
-                                 L_ALL_LINE_MSG);
-            ELSE
-               L_SEEN_LINE_MAP(L_DUP_KEY) := 'Y';
-            END IF;
-
-            L_DUP_KEY := NVL(L_LINE_REC.SOURCE_LINE_ID, '#NULL#');
-            IF L_SEEN_SRC_MAP.EXISTS(L_DUP_KEY) THEN
-               L_HAS_LINE_ERROR := TRUE;
-               APPEND_RETURN_MSG('第' || I || '行.SOURCE_LINE_ID重复，值=' ||
-                                 L_DUP_KEY || ';',
-                                 L_ALL_LINE_MSG);
-            ELSE
-               L_SEEN_SRC_MAP(L_DUP_KEY) := 'Y';
-            END IF;
-
-            IF NOT L_HAS_LINE_ERROR THEN
-               L_LINE_COUNT := L_LINE_COUNT + 1;
-               -- 记录行金额是否存在 NULL，用于头行金额一致性校验前提判断
-               IF L_LINE_REC.ENTERED_AMOUNT IS NULL THEN
-                  L_LINE_HAS_NULL_AMOUNT := TRUE;
-               END IF;
-               L_LINE_AMOUNT_TOTAL := L_LINE_AMOUNT_TOTAL + NVL(L_LINE_REC.ENTERED_AMOUNT, 0);
-               L_LINE_TBL(L_LINE_COUNT) := L_LINE_REC;
-               L_LINE_NO_MAP(L_LINE_COUNT) := I;
-            END IF;
-            END IF;
-         END IF;
-      END LOOP;
+      LOG_MSG('应付发票LINE数组解析完成，行数=' || L_RAW_LINE_COUNT, L_API_NAME);
 
       IF L_ALL_LINE_MSG IS NOT NULL THEN
          X_RETURN_MESG := L_ALL_LINE_MSG;
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
-      -- 3.0.1 同一张发票的所有行必须 PO 状态一致：
-      --       要么全部带 PO（PO_NUMBER 不为空），要么全部不带（PO_NUMBER 为空）。
-      --       业务上不接受"混合发票"（部分行带 PO、部分行不带 PO）。
-      DECLARE
-         L_HAS_PO_LINE     BOOLEAN := FALSE;
-         L_HAS_NON_PO_LINE BOOLEAN := FALSE;
-      BEGIN
-         FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
-            IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
-               L_HAS_PO_LINE := TRUE;
-            ELSE
-               L_HAS_NON_PO_LINE := TRUE;
-            END IF;
-            IF L_HAS_PO_LINE AND L_HAS_NON_PO_LINE THEN
-               EXIT;
-            END IF;
-         END LOOP;
+      -- 2.2 按 DISTINCT PO_NUMBER 批量校验 PO 头和供应商/地点，避免上千行重复访问 PO_HEADERS_ALL。
+      IF L_PO_NUMBER_LIST.COUNT > 0 THEN
+         DECLARE
+            L_ORG_ID    HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+            L_ORG_COUNT NUMBER := 0;
+         BEGIN
+          SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
+                 MAX(HOU.ORGANIZATION_ID)
+            INTO L_ORG_COUNT,
+                L_ORG_ID
+           FROM HR_OPERATING_UNITS HOU
+          WHERE CASE
+                   WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                    TO_NUMBER(HOU.SHORT_CODE)
+                END = L_HEADER_REC.ORG_ID
+            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
+                                   AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
 
-         IF L_HAS_PO_LINE AND L_HAS_NON_PO_LINE THEN
-            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MESG   := '同一张发票的所有行必须 PO 状态一致，' ||
-                               '要么全部带 PO（PO_NUMBER 不为空），要么全部不带；' ||
-                               '不允许混合，请检查行级 PO_NUMBER;';
-            LOG_MSG(X_RETURN_MESG, L_API_NAME);
-            RAISE FND_API.G_EXC_ERROR;
+            IF L_ORG_COUNT = 1 THEN
+             FOR REC_PO IN (SELECT L.PO_NUMBER,
+                                   COUNT(DISTINCT PH.PO_HEADER_ID) PO_COUNT,
+                                   MAX(PH.VENDOR_ID) VENDOR_ID,
+                                   MAX(PH.VENDOR_SITE_ID) VENDOR_SITE_ID
+                              FROM (SELECT COLUMN_VALUE PO_NUMBER
+                                      FROM TABLE(CAST(L_PO_NUMBER_LIST AS SYS.ODCIVARCHAR2LIST))) L
+                              LEFT JOIN PO_HEADERS_ALL PH
+                                ON PH.SEGMENT1 = L.PO_NUMBER
+                              AND PH.ORG_ID = L_ORG_ID
+                              AND PH.TYPE_LOOKUP_CODE = 'STANDARD'
+                              AND NVL(PH.ENABLED_FLAG, 'Y') = 'Y'
+                              AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PH.START_DATE_ACTIVE),
+                                                             TRUNC(SYSDATE))
+                                                     AND NVL(TRUNC(PH.END_DATE_ACTIVE),
+                                                             TRUNC(SYSDATE))
+                              AND NVL(PH.CANCEL_FLAG, 'N') = 'N'
+                              AND NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED')
+                             GROUP BY L.PO_NUMBER) LOOP
+                L_PO_COUNT_MAP(REC_PO.PO_NUMBER) := REC_PO.PO_COUNT;
+                L_PO_VENDOR_ID_MAP(REC_PO.PO_NUMBER) := REC_PO.VENDOR_ID;
+                L_PO_VENDOR_SITE_ID_MAP(REC_PO.PO_NUMBER) := REC_PO.VENDOR_SITE_ID;
+             END LOOP;
+            END IF;
+
+            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+             IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
+                IF L_ORG_COUNT = 0 THEN
+                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER: 公司编码【ORG_ID=' ||
+                                    L_HEADER_REC.ORG_ID || '】不存在或已失效，无法校验 PO 归属; ',
+                                    L_ALL_LINE_MSG);
+               ELSIF L_ORG_COUNT > 1 THEN
+                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER: 公司编码【ORG_ID=' ||
+                                    L_HEADER_REC.ORG_ID || '】匹配到多个有效 OU，无法校验 PO 归属; ',
+                                    L_ALL_LINE_MSG);
+               ELSIF NOT L_PO_COUNT_MAP.EXISTS(L_LINE_TBL(I).PO_NUMBER)
+                     OR NVL(L_PO_COUNT_MAP(L_LINE_TBL(I).PO_NUMBER), 0) = 0 THEN
+                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER 取值【' ||
+                                    L_LINE_TBL(I).PO_NUMBER ||
+                                    '】不存在、已失效、已取消/关闭，或不属于当前公司; ',
+                                    L_ALL_LINE_MSG);
+               ELSIF L_PO_COUNT_MAP(L_LINE_TBL(I).PO_NUMBER) > 1 THEN
+                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER 取值【' ||
+                                    L_LINE_TBL(I).PO_NUMBER ||
+                                    '】在当前公司匹配到多个有效标准采购订单; ',
+                                    L_ALL_LINE_MSG);
+               ELSIF NVL(L_PO_VENDOR_ID_MAP(L_LINE_TBL(I).PO_NUMBER), -1) <>
+                     NVL(L_HEADER_REC.VENDOR_ID, -1)
+                     OR NVL(L_PO_VENDOR_SITE_ID_MAP(L_LINE_TBL(I).PO_NUMBER), -1) <>
+                        NVL(L_HEADER_REC.VENDOR_SITE_ID, -1) THEN
+                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER 取值【' ||
+                                    L_LINE_TBL(I).PO_NUMBER ||
+                                    '】对应采购订单供应商/地点与发票头不一致，PO供应商ID=' ||
+                                    NVL(TO_CHAR(L_PO_VENDOR_ID_MAP(L_LINE_TBL(I).PO_NUMBER)), '<空>') ||
+                                    '，PO供应商地点ID=' ||
+                                    NVL(TO_CHAR(L_PO_VENDOR_SITE_ID_MAP(L_LINE_TBL(I).PO_NUMBER)), '<空>') ||
+                                    '，发票头供应商ID=' ||
+                                    NVL(TO_CHAR(L_HEADER_REC.VENDOR_ID), '<空>') ||
+                                    '，发票头供应商地点ID=' ||
+                                    NVL(TO_CHAR(L_HEADER_REC.VENDOR_SITE_ID), '<空>') || '; ',
+                                    L_ALL_LINE_MSG);
+                END IF;
+             END IF;
+            END LOOP;
+         END;
+      END IF;
+
+      -- 2.3 按 DISTINCT 段值批量校验 SEGMENT1~SEGMENT7，避免每行重复访问值集。
+      DECLARE
+         L_CHART_OF_ACCOUNTS_ID NUMBER;
+         L_SEGMENT_META_COUNT   NUMBER := 0;
+
+         PROCEDURE APPEND_SEGMENT_ERROR(P_LINE_INDEX    IN NUMBER,
+                                        P_SEGMENT_NAME  IN VARCHAR2,
+                                        P_SEGMENT_VALUE IN VARCHAR2) IS
+            L_SEGMENT_KEY VARCHAR2(500);
+         BEGIN
+            IF P_SEGMENT_VALUE IS NULL THEN
+               RETURN;
+            END IF;
+
+            L_SEGMENT_KEY := P_SEGMENT_NAME || '|' || P_SEGMENT_VALUE;
+            IF L_SEGMENT_MSG_MAP.EXISTS(L_SEGMENT_KEY) THEN
+               APPEND_RETURN_MSG('第' || P_LINE_INDEX || '行.' ||
+                                 L_SEGMENT_MSG_MAP(L_SEGMENT_KEY),
+                                 L_ALL_LINE_MSG);
+            END IF;
+         END APPEND_SEGMENT_ERROR;
+      BEGIN
+         SELECT SOB.CHART_OF_ACCOUNTS_ID
+           INTO L_CHART_OF_ACCOUNTS_ID
+           FROM HR_OPERATING_UNITS HOU,
+                GL_SETS_OF_BOOKS SOB
+          WHERE SOB.SET_OF_BOOKS_ID = TO_NUMBER(HOU.SET_OF_BOOKS_ID)
+            AND HOU.SHORT_CODE = TO_CHAR(L_HEADER_REC.ORG_ID);
+
+         SELECT COUNT(1)
+           INTO L_SEGMENT_META_COUNT
+           FROM FND_ID_FLEX_SEGMENTS FIF
+          WHERE FIF.APPLICATION_ID = 101
+            AND FIF.ID_FLEX_CODE = 'GL#'
+            AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+            AND FIF.ENABLED_FLAG = 'Y'
+            AND FIF.APPLICATION_COLUMN_NAME IN
+                ('SEGMENT1',
+                 'SEGMENT2',
+                 'SEGMENT3',
+                 'SEGMENT4',
+                 'SEGMENT5',
+                 'SEGMENT6',
+                 'SEGMENT7');
+
+         IF L_SEGMENT_META_COUNT <> 7 THEN
+            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+               APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.SEGMENT1~SEGMENT7: 账套【' ||
+                                 L_CHART_OF_ACCOUNTS_ID ||
+                                 '】未配置完整的 7 段科目结构，当前段定义数=' ||
+                                 L_SEGMENT_META_COUNT || '; ',
+                                 L_ALL_LINE_MSG);
+            END LOOP;
+         ELSE
+            FOR REC_SEG IN (WITH DISTINCT_VALUES AS
+                                (SELECT SUBSTR(COLUMN_VALUE, 1, 8) SEGMENT_NAME,
+                                        SUBSTR(COLUMN_VALUE, 10) SEGMENT_VALUE
+                                   FROM TABLE(CAST(L_SEGMENT_VALUE_LIST AS SYS.ODCIVARCHAR2LIST))),
+                               SEGMENT_META AS
+                                (SELECT FIF.APPLICATION_COLUMN_NAME,
+                                        FIF.FLEX_VALUE_SET_ID,
+                                        FVS.FLEX_VALUE_SET_NAME
+                                   FROM FND_ID_FLEX_SEGMENTS FIF,
+                                        FND_FLEX_VALUE_SETS FVS
+                                  WHERE FVS.FLEX_VALUE_SET_ID = FIF.FLEX_VALUE_SET_ID
+                                    AND FIF.APPLICATION_ID = 101
+                                    AND FIF.ID_FLEX_CODE = 'GL#'
+                                    AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
+                                    AND FIF.ENABLED_FLAG = 'Y'
+                                    AND FIF.APPLICATION_COLUMN_NAME IN
+                                        ('SEGMENT1',
+                                         'SEGMENT2',
+                                         'SEGMENT3',
+                                         'SEGMENT4',
+                                         'SEGMENT5',
+                                         'SEGMENT6',
+                                         'SEGMENT7'))
+                               SELECT DV.SEGMENT_NAME,
+                                      DV.SEGMENT_VALUE,
+                                      SM.FLEX_VALUE_SET_NAME,
+                                      COUNT(FFV.FLEX_VALUE) VALUE_COUNT,
+                                      SUM(CASE
+                                             WHEN NVL(FFV.SUMMARY_FLAG, 'N') = 'Y' THEN
+                                              1
+                                             ELSE
+                                              0
+                                          END) PARENT_COUNT
+                                 FROM DISTINCT_VALUES DV
+                                 JOIN SEGMENT_META SM
+                                   ON SM.APPLICATION_COLUMN_NAME = DV.SEGMENT_NAME
+                                 LEFT JOIN FND_FLEX_VALUES FFV
+                                   ON FFV.FLEX_VALUE_SET_ID = SM.FLEX_VALUE_SET_ID
+                                  AND FFV.FLEX_VALUE = DV.SEGMENT_VALUE
+                                  AND NVL(FFV.ENABLED_FLAG, 'Y') = 'Y'
+                                  AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FFV.START_DATE_ACTIVE),
+                                                                 TRUNC(SYSDATE))
+                                                         AND NVL(TRUNC(FFV.END_DATE_ACTIVE),
+                                                                 TRUNC(SYSDATE))
+                                GROUP BY DV.SEGMENT_NAME,
+                                         DV.SEGMENT_VALUE,
+                                         SM.FLEX_VALUE_SET_NAME
+                               HAVING COUNT(FFV.FLEX_VALUE) = 0
+                                   OR NVL(SUM(CASE
+                                                WHEN NVL(FFV.SUMMARY_FLAG, 'N') = 'Y' THEN
+                                                 1
+                                                ELSE
+                                                 0
+                                             END), 0) > 0) LOOP
+               IF REC_SEG.VALUE_COUNT = 0 THEN
+                  L_SEGMENT_MSG_MAP(REC_SEG.SEGMENT_NAME || '|' || REC_SEG.SEGMENT_VALUE) :=
+                     REC_SEG.SEGMENT_NAME || ': 值集【' ||
+                     REC_SEG.FLEX_VALUE_SET_NAME || '】中不存在有效值【' ||
+                     REC_SEG.SEGMENT_VALUE || '】; ';
+               ELSE
+                  L_SEGMENT_MSG_MAP(REC_SEG.SEGMENT_NAME || '|' || REC_SEG.SEGMENT_VALUE) :=
+                     REC_SEG.SEGMENT_NAME || ': 值【' ||
+                     REC_SEG.SEGMENT_VALUE || '】为父值，不允许接收; ';
+               END IF;
+            END LOOP;
+
+            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+               APPEND_SEGMENT_ERROR(L_LINE_NO_MAP(I), 'SEGMENT1', L_LINE_TBL(I).SEGMENT1);
+               APPEND_SEGMENT_ERROR(L_LINE_NO_MAP(I), 'SEGMENT2', L_LINE_TBL(I).SEGMENT2);
+               APPEND_SEGMENT_ERROR(L_LINE_NO_MAP(I), 'SEGMENT3', L_LINE_TBL(I).SEGMENT3);
+               APPEND_SEGMENT_ERROR(L_LINE_NO_MAP(I), 'SEGMENT4', L_LINE_TBL(I).SEGMENT4);
+               APPEND_SEGMENT_ERROR(L_LINE_NO_MAP(I), 'SEGMENT5', L_LINE_TBL(I).SEGMENT5);
+               APPEND_SEGMENT_ERROR(L_LINE_NO_MAP(I), 'SEGMENT6', L_LINE_TBL(I).SEGMENT6);
+               APPEND_SEGMENT_ERROR(L_LINE_NO_MAP(I), 'SEGMENT7', L_LINE_TBL(I).SEGMENT7);
+            END LOOP;
          END IF;
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+               APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) ||
+                                 '行.SEGMENT1~SEGMENT7: 未找到公司编码【' ||
+                                 L_HEADER_REC.ORG_ID || '】对应的账套科目结构; ',
+                                 L_ALL_LINE_MSG);
+            END LOOP;
+         WHEN TOO_MANY_ROWS THEN
+            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+               APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) ||
+                                 '行.SEGMENT1~SEGMENT7: 公司编码【' ||
+                                 L_HEADER_REC.ORG_ID || '】匹配到多个账套科目结构; ',
+                                 L_ALL_LINE_MSG);
+            END LOOP;
+         WHEN INVALID_NUMBER THEN
+            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+               APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) ||
+                                 '行.SEGMENT1~SEGMENT7: 公司编码【' ||
+                                 L_HEADER_REC.ORG_ID || '】对应账套ID不是数字; ',
+                                 L_ALL_LINE_MSG);
+            END LOOP;
       END;
 
-      -- 3.0.1.1 接收期间 PO 匹配行防重复：
+      -- 2.4 接收期间 PO 匹配行防重复：
       --         1）PO_NUMBER + ITEM_CODE 均有值且 MATCH_QUANTITY 为空时，同一组合不允许重复；
       --         2）只有 PO_NUMBER 有值且 MATCH_QUANTITY 为空时，PO_NUMBER 不允许重复；
       --         3）两种 PO 匹配方式混合时，按 PO_NUMBER 不重复校验；
@@ -2681,13 +3040,21 @@ END CUX_DOC_HEC_PCK;
             L_HAS_FULL_PO_ITEM_LINE BOOLEAN := FALSE;
             L_HAS_PO_ONLY_LINE      BOOLEAN := FALSE;
             L_HAS_BLANK_PO_LINE     BOOLEAN := FALSE;
+            L_HAS_PO_LINE           BOOLEAN := FALSE;
+            L_HAS_NON_PO_LINE       BOOLEAN := FALSE;
          BEGIN
             L_SEEN_PO_ITEM_MAP.DELETE;
             L_SEEN_PO_NUMBER_MAP.DELETE;
 
-            -- 3.0.1.1.1 首轮按各自模式校验重复，并识别本批行的 PO 匹配模式。
+            -- 2.4.1 首轮按各自模式校验重复，并识别本批行的 PO 匹配模式。
             --             仅 MATCH_QUANTITY 为空的全量匹配行参与重复判断；限量匹配行允许拆行。
             FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
+               IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
+                  L_HAS_PO_LINE := TRUE;
+               ELSE
+                  L_HAS_NON_PO_LINE := TRUE;
+               END IF;
+
                IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL
                   AND L_LINE_TBL(I).ITEM_CODE IS NOT NULL THEN
                   L_HAS_FULL_PO_ITEM_LINE := TRUE;
@@ -2696,13 +3063,11 @@ END CUX_DOC_HEC_PCK;
 
                   IF L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
                      IF L_SEEN_PO_ITEM_MAP.EXISTS(L_PO_ITEM_KEY) THEN
-                        X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-                        X_RETURN_MESG   := '同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER+ITEM_CODE重复，' ||
-                                           'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                           '，ITEM_CODE=' || L_LINE_TBL(I).ITEM_CODE ||
-                                           '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
-                        LOG_MSG(X_RETURN_MESG, L_API_NAME);
-                        RAISE FND_API.G_EXC_ERROR;
+                        APPEND_RETURN_MSG('同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER+ITEM_CODE重复，' ||
+                                          'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                          '，ITEM_CODE=' || L_LINE_TBL(I).ITEM_CODE ||
+                                          '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';',
+                                          L_ALL_LINE_MSG);
                      END IF;
 
                      L_SEEN_PO_ITEM_MAP(L_PO_ITEM_KEY) := 'Y';
@@ -2713,12 +3078,10 @@ END CUX_DOC_HEC_PCK;
 
                   IF L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
                      IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
-                        X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-                        X_RETURN_MESG   := '同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER重复，' ||
-                                           'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                           '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
-                        LOG_MSG(X_RETURN_MESG, L_API_NAME);
-                        RAISE FND_API.G_EXC_ERROR;
+                        APPEND_RETURN_MSG('同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER重复，' ||
+                                          'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                          '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';',
+                                          L_ALL_LINE_MSG);
                      END IF;
 
                      L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
@@ -2729,17 +3092,22 @@ END CUX_DOC_HEC_PCK;
                END IF;
             END LOOP;
 
-            -- 3.0.1.1.2 接收期间内，不允许全空接收范围行与明确 PO 匹配行混合。
-            IF L_HAS_BLANK_PO_LINE
-               AND (L_HAS_FULL_PO_ITEM_LINE OR L_HAS_PO_ONLY_LINE) THEN
-               X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-               X_RETURN_MESG   := '同一张发票接收期间内不允许同时存在PO匹配行和无PO无物料行，' ||
-                                  '请检查 PO_NUMBER、ITEM_CODE;';
-               LOG_MSG(X_RETURN_MESG, L_API_NAME);
-               RAISE FND_API.G_EXC_ERROR;
+            IF L_HAS_PO_LINE AND L_HAS_NON_PO_LINE THEN
+               APPEND_RETURN_MSG('同一张发票的所有行必须 PO 状态一致，' ||
+                                 '要么全部带 PO（PO_NUMBER 不为空），要么全部不带；' ||
+                                 '不允许混合，请检查行级 PO_NUMBER;',
+                                 L_ALL_LINE_MSG);
             END IF;
 
-            -- 3.0.1.1.3 PO+物料匹配与仅 PO 匹配混合时，仅 MATCH_QUANTITY 为空的全量匹配行按 PO_NUMBER 不重复校验。
+            -- 2.4.2 接收期间内，不允许全空接收范围行与明确 PO 匹配行混合。
+            IF L_HAS_BLANK_PO_LINE
+               AND (L_HAS_FULL_PO_ITEM_LINE OR L_HAS_PO_ONLY_LINE) THEN
+               APPEND_RETURN_MSG('同一张发票接收期间内不允许同时存在PO匹配行和无PO无物料行，' ||
+                                 '请检查 PO_NUMBER、ITEM_CODE;',
+                                 L_ALL_LINE_MSG);
+            END IF;
+
+            -- 2.4.3 PO+物料匹配与仅 PO 匹配混合时，仅 MATCH_QUANTITY 为空的全量匹配行按 PO_NUMBER 不重复校验。
             IF L_HAS_FULL_PO_ITEM_LINE AND L_HAS_PO_ONLY_LINE THEN
                L_SEEN_PO_NUMBER_MAP.DELETE;
 
@@ -2749,12 +3117,10 @@ END CUX_DOC_HEC_PCK;
                      L_PO_NUMBER_KEY := L_LINE_TBL(I).PO_NUMBER;
 
                      IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
-                        X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-                        X_RETURN_MESG   := '同一张发票接收期间内 PO 匹配方式混合且MATCH_QUANTITY为空时PO_NUMBER重复，' ||
-                                           'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                           '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';';
-                        LOG_MSG(X_RETURN_MESG, L_API_NAME);
-                        RAISE FND_API.G_EXC_ERROR;
+                        APPEND_RETURN_MSG('同一张发票接收期间内 PO 匹配方式混合且MATCH_QUANTITY为空时PO_NUMBER重复，' ||
+                                          'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
+                                          '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';',
+                                          L_ALL_LINE_MSG);
                      END IF;
 
                      L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
@@ -2762,6 +3128,12 @@ END CUX_DOC_HEC_PCK;
                END LOOP;
             END IF;
          END;
+      END IF;
+
+      IF L_ALL_LINE_MSG IS NOT NULL THEN
+         X_RETURN_MESG := L_ALL_LINE_MSG;
+         LOG_MSG('发票行批量校验失败：' || X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
       END IF;
 
       -- V1.1 2026-05-19 echizen_hua: PO 接收匹配前置校验
