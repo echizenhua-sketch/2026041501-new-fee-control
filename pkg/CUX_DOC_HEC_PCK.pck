@@ -2497,6 +2497,7 @@ END CUX_DOC_HEC_PCK;
      V1.1      2026-05-12   echizen_hua       增加接收期间、采购订单号和物料编码落库
      V1.2      2026-06-23   echizen_hua       接收期间内新增 PO 匹配行重复与混合行前置校验
      V1.3      2026-06-25   echizen_hua       LINE 改用 JSON_TABLE 一次解析，并批量校验 PO 与科目段
+     V1.4      2026-06-25   echizen_hua       PO 前置校验调整为整单至少一行有效 PO 即放行
    ===============================================================*/
    PROCEDURE SAVE_REIMB_INVOICE_DOC(P_REQUEST_DATA  IN CLOB,
                                     X_SOURCE_NUM    OUT VARCHAR2,
@@ -2510,13 +2511,7 @@ END CUX_DOC_HEC_PCK;
       L_LINE_NO_MAP   T_INDEX_MAP;
       L_SEEN_LINE_MAP T_VARCHAR_FLAG_MAP;
       L_SEEN_SRC_MAP  T_VARCHAR_FLAG_MAP;
-      L_SEEN_PO_ITEM_MAP   T_VARCHAR_FLAG_MAP;
-      L_SEEN_PO_NUMBER_MAP T_VARCHAR_FLAG_MAP;
-      TYPE T_NUMBER_MAP IS TABLE OF NUMBER INDEX BY VARCHAR2(500);
       TYPE T_MSG_MAP IS TABLE OF VARCHAR2(1000) INDEX BY VARCHAR2(500);
-      L_PO_COUNT_MAP          T_NUMBER_MAP;
-      L_PO_VENDOR_ID_MAP      T_NUMBER_MAP;
-      L_PO_VENDOR_SITE_ID_MAP T_NUMBER_MAP;
       L_SEGMENT_MSG_MAP       T_MSG_MAP;
       L_DISTINCT_PO_MAP       T_VARCHAR_FLAG_MAP;
       L_SEGMENT_VALUE_MAP     T_VARCHAR_FLAG_MAP;
@@ -2530,8 +2525,6 @@ END CUX_DOC_HEC_PCK;
       L_LINE_AMOUNT_TOTAL    NUMBER   := 0;
       L_LINE_HAS_NULL_AMOUNT BOOLEAN  := FALSE;
       L_DUP_KEY       VARCHAR2(500);
-      L_PO_ITEM_KEY   VARCHAR2(500);
-      L_PO_NUMBER_KEY VARCHAR2(500);
       L_BULK_IDX      PLS_INTEGER;
       L_BULK_ERR      PLS_INTEGER;
       E_BULK_ERRORS   EXCEPTION;
@@ -2809,88 +2802,62 @@ END CUX_DOC_HEC_PCK;
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      -- 2.2 按 DISTINCT PO_NUMBER 批量校验 PO 头和供应商/地点，避免上千行重复访问 PO_HEADERS_ALL。
+      -- 2.2 按 DISTINCT PO_NUMBER 批量校验整单是否至少存在一行有效 PO。
+      --     业务要求：只要本单任一 PO 在当前公司下有效，即允许整单进入中间表；
+      --     不再因其它行 PO 无效、PO+ITEM 重复或供应商地点不一致在接收阶段拦截。
       IF L_PO_NUMBER_LIST.COUNT > 0 THEN
          DECLARE
-            L_ORG_ID    HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
-            L_ORG_COUNT NUMBER := 0;
+            L_ORG_ID         HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+            L_ORG_COUNT      NUMBER := 0;
+            L_VALID_PO_COUNT NUMBER := 0;
          BEGIN
-          SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
-                 MAX(HOU.ORGANIZATION_ID)
-            INTO L_ORG_COUNT,
-                L_ORG_ID
-           FROM HR_OPERATING_UNITS HOU
-          WHERE CASE
-                   WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
-                    TO_NUMBER(HOU.SHORT_CODE)
-                END = L_HEADER_REC.ORG_ID
-            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
-                                   AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
+            SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
+                   MAX(HOU.ORGANIZATION_ID)
+              INTO L_ORG_COUNT,
+                   L_ORG_ID
+              FROM HR_OPERATING_UNITS HOU
+             WHERE CASE
+                      WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN
+                       TO_NUMBER(HOU.SHORT_CODE)
+                   END = L_HEADER_REC.ORG_ID
+               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
+                                      AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
 
             IF L_ORG_COUNT = 1 THEN
-             FOR REC_PO IN (SELECT L.PO_NUMBER,
-                                   COUNT(DISTINCT PH.PO_HEADER_ID) PO_COUNT,
-                                   MAX(PH.VENDOR_ID) VENDOR_ID,
-                                   MAX(PH.VENDOR_SITE_ID) VENDOR_SITE_ID
-                              FROM (SELECT COLUMN_VALUE PO_NUMBER
-                                      FROM TABLE(CAST(L_PO_NUMBER_LIST AS SYS.ODCIVARCHAR2LIST))) L
-                              LEFT JOIN PO_HEADERS_ALL PH
-                                ON PH.SEGMENT1 = L.PO_NUMBER
-                              AND PH.ORG_ID = L_ORG_ID
-                              AND PH.TYPE_LOOKUP_CODE = 'STANDARD'
-                              AND NVL(PH.ENABLED_FLAG, 'Y') = 'Y'
-                              AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PH.START_DATE_ACTIVE),
-                                                             TRUNC(SYSDATE))
-                                                     AND NVL(TRUNC(PH.END_DATE_ACTIVE),
-                                                             TRUNC(SYSDATE))
-                              AND NVL(PH.CANCEL_FLAG, 'N') = 'N'
-                              AND NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED')
-                             GROUP BY L.PO_NUMBER) LOOP
-                L_PO_COUNT_MAP(REC_PO.PO_NUMBER) := REC_PO.PO_COUNT;
-                L_PO_VENDOR_ID_MAP(REC_PO.PO_NUMBER) := REC_PO.VENDOR_ID;
-                L_PO_VENDOR_SITE_ID_MAP(REC_PO.PO_NUMBER) := REC_PO.VENDOR_SITE_ID;
-             END LOOP;
+               SELECT COUNT(DISTINCT PH.PO_HEADER_ID)
+                 INTO L_VALID_PO_COUNT
+                 FROM TABLE(CAST(L_PO_NUMBER_LIST AS SYS.ODCIVARCHAR2LIST)) L,
+                      PO_HEADERS_ALL PH
+                WHERE PH.SEGMENT1 = L.COLUMN_VALUE
+                  AND PH.ORG_ID = L_ORG_ID
+                  AND PH.TYPE_LOOKUP_CODE = 'STANDARD'
+                  AND NVL(PH.ENABLED_FLAG, 'Y') = 'Y'
+                  AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(PH.START_DATE_ACTIVE),
+                                                 TRUNC(SYSDATE))
+                                        AND NVL(TRUNC(PH.END_DATE_ACTIVE),
+                                                 TRUNC(SYSDATE))
+                  AND NVL(PH.CANCEL_FLAG, 'N') = 'N'
+                  AND NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED');
             END IF;
 
-            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
-             IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
-                IF L_ORG_COUNT = 0 THEN
-                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER: 公司编码【ORG_ID=' ||
-                                    L_HEADER_REC.ORG_ID || '】不存在或已失效，无法校验 PO 归属; ',
-                                    L_ALL_LINE_MSG);
-               ELSIF L_ORG_COUNT > 1 THEN
-                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER: 公司编码【ORG_ID=' ||
-                                    L_HEADER_REC.ORG_ID || '】匹配到多个有效 OU，无法校验 PO 归属; ',
-                                    L_ALL_LINE_MSG);
-               ELSIF NOT L_PO_COUNT_MAP.EXISTS(L_LINE_TBL(I).PO_NUMBER)
-                     OR NVL(L_PO_COUNT_MAP(L_LINE_TBL(I).PO_NUMBER), 0) = 0 THEN
-                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER 取值【' ||
-                                    L_LINE_TBL(I).PO_NUMBER ||
-                                    '】不存在、已失效、已取消/关闭，或不属于当前公司; ',
-                                    L_ALL_LINE_MSG);
-               ELSIF L_PO_COUNT_MAP(L_LINE_TBL(I).PO_NUMBER) > 1 THEN
-                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER 取值【' ||
-                                    L_LINE_TBL(I).PO_NUMBER ||
-                                    '】在当前公司匹配到多个有效标准采购订单; ',
-                                    L_ALL_LINE_MSG);
-               ELSIF NVL(L_PO_VENDOR_ID_MAP(L_LINE_TBL(I).PO_NUMBER), -1) <>
-                     NVL(L_HEADER_REC.VENDOR_ID, -1)
-                     OR NVL(L_PO_VENDOR_SITE_ID_MAP(L_LINE_TBL(I).PO_NUMBER), -1) <>
-                        NVL(L_HEADER_REC.VENDOR_SITE_ID, -1) THEN
-                  APPEND_RETURN_MSG('第' || L_LINE_NO_MAP(I) || '行.PO_NUMBER 取值【' ||
-                                    L_LINE_TBL(I).PO_NUMBER ||
-                                    '】对应采购订单供应商/地点与发票头不一致，PO供应商ID=' ||
-                                    NVL(TO_CHAR(L_PO_VENDOR_ID_MAP(L_LINE_TBL(I).PO_NUMBER)), '<空>') ||
-                                    '，PO供应商地点ID=' ||
-                                    NVL(TO_CHAR(L_PO_VENDOR_SITE_ID_MAP(L_LINE_TBL(I).PO_NUMBER)), '<空>') ||
-                                    '，发票头供应商ID=' ||
-                                    NVL(TO_CHAR(L_HEADER_REC.VENDOR_ID), '<空>') ||
-                                    '，发票头供应商地点ID=' ||
-                                    NVL(TO_CHAR(L_HEADER_REC.VENDOR_SITE_ID), '<空>') || '; ',
-                                    L_ALL_LINE_MSG);
-                END IF;
-             END IF;
-            END LOOP;
+            IF L_ORG_COUNT = 0 THEN
+               APPEND_RETURN_MSG('PO校验失败：公司编码【ORG_ID=' ||
+                                 L_HEADER_REC.ORG_ID ||
+                                 '】不存在或已失效，无法校验 PO 归属; ',
+                                 L_ALL_LINE_MSG);
+            ELSIF L_ORG_COUNT > 1 THEN
+               APPEND_RETURN_MSG('PO校验失败：公司编码【ORG_ID=' ||
+                                 L_HEADER_REC.ORG_ID ||
+                                 '】匹配到多个有效 OU，无法校验 PO 归属; ',
+                                 L_ALL_LINE_MSG);
+            ELSIF L_VALID_PO_COUNT = 0 THEN
+               APPEND_RETURN_MSG('PO校验失败：本单所有行未找到当前公司下有效标准采购订单; ',
+                                 L_ALL_LINE_MSG);
+            ELSE
+               LOG_MSG('PO校验通过：本单存在有效 PO 数量=' || L_VALID_PO_COUNT ||
+                       '，不再逐行拦截无效 PO 或重复 PO+ITEM',
+                       L_API_NAME);
+            END IF;
          END;
       END IF;
 
@@ -3047,108 +3014,6 @@ END CUX_DOC_HEC_PCK;
                                  L_ALL_LINE_MSG);
             END LOOP;
       END;
-
-      -- 2.4 接收期间 PO 匹配行防重复：
-      --         1）PO_NUMBER + ITEM_CODE 均有值且 MATCH_QUANTITY 为空时，同一组合不允许重复；
-      --         2）只有 PO_NUMBER 有值且 MATCH_QUANTITY 为空时，PO_NUMBER 不允许重复；
-      --         3）两种 PO 匹配方式混合时，按 PO_NUMBER 不重复校验；
-      --         4）PO_NUMBER 和 ITEM_CODE 均为空的接收范围行，不允许与 PO 匹配行混合。
-      --         5）MATCH_QUANTITY 不为空时表示限量匹配，允许同一 PO 或 PO+物料拆多行。
-      IF L_HEADER_REC.RECEIVE_START_DATE IS NOT NULL
-         AND L_HEADER_REC.RECEIVE_END_DATE IS NOT NULL THEN
-         DECLARE
-            L_HAS_FULL_PO_ITEM_LINE BOOLEAN := FALSE;
-            L_HAS_PO_ONLY_LINE      BOOLEAN := FALSE;
-            L_HAS_BLANK_PO_LINE     BOOLEAN := FALSE;
-            L_HAS_PO_LINE           BOOLEAN := FALSE;
-            L_HAS_NON_PO_LINE       BOOLEAN := FALSE;
-         BEGIN
-            L_SEEN_PO_ITEM_MAP.DELETE;
-            L_SEEN_PO_NUMBER_MAP.DELETE;
-
-            -- 2.4.1 首轮按各自模式校验重复，并识别本批行的 PO 匹配模式。
-            --             仅 MATCH_QUANTITY 为空的全量匹配行参与重复判断；限量匹配行允许拆行。
-            FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
-               IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
-                  L_HAS_PO_LINE := TRUE;
-               ELSE
-                  L_HAS_NON_PO_LINE := TRUE;
-               END IF;
-
-               IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL
-                  AND L_LINE_TBL(I).ITEM_CODE IS NOT NULL THEN
-                  L_HAS_FULL_PO_ITEM_LINE := TRUE;
-                  L_PO_ITEM_KEY := L_LINE_TBL(I).PO_NUMBER || '|' ||
-                                   L_LINE_TBL(I).ITEM_CODE;
-
-                  IF L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
-                     IF L_SEEN_PO_ITEM_MAP.EXISTS(L_PO_ITEM_KEY) THEN
-                        APPEND_RETURN_MSG('同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER+ITEM_CODE重复，' ||
-                                          'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                          '，ITEM_CODE=' || L_LINE_TBL(I).ITEM_CODE ||
-                                          '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';',
-                                          L_ALL_LINE_MSG);
-                     END IF;
-
-                     L_SEEN_PO_ITEM_MAP(L_PO_ITEM_KEY) := 'Y';
-                  END IF;
-               ELSIF L_LINE_TBL(I).PO_NUMBER IS NOT NULL THEN
-                  L_HAS_PO_ONLY_LINE := TRUE;
-                  L_PO_NUMBER_KEY := L_LINE_TBL(I).PO_NUMBER;
-
-                  IF L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
-                     IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
-                        APPEND_RETURN_MSG('同一张发票接收期间内 MATCH_QUANTITY为空的PO_NUMBER重复，' ||
-                                          'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                          '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';',
-                                          L_ALL_LINE_MSG);
-                     END IF;
-
-                     L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
-                  END IF;
-               ELSIF L_LINE_TBL(I).PO_NUMBER IS NULL
-                     AND L_LINE_TBL(I).ITEM_CODE IS NULL THEN
-                  L_HAS_BLANK_PO_LINE := TRUE;
-               END IF;
-            END LOOP;
-
-            IF L_HAS_PO_LINE AND L_HAS_NON_PO_LINE THEN
-               APPEND_RETURN_MSG('同一张发票的所有行必须 PO 状态一致，' ||
-                                 '要么全部带 PO（PO_NUMBER 不为空），要么全部不带；' ||
-                                 '不允许混合，请检查行级 PO_NUMBER;',
-                                 L_ALL_LINE_MSG);
-            END IF;
-
-            -- 2.4.2 接收期间内，不允许全空接收范围行与明确 PO 匹配行混合。
-            IF L_HAS_BLANK_PO_LINE
-               AND (L_HAS_FULL_PO_ITEM_LINE OR L_HAS_PO_ONLY_LINE) THEN
-               APPEND_RETURN_MSG('同一张发票接收期间内不允许同时存在PO匹配行和无PO无物料行，' ||
-                                 '请检查 PO_NUMBER、ITEM_CODE;',
-                                 L_ALL_LINE_MSG);
-            END IF;
-
-            -- 2.4.3 PO+物料匹配与仅 PO 匹配混合时，仅 MATCH_QUANTITY 为空的全量匹配行按 PO_NUMBER 不重复校验。
-            IF L_HAS_FULL_PO_ITEM_LINE AND L_HAS_PO_ONLY_LINE THEN
-               L_SEEN_PO_NUMBER_MAP.DELETE;
-
-               FOR I IN 1 .. L_LINE_TBL.COUNT LOOP
-                  IF L_LINE_TBL(I).PO_NUMBER IS NOT NULL
-                     AND L_LINE_TBL(I).MATCH_QUANTITY IS NULL THEN
-                     L_PO_NUMBER_KEY := L_LINE_TBL(I).PO_NUMBER;
-
-                     IF L_SEEN_PO_NUMBER_MAP.EXISTS(L_PO_NUMBER_KEY) THEN
-                        APPEND_RETURN_MSG('同一张发票接收期间内 PO 匹配方式混合且MATCH_QUANTITY为空时PO_NUMBER重复，' ||
-                                          'PO_NUMBER=' || L_LINE_TBL(I).PO_NUMBER ||
-                                          '，请检查行号=' || L_LINE_TBL(I).LINE_NUMBER || ';',
-                                          L_ALL_LINE_MSG);
-                     END IF;
-
-                     L_SEEN_PO_NUMBER_MAP(L_PO_NUMBER_KEY) := 'Y';
-                  END IF;
-               END LOOP;
-            END IF;
-         END;
-      END IF;
 
       IF L_ALL_LINE_MSG IS NOT NULL THEN
          X_RETURN_MESG := L_ALL_LINE_MSG;
