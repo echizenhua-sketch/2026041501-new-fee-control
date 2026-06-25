@@ -15,6 +15,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     V1.1      2026-06-25   echizen_hua       返回消息按字节截断，避免中文多字节溢出
    ===============================================================*/
 
    /*===============================================================
@@ -287,32 +288,51 @@ END CUX_DOC_HEC_PCK;
       -- 1.1 中文提示在字节语义数据库中超过 30 字节，放大缓冲区避免 ORA-06502。
       L_SUFFIX      CONSTANT VARCHAR2(100) := '...(错误信息过长，已截断)';
       L_CURRENT_MSG VARCHAR2(32767);
+      L_APPEND_MSG   VARCHAR2(32767);
       L_AVAILABLE   PLS_INTEGER;
+
+      FUNCTION SUBSTR_BY_BYTE_LIMIT(P_TEXT      IN VARCHAR2,
+                                    P_MAX_BYTES IN PLS_INTEGER) RETURN VARCHAR2 IS
+         L_RESULT VARCHAR2(32767);
+      BEGIN
+         IF P_TEXT IS NULL OR P_MAX_BYTES <= 0 THEN
+            RETURN NULL;
+         END IF;
+
+         L_RESULT := SUBSTR(P_TEXT, 1, LEAST(LENGTH(P_TEXT), P_MAX_BYTES));
+
+         WHILE L_RESULT IS NOT NULL
+               AND LENGTHB(L_RESULT) > P_MAX_BYTES LOOP
+            L_RESULT := SUBSTR(L_RESULT, 1, LENGTH(L_RESULT) - 1);
+         END LOOP;
+
+         RETURN L_RESULT;
+      END SUBSTR_BY_BYTE_LIMIT;
    BEGIN
       IF P_MSG IS NULL THEN
          RETURN;
       END IF;
 
-      -- 1.2 Oracle 中空字符串等同 NULL，长度计算必须显式按 0 处理。
+      -- 1.2 Oracle 中空字符串等同 NULL；返回消息按字节截断，避免中文多字节撑爆 VARCHAR2。
       L_CURRENT_MSG := X_RETURN_MESG;
 
-      IF NVL(LENGTH(L_CURRENT_MSG), 0) >= G_MAX_RETURN_MSG_LEN THEN
+      IF NVL(LENGTHB(L_CURRENT_MSG), 0) >= G_MAX_RETURN_MSG_LEN THEN
          RETURN;
       END IF;
 
-      L_AVAILABLE := G_MAX_RETURN_MSG_LEN - NVL(LENGTH(L_CURRENT_MSG), 0);
+      L_AVAILABLE := G_MAX_RETURN_MSG_LEN - NVL(LENGTHB(L_CURRENT_MSG), 0);
 
-      IF LENGTH(P_MSG) <= L_AVAILABLE THEN
+      IF LENGTHB(P_MSG) <= L_AVAILABLE THEN
          X_RETURN_MESG := L_CURRENT_MSG || P_MSG;
-      ELSIF L_AVAILABLE > LENGTH(L_SUFFIX) THEN
-         X_RETURN_MESG := L_CURRENT_MSG ||
-                          SUBSTR(P_MSG, 1, L_AVAILABLE - LENGTH(L_SUFFIX)) ||
-                          L_SUFFIX;
+      ELSIF L_AVAILABLE > LENGTHB(L_SUFFIX) THEN
+         L_APPEND_MSG := SUBSTR_BY_BYTE_LIMIT(P_MSG,
+                                              L_AVAILABLE - LENGTHB(L_SUFFIX));
+         X_RETURN_MESG := L_CURRENT_MSG || L_APPEND_MSG || L_SUFFIX;
       ELSE
-         X_RETURN_MESG := SUBSTR(L_CURRENT_MSG,
-                                 1,
-                                 G_MAX_RETURN_MSG_LEN - LENGTH(L_SUFFIX)) ||
-                          L_SUFFIX;
+         L_APPEND_MSG := SUBSTR_BY_BYTE_LIMIT(L_CURRENT_MSG,
+                                              G_MAX_RETURN_MSG_LEN -
+                                              LENGTHB(L_SUFFIX));
+         X_RETURN_MESG := L_APPEND_MSG || L_SUFFIX;
       END IF;
    END APPEND_RETURN_MSG;
 
