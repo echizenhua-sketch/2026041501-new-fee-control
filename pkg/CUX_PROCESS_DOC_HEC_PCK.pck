@@ -2128,9 +2128,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             RAISE ERROR1_EXP;
          END IF;
 
-         -- 员工类付款如果未传供应商，需要先按员工信息创建/获取 EBS 员工供应商。
-         -- 普通供应商付款则直接沿用 HEC 头表传入的 VENDOR_ID/VENDOR_SITE_ID。
-         IF R_PREPAY_H.PROXY_USER = G_FK_PROXY_CODE AND L_VENDOR_ID IS NULL THEN
+         -- 2.1 员工/对私付款如果未传供应商，需要先按员工信息创建/获取 EBS 员工供应商。
+         --     兼容原 N_HEC 代理人判断，同时按 ATTRIBUTE12/ACCOUNT_FLAG=0 识别员工/对私预付款。
+         IF (R_PREPAY_H.PROXY_USER = G_FK_PROXY_CODE OR
+            NVL(TRIM(R_PREPAY_H.ATTRIBUTE12), '#') = '0' OR
+            NVL(TRIM(R_PREPAY_H.ACCOUNT_FLAG), '#') = '0') AND L_VENDOR_ID IS NULL THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '预付款员工/对私供应商未传 VENDOR_ID，开始创建/补齐员工供应商，CHECK_REQUEST_NUMBER=' ||
+                    R_PREPAY_H.CHECK_REQUEST_NUMBER || '，PROXY_USER=' || R_PREPAY_H.PROXY_USER || '，ATTRIBUTE12=' ||
+                    R_PREPAY_H.ATTRIBUTE12 || '，ACCOUNT_FLAG=' || R_PREPAY_H.ACCOUNT_FLAG,
+                    P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE',
+                    P_PACKAGE_NAME => G_PKG_NAME);
+
             CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER(X_RETURN_STATUS    => X_RETURN_STATUS,
                                                                  X_RETURN_MSG       => X_RETURN_MSG,
                                                                  X_ERR_COUNT        => X_ERR_COUNT,
