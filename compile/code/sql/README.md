@@ -17,6 +17,7 @@
 11. `145_release_create_cux_hec_po_rcv_match_qty_sqlplus.sql` 必须先于 `150_pkg_CUX_PROCESS_DOC_HEC_UTIL_PKG.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免工具包和处理包引用 PO 接收数量预占表时目标库缺对象。
 12. `180_release_CUX_PROCESS_DOC_HEC_PCK_公司编码索引优化_sqlplus.sql` 默认只预览，不直接创建索引；如需执行 DDL，应先在脚本内显式确认参数。
 13. `200_release_create_cux_hec_vendor_bank_upd_tables_sqlplus.sql`、`210_release_import_cux_hec_vendor_bank_upd_stg_data_sqlplus.sql`、`220_release_update_cux_hec_vendor_bank_account_sqlplus.sql` 是供应商银行账号修正专项脚本：`210_` 会清空并导入暂存表，`220_` 会备份并更新 `IBY_EXT_BANK_ACCOUNTS`，生产执行前必须确认业务审批、执行窗口和回退预案。
+14. `230_release_comment_cux_account_cash_relation_attr1_sqlplus.sql` 维护 `CUX_ACCOUNT_CASH_RELATION.ATTRIBUTE1` 字段备注为“费控费用编码”。
 
 ## 范围边界
 
