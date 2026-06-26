@@ -101,6 +101,15 @@ END cux_ap_payment_cash_pkg;
                   AND GCC.SEGMENT3 <> '22210101' --排除税科目分配行
                   AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' --预付款发票
                    AND AILA.DEFAULT_DIST_CCID = GCC.CODE_COMBINATION_ID
+                   AND EXISTS
+                 (SELECT 1
+                          FROM CUX_CHECKS_REQUEST_H CRH,
+                               CUX_CHECKS_REQUEST_L CRL
+                         WHERE CRH.CHECK_REQUEST_ID = CRL.CHECK_REQUEST_ID
+                           AND CRH.EMS_CHECK_NUM = AIA.INVOICE_NUM
+                           AND CRL.AMOUNT = AILA.AMOUNT
+                           AND NVL(TRIM(CRL.ATTRIBUTE1), '#') =
+                               NVL(TRIM(AILA.ATTRIBUTE1), '#'))
                --    AND AIA.INVOICE_AMOUNT > 0
                    AND aila.amount<>0  --add by sery 20170605 排除汇总项是0的
                 UNION ALL
