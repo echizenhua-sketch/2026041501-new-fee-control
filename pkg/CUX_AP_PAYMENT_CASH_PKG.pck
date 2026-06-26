@@ -327,6 +327,23 @@ END cux_ap_payment_cash_pkg;
           --校验通过
           IF V_FLAG = 0 THEN
 
+            --预付款发票按映射取得现金流后，回写 AP 发票头现金流事业部和现金流项目，保持与应付发票头字段口径一致。
+            IF REC_CASH.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' THEN
+              UPDATE AP_INVOICES_ALL AIA
+                 SET AIA.ATTRIBUTE13       = V_BUSINESS_CASH,
+                     AIA.ATTRIBUTE14       = V_CASH_NUMBER,
+                     AIA.LAST_UPDATE_DATE  = SYSDATE,
+                     AIA.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                     AIA.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+               WHERE AIA.INVOICE_ID = REC_CASH.INVOICE_ID
+                 AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
+                 AND (NVL(AIA.ATTRIBUTE13, '#') <> NVL(V_BUSINESS_CASH, '#') OR
+                     NVL(AIA.ATTRIBUTE14, '#') <> NVL(V_CASH_NUMBER, '#'));
+              LOG('预付款发票头回写现金流，发票编号:' || REC_CASH.INVOICE_NUM ||
+                  ',ID:' || REC_CASH.INVOICE_ID || ',现金流量:' ||
+                  V_CASH_NUMBER || ',事业部:' || V_BUSINESS_CASH);
+            END IF;
+
             BEGIN
               IF REC_CASH.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' THEN
                 V_TAX_AMOUNT := 0;
