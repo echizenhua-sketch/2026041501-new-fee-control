@@ -72,70 +72,54 @@ END cux_ap_payment_cash_pkg;
              ,
               T.HEC_EXPENSE_CODE --费控费用类型编码
              ,
-              T.INVOICE_NUM,
-              T.INVOICE_AMOUNT,
-              T.TAX_AMT,
-             T.DIST_AMOUNT
-        FROM (SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-                     GCC.SEGMENT2 BUSINESS_SUBJECT,
+               T.INVOICE_NUM,
+               T.INVOICE_AMOUNT,
+               T.TAX_AMT,
+              T.DIST_AMOUNT,
+              T.INVOICE_TYPE_LOOKUP_CODE
+         FROM (SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
+                      GCC.SEGMENT2 BUSINESS_SUBJECT,
+                      AIP.AMOUNT PAYMENT_AMOUT --付款金额
+                    ,
+                     AIA.INVOICE_ID,
+                     AIA.INVOICE_NUM,
+                      AIA.INVOICE_AMOUNT,
+                       AIA.ATTRIBUTE13,
+                       AIA.ATTRIBUTE14,
+                       AILA.ATTRIBUTE1 HEC_EXPENSE_CODE,
+                       0 TAX_AMT,
+                       AILA.AMOUNT DIST_AMOUNT,
+                       AIA.INVOICE_TYPE_LOOKUP_CODE
+                  FROM AP_INVOICE_PAYMENTS_ALL      AIP,
+                       AP_INVOICES_ALL              AIA,
+                       AP_INVOICE_LINES_ALL         AILA,
+                       GL_CODE_COMBINATIONS         GCC
+                 WHERE AIP.CHECK_ID = L_CHECK_ID
+                  AND AIA.INVOICE_ID = AIP.INVOICE_ID
+                  AND AIA.INVOICE_ID = AILA.INVOICE_ID
+                  AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX' --排除税项
+                  AND GCC.SEGMENT3 <> '22210101' --排除税科目分配行
+                  AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' --预付款发票
+                   AND AILA.DEFAULT_DIST_CCID = GCC.CODE_COMBINATION_ID
+               --    AND AIA.INVOICE_AMOUNT > 0
+                   AND aila.amount<>0  --add by sery 20170605 排除汇总项是0的
+                UNION ALL
+                SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
+                      GCC.SEGMENT2 BUSINESS_SUBJECT,
                      AIP.AMOUNT PAYMENT_AMOUT --付款金额
                     ,
                      AIA.INVOICE_ID,
                      AIA.INVOICE_NUM,
                       AIA.INVOICE_AMOUNT,
                       AIA.ATTRIBUTE13,
-                      AIA.ATTRIBUTE14,
-                      CRIL.ATTRIBUTE1 HEC_EXPENSE_CODE,
-                      SUM(ZL.TAX_AMT) TAX_AMT,
-                      SUM(AIDA.AMOUNT) DIST_AMOUNT
+                       AIA.ATTRIBUTE14,
+                       CRIL.ATTRIBUTE1 HEC_EXPENSE_CODE,
+                       SUM(ZL.TAX_AMT) TAX_AMT,
+                       SUM(AIDA.AMOUNT) DIST_AMOUNT,
+                       AIA.INVOICE_TYPE_LOOKUP_CODE
                  FROM AP_INVOICE_PAYMENTS_ALL      AIP,
-                      AP_INVOICES_ALL              AIA,
-                      AP_INVOICE_LINES_ALL         AILA,
-                      AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
-                      CUX_REIMB_INVOICE_L          CRIL,
-                      GL_CODE_COMBINATIONS         GCC,
-                      ZX_LINES                     ZL
-                WHERE AIP.CHECK_ID = L_CHECK_ID
-                 AND AIA.INVOICE_ID = AIP.INVOICE_ID
-                 AND AIA.INVOICE_ID = AIDA.INVOICE_ID
-                 AND AIA.INVOICE_ID = AILA.INVOICE_ID
-                 AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX' --排除税项
-                 AND GCC.SEGMENT3 <> '22210101' --排除税科目分配行
-                 AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' --预付款发票
-                 AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
-                  AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
-                  AND TO_CHAR(CRIL.INVOICE_INTERFACE_ID(+)) = AILA.ATTRIBUTE11
-                  AND TO_CHAR(CRIL.INVOICE_LINE_ID(+)) = AILA.ATTRIBUTE12
-              --    AND AIA.INVOICE_AMOUNT > 0
-                  AND aila.amount<>0  --add by sery 20170605 排除汇总项是0的
-                 AND AILA.INVOICE_ID = ZL.TRX_ID(+)
-                 AND AILA.LINE_NUMBER = ZL.TRX_LINE_ID(+)
-                 AND nvl(zl.cancel_flag(+),'N')='N'--add by sery 20170605
-               GROUP BY GCC.SEGMENT3,
-                        GCC.SEGMENT2,
-                        AIP.AMOUNT,
-                         AIA.INVOICE_ID,
-                         AIA.INVOICE_NUM,
-                         AIA.INVOICE_AMOUNT,
-                         AIA.ATTRIBUTE13,
-                         AIA.ATTRIBUTE14,
-                         CRIL.ATTRIBUTE1
-               UNION ALL
-               SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-                     GCC.SEGMENT2 BUSINESS_SUBJECT,
-                     AIP.AMOUNT PAYMENT_AMOUT --付款金额
-                    ,
-                     AIA.INVOICE_ID,
-                     AIA.INVOICE_NUM,
-                      AIA.INVOICE_AMOUNT,
-                      AIA.ATTRIBUTE13,
-                      AIA.ATTRIBUTE14,
-                      CRIL.ATTRIBUTE1 HEC_EXPENSE_CODE,
-                      SUM(ZL.TAX_AMT) TAX_AMT,
-                      SUM(AIDA.AMOUNT) DIST_AMOUNT
-                FROM AP_INVOICE_PAYMENTS_ALL      AIP,
-                      AP_INVOICES_ALL              AIA,
-                      AP_INVOICE_LINES_ALL         AILA,
+                       AP_INVOICES_ALL              AIA,
+                       AP_INVOICE_LINES_ALL         AILA,
                       AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
                       CUX_REIMB_INVOICE_L          CRIL,
                       GL_CODE_COMBINATIONS         GCC,
@@ -162,10 +146,11 @@ END cux_ap_payment_cash_pkg;
                         AIP.AMOUNT,
                          AIA.INVOICE_ID,
                          AIA.INVOICE_NUM,
-                         AIA.INVOICE_AMOUNT,
-                         AIA.ATTRIBUTE13,
-                         AIA.ATTRIBUTE14,
-                         CRIL.ATTRIBUTE1) T
+                          AIA.INVOICE_AMOUNT,
+                          AIA.ATTRIBUTE13,
+                          AIA.ATTRIBUTE14,
+                          CRIL.ATTRIBUTE1,
+                          AIA.INVOICE_TYPE_LOOKUP_CODE) T
        --WHERE T.DIST_AMOUNT<>0 --add by sery 20170605 排除汇总项是0的
        ORDER BY T.INVOICE_ID, T.ACCOUNTING_SUBJECT, T.BUSINESS_SUBJECT;
 
@@ -274,14 +259,21 @@ END cux_ap_payment_cash_pkg;
             V_PAYMENT_AMOUNT := NULL;
           END IF;
           IF REC_CASH.ATTRIBUTE14 IS NULL THEN
-            --检验会计科目+费控费用类型编码与现金流项目关系是否有维护；只允许精确匹配，不做兜底。
+            --检验现金流项目关系是否有维护；预付款按会计科目+费控费用类型编码匹配，应付发票保留原会计科目匹配逻辑。
             BEGIN
-              SELECT CASH_NUMBER
-                INTO V_CASH_NUMBER
-                FROM CUX_ACCOUNT_CASH_RELATION CAC
-               WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
-                 AND REC_CASH.HEC_EXPENSE_CODE IS NOT NULL
-                 AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_CASH.HEC_EXPENSE_CODE);
+              IF REC_CASH.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' THEN
+                SELECT CAC.CASH_NUMBER
+                  INTO V_CASH_NUMBER
+                  FROM CUX_ACCOUNT_CASH_RELATION CAC
+                 WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
+                   AND REC_CASH.HEC_EXPENSE_CODE IS NOT NULL
+                   AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_CASH.HEC_EXPENSE_CODE);
+              ELSE
+                SELECT CAC.CASH_NUMBER
+                  INTO V_CASH_NUMBER
+                  FROM CUX_ACCOUNT_CASH_RELATION CAC
+                 WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT;
+              END IF;
             EXCEPTION
               WHEN OTHERS THEN
                 LOG( /*'付款单号：' || rec_check.check_number || */'对应的发票编号：' ||
@@ -327,16 +319,20 @@ END cux_ap_payment_cash_pkg;
           IF V_FLAG = 0 THEN
 
             BEGIN
-              --计算发票中分配行科目是22210101对应的税额
-              SELECT NVL(SUM(AIDA.AMOUNT), 0)
-                INTO V_TAX_AMOUNT
-                FROM AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
-                     GL_CODE_COMBINATIONS         GCC
-               WHERE AIDA.LINE_TYPE_LOOKUP_CODE = 'ITEM'
-                 AND AIDA.DIST_CODE_COMBINATION_ID =
-                     GCC.CODE_COMBINATION_ID
-                 AND GCC.SEGMENT3 = '22210101'
-                 AND AIDA.INVOICE_ID = REC_CASH.INVOICE_ID;
+              IF REC_CASH.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' THEN
+                V_TAX_AMOUNT := 0;
+              ELSE
+                --计算发票中分配行科目是22210101对应的税额
+                SELECT NVL(SUM(AIDA.AMOUNT), 0)
+                  INTO V_TAX_AMOUNT
+                  FROM AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
+                       GL_CODE_COMBINATIONS         GCC
+                 WHERE AIDA.LINE_TYPE_LOOKUP_CODE = 'ITEM'
+                   AND AIDA.DIST_CODE_COMBINATION_ID =
+                       GCC.CODE_COMBINATION_ID
+                   AND GCC.SEGMENT3 = '22210101'
+                   AND AIDA.INVOICE_ID = REC_CASH.INVOICE_ID;
+              END IF;
             EXCEPTION
               WHEN OTHERS THEN
                 V_TAX_AMOUNT := 0;
