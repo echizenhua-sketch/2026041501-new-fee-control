@@ -12,7 +12,6 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06  echizen_hua      Created
-   *     V1.9     2026-05-26  echizen_hua      注释掉 REFRESH_AP_INV_HEAD_AMOUNT 调用，标准发票头金额直接使用接口头表金额
    *     V2.0     2026-05-28  vinsion          新增 PROCESS_PREPAY_UNAPPLY 取消核销方法，调用 AP_PREPAY_PKG.UNAPPLY_PREPAY
    *===============================================================*/
 
@@ -3325,31 +3324,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          END IF;
       END APPEND_POST_PROCESS_MSG;
 
-      /**
-       * @Description
-          v1.6 2026-05-20 13:15:53 标准应付发票生成后，按 AP 发票行金额合计回写头金额，补齐自动税行金额。
-       * @Author echizen_hua
-       * @Date 2026-05-20 13:15:53
-       **/
-      PROCEDURE REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  IN NUMBER,
-                                           P_ACTION_DESC IN VARCHAR2) IS
-      BEGIN
-         SELECT NVL(SUM(NVL(AIL.AMOUNT, 0)), 0)
-           INTO V_AMOUNT_SUM
-           FROM AP_INVOICE_LINES_ALL AIL
-          WHERE AIL.INVOICE_ID = P_INVOICE_ID;
-
-         UPDATE AP_INVOICES_ALL AIA
-            SET AIA.INVOICE_AMOUNT = V_AMOUNT_SUM
-          WHERE AIA.INVOICE_ID = P_INVOICE_ID;
-
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-            P_MSG => P_ACTION_DESC || '，按发票行金额合计更新头金额，INVOICE_ID=' ||
-                     P_INVOICE_ID || '，更新后INVOICE_AMOUNT=' || V_AMOUNT_SUM,
-            P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-            P_PACKAGE_NAME => G_PKG_NAME);
-      END REFRESH_AP_INV_HEAD_AMOUNT;
-
       /*===============================================================
         Program Name:   CLEAR_LINE_VARIANCE_HOLD
         Author      :   echizen_hua
@@ -3702,16 +3676,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                             '；继续执行后续验证、付款计划和核销处理',
                                   P_LOCK_REQUEST_ID      => P_LOCK_REQUEST_ID,
                                   P_DO_COMMIT            => 'Y');
-
-            /**
-             * @Description
-                v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
-             * @Author echizen_hua
-             * @Date 2026-05-26
-             **/
-            -- 4.1 已导入续跑时也刷新头金额，避免历史旧金额影响本次验证和后续处理。
-            -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-            --                            P_ACTION_DESC => '已导入应付发票续跑验证前');
 
             -- 4.2 续跑验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
@@ -4735,16 +4699,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                RAISE ERROR1_EXP;
             END IF;
 
-            /**
-             * @Description
-                v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
-             * @Author echizen_hua
-             * @Date 2026-05-26
-             **/
-            -- 14.1 标准发票生成成功后自动计税可能已生成税行，按正式 AP 行金额刷新头金额。
-            -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-            --                            P_ACTION_DESC => '应付发票导入回查成功后');
-
             -- 14.2 验证前头行金额已平时，清理自动税行导致的过期 LINE VARIANCE 挂起。
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
                                      P_ACTION_DESC => '应付发票导入回查成功后',
@@ -4821,16 +4775,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                  P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
                                  P_CALLING_SEQUENCE   => NULL);
 
-         /**
-          * @Description
-             v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
-          * @Author echizen_hua
-          * @Date 2026-05-26
-          **/
-         -- 16.1 发票验证后如税额再次调整，按 AP 行金额二次刷新头金额。
-         -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-         --                            P_ACTION_DESC => '应付发票验证后');
-
          -- 16.2 AP 验证可能在头金额刷新前产生 LINE VARIANCE；清理过期挂起后重新验证一次。
          IF NOT (V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'APPROVED') THEN
             CLEAR_LINE_VARIANCE_HOLD(P_INVOICE_ID  => V_AP_INVOICE_ID,
@@ -4860,14 +4804,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                        P_FUNDS_RETURN_CODE  => V_FUNDS_RETURN_CODE,
                                        P_CALLING_SEQUENCE   => NULL);
 
-               /**
-                * @Description
-                   v1.9 2026-05-26 echizen_hua: 注释掉头金额刷新，标准发票头金额直接使用接口头表金额，不做后置更新。
-                * @Author echizen_hua
-                * @Date 2026-05-26
-                **/
-               -- REFRESH_AP_INV_HEAD_AMOUNT(P_INVOICE_ID  => V_AP_INVOICE_ID,
-               --                            P_ACTION_DESC => '应付发票二次验证后');
             END IF;
          END IF;
 
@@ -7005,14 +6941,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND ((P_ORG_ID IS NULL AND HOU.ORGANIZATION_ID IS NOT NULL) OR HOU.ORGANIZATION_ID = P_ORG_ID)
             AND (P_LOCK_REQUEST_ID IS NULL OR
                 (CPS.OBJECT_VERSION_NUMBER = 2 AND
-                CPS.REQUEST_ID = P_LOCK_REQUEST_ID))
-         /*and exists
-         (select 1
-                  from ap_invoices_all aia
-                 where aia.invoice_num = cps.expense_doc_num
-                   and aia.vendor_id = nvl(cps.vendor_id, aia.vendor_id)
-                   and aia.org_id = hou.organization_id)*/
-         ;
+                CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
 
       CURSOR CUR_INS_SCHEDULE_LINES(P_INVOICE_NUMBER IN VARCHAR2,
                                     P_VENDOR_ID      IN NUMBER DEFAULT NULL,
@@ -7156,13 +7085,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                X_ERR_COUNT := X_ERR_COUNT + 1;
                RAISE L_EXCEPTION;
             END IF;
-            /*UPDATE_PAY_SCHED_STATUS(x_return_status=>x_return_status,
-            x_return_msg=>x_return_msg,
-            p_invoice_number=>l_invoice_number,
-            p_vendor_id    =>l_vendor_id,
-            p_short_code   =>l_short_code,
-            p_update_flag  =>l_update_flag,
-            p_status_code  =>'PROCESSING');*/
             IF X_RETURN_STATUS = 'S' THEN
                -- 1. 付款计划创建前先校验 HEC 明细计划金额合计必须等于 AP 发票未支付金额。
                L_CROSS_AMOUNT := GET_PAY_SCHED_CROSS_AMOUNT(P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
@@ -7673,13 +7595,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                X_ERR_COUNT := X_ERR_COUNT + 1;
                RAISE L_EXCEPTION;
             END IF;
-            /*UPDATE_PAY_SCHED_STATUS(x_return_status=>x_return_status,
-            x_return_msg=>x_return_msg,
-            p_invoice_number=>l_invoice_number,
-            p_vendor_id    =>l_vendor_id,
-            p_short_code   =>l_short_code,
-            p_update_flag  =>l_update_flag,
-            p_status_code  =>'PROCESSING');*/
             IF X_RETURN_STATUS = 'S' THEN
                FOR REC_UPD_SCHEDULE_LINES IN CUR_UPD_SCHEDULE_LINES(P_INVOICE_NUMBER => L_INVOICE_NUMBER,
                                                                     P_VENDOR_ID      => L_VENDOR_ID,
@@ -8785,18 +8700,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
                   L_REMAIN_AMOUNT := L_REMAIN_AMOUNT - L_HANDLE_AMOUNT;
                END IF;
-               --add by sery 20170103 begin
-            --更新收款银行信息
-            /*  UPDATE ap_invoices_all aia
-                           SET aia.attribute1=UPD_DATA.GATHER_ACCOUNT_NAME,
-                               aia.ATTRIBUTE2=UPD_DATA.GATHER_BANK,
-                               aia.attribute3=UPD_DATA.GATHER_BRANK_NAME,
-                               aia.attribute4=UPD_DATA.GATHER_ACCOUNT,
-                               aia.attribute12=UPD_DATA.PROP_FLAG
-                        WHERE  aia.invoice_id=DATA.Invoice_Id;*/
-            --AND   aia.attribute1 IS  NULL;
-            --add by sery 20170103 end
-
             --MOD BY IS_CHENMANQIONG 20190225 TB WT-229 START
             -- 4. 历史融信通特殊单号需要同步收款银行字段到发票头，保持原接口兼容。
             IF UPD_DATA.REQUEST_NO LIKE 'X%' THEN
