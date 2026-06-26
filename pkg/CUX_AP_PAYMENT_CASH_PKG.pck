@@ -274,30 +274,27 @@ END cux_ap_payment_cash_pkg;
             V_PAYMENT_AMOUNT := NULL;
           END IF;
           IF REC_CASH.ATTRIBUTE14 IS NULL THEN
-            --检验会计科目+费控费用类型编码与现金流项目关系是否有维护；未维护费用编码专用规则时兼容原会计科目默认映射。
+            --检验会计科目+费控费用类型编码与现金流项目关系是否有维护；优先费用编码精确匹配，再兼容原会计科目默认映射。
             BEGIN
-              IF REC_CASH.HEC_EXPENSE_CODE IS NOT NULL THEN
-                BEGIN
-                  SELECT CAC.CASH_NUMBER
-                    INTO V_CASH_NUMBER
-                    FROM CUX_ACCOUNT_CASH_RELATION CAC
-                   WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
-                     AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_CASH.HEC_EXPENSE_CODE);
-                EXCEPTION
-                  WHEN NO_DATA_FOUND THEN
-                    SELECT CAC.CASH_NUMBER
-                      INTO V_CASH_NUMBER
-                      FROM CUX_ACCOUNT_CASH_RELATION CAC
-                     WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
-                       AND TRIM(CAC.ATTRIBUTE1) IS NULL;
-                END;
-              ELSE
-                SELECT CAC.CASH_NUMBER
-                  INTO V_CASH_NUMBER
-                  FROM CUX_ACCOUNT_CASH_RELATION CAC
-                 WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
-                   AND TRIM(CAC.ATTRIBUTE1) IS NULL;
-              END IF;
+              SELECT CASH_NUMBER
+                INTO V_CASH_NUMBER
+                FROM (SELECT CASH_NUMBER, MATCH_RANK, SUBJECT_MATCH_COUNT
+                        FROM (SELECT CAC.CASH_NUMBER,
+                                     COUNT(1) OVER() SUBJECT_MATCH_COUNT,
+                                     CASE
+                                       WHEN REC_CASH.HEC_EXPENSE_CODE IS NOT NULL
+                                            AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_CASH.HEC_EXPENSE_CODE) THEN
+                                        1
+                                       WHEN TRIM(CAC.ATTRIBUTE1) IS NULL THEN
+                                        2
+                                       ELSE
+                                        3
+                                     END MATCH_RANK
+                                FROM CUX_ACCOUNT_CASH_RELATION CAC
+                               WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT)
+                       ORDER BY MATCH_RANK, CASH_NUMBER)
+               WHERE ROWNUM = 1
+                 AND (MATCH_RANK < 3 OR SUBJECT_MATCH_COUNT = 1);
             EXCEPTION
               WHEN OTHERS THEN
                 LOG( /*'付款单号：' || rec_check.check_number || */'对应的发票编号：' ||
