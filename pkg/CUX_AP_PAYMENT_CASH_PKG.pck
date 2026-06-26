@@ -189,6 +189,8 @@ END cux_ap_payment_cash_pkg;
     V_TAX_AMOUNT     NUMBER;
   BEGIN
     RETCODE := 0;
+    LOG('付款现金流自动填充开始，OU:' || NVL(TO_CHAR(P_ORG_ID), '全部') ||
+        ',付款单号:' || NVL(P_CHECK_NUMBER, '全部'));
 
     FOR REC_CHECK IN CUR_CHECK LOOP
       V_ERROR_COUNT := 0;
@@ -231,19 +233,20 @@ END cux_ap_payment_cash_pkg;
              LAST_UPDATE_DATE,
              LAST_UPDATED_BY,
              LAST_UPDATE_LOGIN)
-          VALUES
-            (V_CASH_ID,
+           VALUES
+             (V_CASH_ID,
              REC_CHECK.CHECK_ID,
              V_CASH_NUMBER,
              V_BUSINESS_CASH,
              DATA.AMOUNT,
              SYSDATE,
              FND_GLOBAL.USER_ID,
-             SYSDATE,
-             FND_GLOBAL.USER_ID,
-             FND_GLOBAL.USER_ID);
-         LOG('现金流量:' || V_CASH_NUMBER || ',事业部:' || V_BUSINESS_CASH ||
-            ',金额:' || V_CASH_AMOUNT);
+              SYSDATE,
+              FND_GLOBAL.USER_ID,
+              FND_GLOBAL.USER_ID);
+          LOG('按发票头现金流直接插入CUX_CM_CASH，现金流量:' || V_CASH_NUMBER ||
+              ',事业部:' || V_BUSINESS_CASH || ',金额:' || DATA.AMOUNT ||
+              ',CM_CASH_ID:' || V_CASH_ID);
         END LOOP;
         COMMIT;
         CONTINUE; --继续下一次循环
@@ -371,11 +374,20 @@ END cux_ap_payment_cash_pkg;
                              NVL(REC_CASH.TAX_AMT, 0);
             --加上分配行项目的税额V1,在按比例*付款金额
             V_CASH_AMOUNT := ROUND(((V_CASH_AMOUNT +
-                                   (V_CASH_AMOUNT / (REC_CASH.INVOICE_AMOUNT -
-                                   V_TAX_AMOUNT) * V_TAX_AMOUNT)) /
-                                   REC_CASH.INVOICE_AMOUNT) *
-                                   REC_CASH.PAYMENT_AMOUT,
-                                   2);
+                                    (V_CASH_AMOUNT / (REC_CASH.INVOICE_AMOUNT -
+                                    V_TAX_AMOUNT) * V_TAX_AMOUNT)) /
+                                    REC_CASH.INVOICE_AMOUNT) *
+                                    REC_CASH.PAYMENT_AMOUT,
+                                    2);
+            LOG('现金流明细计算，发票编号:' || REC_CASH.INVOICE_NUM || ',ID:' ||
+                REC_CASH.INVOICE_ID || ',发票类型:' ||
+                REC_CASH.INVOICE_TYPE_LOOKUP_CODE || ',会计科目:' ||
+                REC_CASH.ACCOUNTING_SUBJECT || ',费控费用类型编码:' ||
+                NVL(REC_CASH.HEC_EXPENSE_CODE, '空') || ',现金流量:' ||
+                V_CASH_NUMBER || ',事业部:' || V_BUSINESS_CASH || ',分配金额:' ||
+                REC_CASH.DIST_AMOUNT || ',税额:' || NVL(REC_CASH.TAX_AMT, 0) ||
+                ',付款金额:' || REC_CASH.PAYMENT_AMOUT || ',计算金额:' ||
+                V_CASH_AMOUNT);
             --付款金额
             V_PAYMENT_AMOUNT := REC_CASH.PAYMENT_AMOUT;
             --插入临时表
@@ -410,6 +422,8 @@ END cux_ap_payment_cash_pkg;
 
       --有错误 清楚临时表数据
       IF V_ERROR_COUNT > 0 THEN
+        LOG('付款单号:' || REC_CHECK.CHECK_NUMBER || '存在错误，清理临时现金流数据，错误数:' ||
+            V_ERROR_COUNT);
         DELETE FROM CUX_CASH_TEMP WHERE CHECK_ID = REC_CHECK.CHECK_ID;
         COMMIT;
       ELSE
@@ -447,6 +461,10 @@ END cux_ap_payment_cash_pkg;
                SYSDATE,
                FND_GLOBAL.USER_ID,
                FND_GLOBAL.USER_ID);
+            LOG('插入CUX_CM_CASH，付款单号:' || REC_CHECK.CHECK_NUMBER ||
+                ',CHECK_ID:' || REC_CHECK.CHECK_ID || ',现金流量:' ||
+                REC_INSERT.CASH_NUMBER || ',事业部:' || REC_INSERT.BUSINESS_ORG ||
+                ',金额:' || REC_INSERT.AMOUNT || ',CM_CASH_ID:' || V_CASH_ID);
           END LOOP;
           COMMIT;
           --输出插入的现金流量项
