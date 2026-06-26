@@ -3576,7 +3576,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          END IF;
 
          -- 3. HEC 员工报销来源可能没有供应商主数据，先按员工和银行信息创建/补齐员工供应商。
-         IF R_INVOICES_H.PROXY_USER = G_FK_PROXY_CODE AND L_VENDOR_ID IS NULL THEN
+         IF R_INVOICES_H.PROXY_USER IN (G_FK_PROXY_CODE, 'HEC')
+            AND NVL(TRIM(R_INVOICES_H.ATTRIBUTE12), '#') = '0'
+            AND L_VENDOR_ID IS NULL THEN
             CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER(X_RETURN_STATUS    => X_RETURN_STATUS,
                                                                  X_RETURN_MSG       => X_RETURN_MSG,
                                                                  X_ERR_COUNT        => X_ERR_COUNT,
