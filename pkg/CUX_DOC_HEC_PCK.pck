@@ -4135,6 +4135,11 @@ END CUX_DOC_HEC_PCK;
       L_ROW_MESG       VARCHAR2(4000);
       L_BATCH_MESG     VARCHAR2(4000);
       L_DUP_KEY        VARCHAR2(500);
+      L_AMOUNT_GROUP_KEY     VARCHAR2(500);
+      L_COMPARE_GROUP_KEY    VARCHAR2(500);
+      L_AMOUNT_GROUP_MAP     T_VARCHAR_FLAG_MAP;
+      L_AMOUNT_PAYMENT_TOTAL NUMBER;
+      L_AMOUNT_GROUP_GROSS   NUMBER;
       L_HAS_ROW_ERROR  BOOLEAN;
       L_BULK_IDX       PLS_INTEGER;
       L_BULK_ERR       PLS_INTEGER;
@@ -5302,13 +5307,95 @@ END CUX_DOC_HEC_PCK;
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
+      -- 3.1 接收阶段校验金额方向，防止正数总额传入负数付款金额等异常报文落表。
+      FOR I IN 1 .. L_SCHEDULE_COUNT LOOP
+         IF ROUND(NVL(L_SCHEDULE_TBL(I).GROSS_AMOUNT, 0), 2) <> 0
+            AND ROUND(NVL(L_SCHEDULE_TBL(I).PAYMENT_AMOUNT, 0), 2) <> 0
+            AND SIGN(ROUND(NVL(L_SCHEDULE_TBL(I).GROSS_AMOUNT, 0), 2)) <>
+                SIGN(ROUND(NVL(L_SCHEDULE_TBL(I).PAYMENT_AMOUNT, 0), 2)) THEN
+            APPEND_RETURN_MSG('第' || L_SCHEDULE_ROW_NO_MAP(I) ||
+                              '行.GROSS_AMOUNT与PAYMENT_AMOUNT符号不一致，GROSS_AMOUNT=' ||
+                              TO_CHAR(L_SCHEDULE_TBL(I).GROSS_AMOUNT) ||
+                              '，PAYMENT_AMOUNT=' ||
+                              TO_CHAR(L_SCHEDULE_TBL(I).PAYMENT_AMOUNT) || ';',
+                              L_BATCH_MESG);
+            LOG_MSG('付款计划第' || L_SCHEDULE_ROW_NO_MAP(I) ||
+                    '行金额符号不一致，GROSS_AMOUNT=' ||
+                    L_SCHEDULE_TBL(I).GROSS_AMOUNT ||
+                    '，PAYMENT_AMOUNT=' ||
+                    L_SCHEDULE_TBL(I).PAYMENT_AMOUNT,
+                    L_API_NAME);
+         END IF;
+      END LOOP;
+
+      -- 3.2 按 EXPENSE_DOC_NUM + ORG_ID + VENDOR_ID + UPDATE_FLAG 分组校验付款金额合计。
+      FOR I IN 1 .. L_SCHEDULE_COUNT LOOP
+         L_AMOUNT_GROUP_KEY := NVL(L_SCHEDULE_TBL(I).EXPENSE_DOC_NUM, '#NULL#') || '|' ||
+                               NVL(TO_CHAR(L_SCHEDULE_TBL(I).ORG_ID), '#NULL#') || '|' ||
+                               NVL(TO_CHAR(L_SCHEDULE_TBL(I).VENDOR_ID), '#NULL#') || '|' ||
+                               NVL(L_SCHEDULE_TBL(I).UPDATE_FLAG, '#NULL#');
+
+         IF NOT L_AMOUNT_GROUP_MAP.EXISTS(L_AMOUNT_GROUP_KEY) THEN
+            L_AMOUNT_GROUP_MAP(L_AMOUNT_GROUP_KEY) := 'Y';
+            L_AMOUNT_PAYMENT_TOTAL := 0;
+            L_AMOUNT_GROUP_GROSS   := L_SCHEDULE_TBL(I).GROSS_AMOUNT;
+
+            FOR J IN 1 .. L_SCHEDULE_COUNT LOOP
+               L_COMPARE_GROUP_KEY := NVL(L_SCHEDULE_TBL(J).EXPENSE_DOC_NUM, '#NULL#') || '|' ||
+                                      NVL(TO_CHAR(L_SCHEDULE_TBL(J).ORG_ID), '#NULL#') || '|' ||
+                                      NVL(TO_CHAR(L_SCHEDULE_TBL(J).VENDOR_ID), '#NULL#') || '|' ||
+                                      NVL(L_SCHEDULE_TBL(J).UPDATE_FLAG, '#NULL#');
+
+               IF L_COMPARE_GROUP_KEY = L_AMOUNT_GROUP_KEY THEN
+                  L_AMOUNT_PAYMENT_TOTAL := L_AMOUNT_PAYMENT_TOTAL +
+                                            NVL(L_SCHEDULE_TBL(J).PAYMENT_AMOUNT, 0);
+
+                  IF ROUND(NVL(L_SCHEDULE_TBL(J).GROSS_AMOUNT, 0), 2) <>
+                     ROUND(NVL(L_AMOUNT_GROUP_GROSS, 0), 2) THEN
+                     APPEND_RETURN_MSG('第' || L_SCHEDULE_ROW_NO_MAP(J) ||
+                                       '行.GROSS_AMOUNT与同组付款计划总金额不一致，单据号=' ||
+                                       L_SCHEDULE_TBL(J).EXPENSE_DOC_NUM ||
+                                       '，GROSS_AMOUNT=' ||
+                                       TO_CHAR(L_SCHEDULE_TBL(J).GROSS_AMOUNT) ||
+                                       '，同组首条GROSS_AMOUNT=' ||
+                                       TO_CHAR(L_AMOUNT_GROUP_GROSS) || ';',
+                                       L_BATCH_MESG);
+                  END IF;
+               END IF;
+            END LOOP;
+
+            IF ROUND(NVL(L_AMOUNT_PAYMENT_TOTAL, 0), 2) <>
+               ROUND(NVL(L_AMOUNT_GROUP_GROSS, 0), 2) THEN
+               APPEND_RETURN_MSG('付款计划金额合计与总金额不一致，单据号=' ||
+                                 L_SCHEDULE_TBL(I).EXPENSE_DOC_NUM ||
+                                 '，GROSS_AMOUNT=' ||
+                                 TO_CHAR(L_AMOUNT_GROUP_GROSS) ||
+                                 '，PAYMENT_AMOUNT合计=' ||
+                                 TO_CHAR(L_AMOUNT_PAYMENT_TOTAL) || ';',
+                                 L_BATCH_MESG);
+               LOG_MSG('付款计划金额合计校验失败，单据号=' ||
+                       L_SCHEDULE_TBL(I).EXPENSE_DOC_NUM ||
+                       '，GROSS_AMOUNT=' || L_AMOUNT_GROUP_GROSS ||
+                       '，PAYMENT_AMOUNT合计=' || L_AMOUNT_PAYMENT_TOTAL,
+                       L_API_NAME);
+            END IF;
+         END IF;
+      END LOOP;
+
+      IF L_BATCH_MESG IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := L_BATCH_MESG;
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
       IF L_SCHEDULE_COUNT > 1 THEN
          X_SOURCE_NUM := NVL(X_SOURCE_NUM, '付款计划批量') || '等' ||
                          L_SCHEDULE_COUNT || '条';
       END IF;
 
-      -- 3.1 ATTRIBUTE 列按 1-15 顺序排列，保持付款计划写入字段顺序清晰。
-      -- 3.1 使用 FORALL 批量写入付款计划记录，批量异常按原始 DATA 行号返回。
+      -- 4.1 ATTRIBUTE 列按 1-15 顺序排列，保持付款计划写入字段顺序清晰。
+      -- 4.2 使用 FORALL 批量写入付款计划记录，批量异常按原始 DATA 行号返回。
       LOG_MSG('开始批量写入付款计划记录，记录数=' || L_SCHEDULE_COUNT, L_API_NAME);
       BEGIN
          FORALL I IN 1 .. L_SCHEDULE_COUNT SAVE EXCEPTIONS
