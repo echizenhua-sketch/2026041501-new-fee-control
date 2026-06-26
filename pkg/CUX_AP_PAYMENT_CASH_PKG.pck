@@ -68,11 +68,13 @@ END cux_ap_payment_cash_pkg;
              T.INVOICE_ID,
              T.ATTRIBUTE13 --现金流量事业部
             ,
-             T.ATTRIBUTE14 --现金流项目
-            ,
-             T.INVOICE_NUM,
-             T.INVOICE_AMOUNT,
-             T.TAX_AMT,
+              T.ATTRIBUTE14 --现金流项目
+             ,
+              T.HEC_EXPENSE_CODE --费控费用类型编码
+             ,
+              T.INVOICE_NUM,
+              T.INVOICE_AMOUNT,
+              T.TAX_AMT,
              T.DIST_AMOUNT
         FROM (SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
                      GCC.SEGMENT2 BUSINESS_SUBJECT,
@@ -80,18 +82,20 @@ END cux_ap_payment_cash_pkg;
                     ,
                      AIA.INVOICE_ID,
                      AIA.INVOICE_NUM,
-                     AIA.INVOICE_AMOUNT,
-                     AIA.ATTRIBUTE13,
-                     AIA.ATTRIBUTE14,
-                     SUM(ZL.TAX_AMT) TAX_AMT,
-                     SUM(AIDA.AMOUNT) DIST_AMOUNT
-                FROM AP_INVOICE_PAYMENTS_ALL      AIP,
-                     AP_INVOICES_ALL              AIA,
-                     AP_INVOICE_LINES_ALL         AILA,
-                     AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
-                     GL_CODE_COMBINATIONS         GCC,
-                     ZX_LINES                     ZL
-               WHERE AIP.CHECK_ID = L_CHECK_ID
+                      AIA.INVOICE_AMOUNT,
+                      AIA.ATTRIBUTE13,
+                      AIA.ATTRIBUTE14,
+                      CRIL.ATTRIBUTE1 HEC_EXPENSE_CODE,
+                      SUM(ZL.TAX_AMT) TAX_AMT,
+                      SUM(AIDA.AMOUNT) DIST_AMOUNT
+                 FROM AP_INVOICE_PAYMENTS_ALL      AIP,
+                      AP_INVOICES_ALL              AIA,
+                      AP_INVOICE_LINES_ALL         AILA,
+                      AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
+                      CUX_REIMB_INVOICE_L          CRIL,
+                      GL_CODE_COMBINATIONS         GCC,
+                      ZX_LINES                     ZL
+                WHERE AIP.CHECK_ID = L_CHECK_ID
                  AND AIA.INVOICE_ID = AIP.INVOICE_ID
                  AND AIA.INVOICE_ID = AIDA.INVOICE_ID
                  AND AIA.INVOICE_ID = AILA.INVOICE_ID
@@ -99,38 +103,43 @@ END cux_ap_payment_cash_pkg;
                  AND GCC.SEGMENT3 <> '22210101' --排除税科目分配行
                  AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' --预付款发票
                  AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
-                 AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
-             --    AND AIA.INVOICE_AMOUNT > 0
-                 AND aila.amount<>0  --add by sery 20170605 排除汇总项是0的
+                  AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+                  AND TO_CHAR(CRIL.INVOICE_INTERFACE_ID(+)) = AILA.ATTRIBUTE11
+                  AND TO_CHAR(CRIL.INVOICE_LINE_ID(+)) = AILA.ATTRIBUTE12
+              --    AND AIA.INVOICE_AMOUNT > 0
+                  AND aila.amount<>0  --add by sery 20170605 排除汇总项是0的
                  AND AILA.INVOICE_ID = ZL.TRX_ID(+)
                  AND AILA.LINE_NUMBER = ZL.TRX_LINE_ID(+)
                  AND nvl(zl.cancel_flag(+),'N')='N'--add by sery 20170605
                GROUP BY GCC.SEGMENT3,
                         GCC.SEGMENT2,
                         AIP.AMOUNT,
-                        AIA.INVOICE_ID,
-                        AIA.INVOICE_NUM,
-                        AIA.INVOICE_AMOUNT,
-                        AIA.ATTRIBUTE13,
-                        AIA.ATTRIBUTE14
-              UNION ALL
-              SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
+                         AIA.INVOICE_ID,
+                         AIA.INVOICE_NUM,
+                         AIA.INVOICE_AMOUNT,
+                         AIA.ATTRIBUTE13,
+                         AIA.ATTRIBUTE14,
+                         CRIL.ATTRIBUTE1
+               UNION ALL
+               SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
                      GCC.SEGMENT2 BUSINESS_SUBJECT,
                      AIP.AMOUNT PAYMENT_AMOUT --付款金额
                     ,
                      AIA.INVOICE_ID,
                      AIA.INVOICE_NUM,
-                     AIA.INVOICE_AMOUNT,
-                     AIA.ATTRIBUTE13,
-                     AIA.ATTRIBUTE14,
-                     SUM(ZL.TAX_AMT) TAX_AMT,
-                     SUM(AIDA.AMOUNT) DIST_AMOUNT
+                      AIA.INVOICE_AMOUNT,
+                      AIA.ATTRIBUTE13,
+                      AIA.ATTRIBUTE14,
+                      CRIL.ATTRIBUTE1 HEC_EXPENSE_CODE,
+                      SUM(ZL.TAX_AMT) TAX_AMT,
+                      SUM(AIDA.AMOUNT) DIST_AMOUNT
                 FROM AP_INVOICE_PAYMENTS_ALL      AIP,
-                     AP_INVOICES_ALL              AIA,
-                     AP_INVOICE_LINES_ALL         AILA,
-                     AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
-                     GL_CODE_COMBINATIONS         GCC,
-                     ZX_LINES                     ZL
+                      AP_INVOICES_ALL              AIA,
+                      AP_INVOICE_LINES_ALL         AILA,
+                      AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
+                      CUX_REIMB_INVOICE_L          CRIL,
+                      GL_CODE_COMBINATIONS         GCC,
+                      ZX_LINES                     ZL
                WHERE AIP.CHECK_ID = L_CHECK_ID
                  AND AIA.INVOICE_ID = AIP.INVOICE_ID
                  AND AIA.INVOICE_ID = AIDA.INVOICE_ID
@@ -138,22 +147,25 @@ END cux_ap_payment_cash_pkg;
                  AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX' --排除税项
                  AND GCC.SEGMENT3 <> '22210101' --排除税科目分配行
                  AND AIA.INVOICE_TYPE_LOOKUP_CODE <> 'PREPAYMENT' --非预付款发票
-                 AND AILA.LINE_TYPE_LOOKUP_CODE <> 'PREPAY' --排除项目是预付款的
-                 AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
-                 AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
-              ---   AND AIA.INVOICE_AMOUNT > 0
-                 AND aila.amount<>0  --add by sery 20170605 排除汇总项是0的
+                  AND AILA.LINE_TYPE_LOOKUP_CODE <> 'PREPAY' --排除项目是预付款的
+                  AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
+                  AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+                  AND TO_CHAR(CRIL.INVOICE_INTERFACE_ID(+)) = AILA.ATTRIBUTE11
+                  AND TO_CHAR(CRIL.INVOICE_LINE_ID(+)) = AILA.ATTRIBUTE12
+               ---   AND AIA.INVOICE_AMOUNT > 0
+                  AND aila.amount<>0  --add by sery 20170605 排除汇总项是0的
                  AND AILA.INVOICE_ID = ZL.TRX_ID(+)
                  AND AILA.LINE_NUMBER = ZL.TRX_LINE_ID(+)
                  AND nvl(zl.cancel_flag(+),'N')='N' --add by sery 20170605
                GROUP BY GCC.SEGMENT3,
                         GCC.SEGMENT2,
                         AIP.AMOUNT,
-                        AIA.INVOICE_ID,
-                        AIA.INVOICE_NUM,
-                        AIA.INVOICE_AMOUNT,
-                        AIA.ATTRIBUTE13,
-                        AIA.ATTRIBUTE14) T
+                         AIA.INVOICE_ID,
+                         AIA.INVOICE_NUM,
+                         AIA.INVOICE_AMOUNT,
+                         AIA.ATTRIBUTE13,
+                         AIA.ATTRIBUTE14,
+                         CRIL.ATTRIBUTE1) T
        --WHERE T.DIST_AMOUNT<>0 --add by sery 20170605 排除汇总项是0的
        ORDER BY T.INVOICE_ID, T.ACCOUNTING_SUBJECT, T.BUSINESS_SUBJECT;
 
@@ -262,12 +274,30 @@ END cux_ap_payment_cash_pkg;
             V_PAYMENT_AMOUNT := NULL;
           END IF;
           IF REC_CASH.ATTRIBUTE14 IS NULL THEN
-            --检验会计科目与现金流项目关系是否有维护
+            --检验会计科目+费控费用类型编码与现金流项目关系是否有维护；未维护费用编码专用规则时兼容原会计科目默认映射。
             BEGIN
-              SELECT CAC.CASH_NUMBER
-                INTO V_CASH_NUMBER
-                FROM CUX_ACCOUNT_CASH_RELATION CAC
-               WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT;
+              IF REC_CASH.HEC_EXPENSE_CODE IS NOT NULL THEN
+                BEGIN
+                  SELECT CAC.CASH_NUMBER
+                    INTO V_CASH_NUMBER
+                    FROM CUX_ACCOUNT_CASH_RELATION CAC
+                   WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
+                     AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_CASH.HEC_EXPENSE_CODE);
+                EXCEPTION
+                  WHEN NO_DATA_FOUND THEN
+                    SELECT CAC.CASH_NUMBER
+                      INTO V_CASH_NUMBER
+                      FROM CUX_ACCOUNT_CASH_RELATION CAC
+                     WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
+                       AND TRIM(CAC.ATTRIBUTE1) IS NULL;
+                END;
+              ELSE
+                SELECT CAC.CASH_NUMBER
+                  INTO V_CASH_NUMBER
+                  FROM CUX_ACCOUNT_CASH_RELATION CAC
+                 WHERE CAC.ACCOUNTING_SUBJECT = REC_CASH.ACCOUNTING_SUBJECT
+                   AND TRIM(CAC.ATTRIBUTE1) IS NULL;
+              END IF;
             EXCEPTION
               WHEN OTHERS THEN
                 LOG( /*'付款单号：' || rec_check.check_number || */'对应的发票编号：' ||
@@ -276,6 +306,8 @@ END cux_ap_payment_cash_pkg;
                     REC_CASH.INVOICE_ID ||
                     '会计科目:' ||
                     REC_CASH.ACCOUNTING_SUBJECT ||
+                    ',费控费用类型编码:' ||
+                    NVL(REC_CASH.HEC_EXPENSE_CODE, '空') ||
                     '没有维护对应的现金流项目');
                 V_ERROR_COUNT := V_ERROR_COUNT + 1;
                 RETCODE       := 1;
