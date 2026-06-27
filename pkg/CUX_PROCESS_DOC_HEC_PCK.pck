@@ -3553,6 +3553,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          IF R_INVOICES_H.PROXY_USER IN (G_FK_PROXY_CODE, 'HEC')
             AND NVL(TRIM(R_INVOICES_H.ATTRIBUTE12), '#') = '0'
             AND L_VENDOR_ID IS NULL THEN
+            -- 3.1 员工报销必须提供员工编号，CREATE_EMPLOYEE_SUPPLIER 按 VENDOR_NUM 匹配 EHR 员工。
+            IF TRIM(R_INVOICES_H.VENDOR_NUM) IS NULL THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '1000';
+               V_ERROR_MSG  := '员工报销供应商信息不完整，ATTRIBUTE12=0 且 VENDOR_ID 为空时，必须传入员工编号 VENDOR_NUM，发票号=' ||
+                               R_INVOICES_H.INVOICE_NUM;
+               RAISE ERROR1_EXP;
+            END IF;
+
             CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER(X_RETURN_STATUS    => X_RETURN_STATUS,
                                                                  X_RETURN_MSG       => X_RETURN_MSG,
                                                                  X_ERR_COUNT        => X_ERR_COUNT,
