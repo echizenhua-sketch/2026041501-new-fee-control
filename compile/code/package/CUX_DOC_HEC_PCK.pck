@@ -803,8 +803,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-12   echizen_hua       Creation
      V1.1      2026-06-12   echizen_hua       VENDOR_NUM 必填及有效性校验
-                                                仅在 ATTRIBUTE12='1'(供应商)时执行，
-                                                员工场景跳过。
+     V1.2      2026-06-27   echizen_hua       员工场景同步校验员工编号 VENDOR_NUM
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_MESG IN OUT VARCHAR2) IS
@@ -825,12 +824,14 @@ END CUX_DOC_HEC_PCK;
               P_HEADER_REC.INVOICE_INTERFACE_ID,
               'VALIDATE_REIMB_INVOICE_MASTER');
 
-      -- 1. ATTRIBUTE12=0 表示员工，ATTRIBUTE12=1 表示供应商；供应商编码必填仅适用于供应商场景。
+      -- 1. ATTRIBUTE12=0 表示员工，ATTRIBUTE12=1 表示供应商；VENDOR_NUM 在员工场景为员工编号，在供应商场景为供应商编码。
       L_IS_EMPLOYEE_VENDOR := NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '0';
 
       -- 1.1 全场景强制校验 HEC 应付发票头业务字段必填，补齐表约束之外的接收要求。
-      -- 1.2 VENDOR_NUM 必填校验仅在 ATTRIBUTE12='1'（供应商）时执行，员工场景跳过。
-      IF NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '1' THEN
+      -- 1.2 员工场景必须传员工编号 VENDOR_NUM，供应商场景必须传供应商编码 VENDOR_NUM。
+      IF L_IS_EMPLOYEE_VENDOR THEN
+         ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_NUM, 'VENDOR_NUM(员工编号)', X_RETURN_MESG);
+      ELSIF NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '1' THEN
          ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_NUM, 'VENDOR_NUM', X_RETURN_MESG);
       END IF;
       ADD_REQUIRED_MSG(P_HEADER_REC.OPP_NAME, 'OPP_NAME', X_RETURN_MESG);
@@ -3957,6 +3958,7 @@ END CUX_DOC_HEC_PCK;
 
       X_APPLY_REC.INTERFACE_ID         := EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY_S.NEXTVAL;
       X_APPLY_REC.SOURCE_ID            := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
+      X_APPLY_REC.SOURCE               := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE'), 'N_HEC');
       X_APPLY_REC.PROXY_USER           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
       X_APPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_APPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
@@ -4300,6 +4302,7 @@ END CUX_DOC_HEC_PCK;
                 EMS_CHECK_NUM,
                 EMS_INVOICE_ID,
                 EMS_INVOICE_NUM,
+                SOURCE,
                 LAST_UPDATE_DATE,
                 LAST_UPDATED_BY,
                 LAST_UPDATE_LOGIN,
@@ -4346,6 +4349,7 @@ END CUX_DOC_HEC_PCK;
                 L_APPLY_TBL(I).EMS_CHECK_NUM,
                 L_APPLY_TBL(I).EMS_INVOICE_ID,
                 L_APPLY_TBL(I).EMS_INVOICE_NUM,
+                L_APPLY_TBL(I).SOURCE,
                 L_APPLY_TBL(I).LAST_UPDATE_DATE,
                 L_APPLY_TBL(I).LAST_UPDATED_BY,
                 L_APPLY_TBL(I).LAST_UPDATE_LOGIN,

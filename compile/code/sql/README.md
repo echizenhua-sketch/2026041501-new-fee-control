@@ -4,20 +4,24 @@
 
 ## 使用说明
 
-1. `010_` 到 `220_` 前缀表示建议执行顺序。
+1. `010_` 到 `240_` 前缀表示建议执行顺序。
 2. `.pck` 包文件已按原内容复制为 `.pck.sql`，便于 `install.cfg` 的 `data` 步骤按 `*.sql` 识别。
 3. 原始 `.pck` 文件另保留在 `compile/code/package`，用于源码归档和人工核对。
 4. 多个 SQLPlus 脚本自身包含 `EXIT;`，因此 `install.cfg` 中 `data.SqlInBatch` 已设置为 `N`，避免拼接到同一个 SQLPlus 会话后中途退出。
 5. `045_release_CUX_REIMB_INVOICE_H_GROUP_ID_nullable.sql`、`046_release_CUX_REIMB_INVOICE_H_EMS_INVOICE_nullable.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免中间表约束与接收、处理逻辑不一致。
-6. `125_release_alter_cux_reimb_invoice_receive_po_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免新版包引用 `CUX_REIMB_INVOICE_H`、`CUX_REIMB_INVOICE_L` 新增列时目标库缺字段。
-7. `126_release_alter_cux_reimb_invoice_l_process_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.PROCESS_STATUS/PROCESS_MSG` 时目标库缺字段。
-8. `127_release_alter_cux_checks_request_l_process_msg_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_CHECKS_REQUEST_L.PROCESS_MSG` 时目标库缺字段。
-9. `128_release_alter_cux_reimb_invoice_l_match_quantity_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.MATCH_QUANTITY` 时目标库缺字段。
-10. `123_table_CUX_ERP_PREPAY_NUM_UPAPPLY.sql`、`124_table_CUX_HEC_GL_INTERFACE.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免接收包引用缺失中间表和序列导致编译失败。
-11. `145_release_create_cux_hec_po_rcv_match_qty_sqlplus.sql` 必须先于 `150_pkg_CUX_PROCESS_DOC_HEC_UTIL_PKG.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免工具包和处理包引用 PO 接收数量预占表时目标库缺对象。
-12. `180_release_CUX_PROCESS_DOC_HEC_PCK_公司编码索引优化_sqlplus.sql` 默认只预览，不直接创建索引；如需执行 DDL，应先在脚本内显式确认参数。
-13. `200_release_create_cux_hec_vendor_bank_upd_tables_sqlplus.sql`、`210_release_import_cux_hec_vendor_bank_upd_stg_data_sqlplus.sql`、`220_release_update_cux_hec_vendor_bank_account_sqlplus.sql` 是供应商银行账号修正专项脚本：`210_` 会清空并导入暂存表，`220_` 会备份并更新 `IBY_EXT_BANK_ACCOUNTS`，生产执行前必须确认业务审批、执行窗口和回退预案。
-14. `230_release_comment_cux_account_cash_relation_attr1_sqlplus.sql` 维护 `CUX_ACCOUNT_CASH_RELATION.ATTRIBUTE1` 字段备注为“费控费用编码”。
+6. `051_release_cleanup_cux_reimb_invoice_dup_bg260600092_sqlplus.sql` 必须先于 `052_release_CUX_REIMB_INVOICE_H_dedup_unique_index_sqlplus.sql` 执行，先清理 N_HEC 重复接收数据，再按新口径重建唯一索引。
+7. `125_release_alter_cux_reimb_invoice_receive_po_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免新版包引用 `CUX_REIMB_INVOICE_H`、`CUX_REIMB_INVOICE_L` 新增列时目标库缺字段。
+8. `126_release_alter_cux_reimb_invoice_l_process_fields_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.PROCESS_STATUS/PROCESS_MSG` 时目标库缺字段。
+9. `127_release_alter_cux_checks_request_l_process_msg_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_CHECKS_REQUEST_L.PROCESS_MSG` 时目标库缺字段。
+10. `128_release_alter_cux_reimb_invoice_l_match_quantity_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免接收包和处理包引用 `CUX_REIMB_INVOICE_L.MATCH_QUANTITY` 时目标库缺字段。
+11. `129_release_alter_cux_erp_prepay_num_apply_source_sqlplus.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，确保发票核销接收和处理逻辑引用 `SOURCE=N_HEC` 前目标库已有字段。
+12. `123_table_CUX_ERP_PREPAY_NUM_UPAPPLY.sql`、`124_table_CUX_HEC_GL_INTERFACE.sql` 必须先于 `130_pkg_CUX_DOC_HEC_PCK.pck.sql` 执行，避免接收包引用缺失中间表和序列导致编译失败。
+13. `145_release_create_cux_hec_po_rcv_match_qty_sqlplus.sql` 必须先于 `150_pkg_CUX_PROCESS_DOC_HEC_UTIL_PKG.pck.sql` 和 `160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql` 执行，避免工具包和处理包引用 PO 接收数量预占表时目标库缺对象。
+14. `180_release_CUX_PROCESS_DOC_HEC_PCK_公司编码索引优化_sqlplus.sql` 默认只预览，不直接创建索引；如需执行 DDL，应先在脚本内显式确认参数。
+15. `200_release_create_cux_hec_vendor_bank_upd_tables_sqlplus.sql`、`210_release_import_cux_hec_vendor_bank_upd_stg_data_sqlplus.sql`、`220_release_update_cux_hec_vendor_bank_account_sqlplus.sql` 是供应商银行账号修正专项脚本：`210_` 会清空并导入暂存表，`220_` 会备份并更新 `IBY_EXT_BANK_ACCOUNTS`，生产执行前必须确认业务审批、执行窗口和回退预案。
+16. `230_release_comment_cux_account_cash_relation_attr1_sqlplus.sql` 维护 `CUX_ACCOUNT_CASH_RELATION.ATTRIBUTE1` 字段备注为“费控费用编码”。
+17. `240_release_alter_cux_account_cash_relation_unique_indexes_attr1_sqlplus.sql` 调整 `CUX_ACCOUNT_CASH_RELATION` 费用编码相关唯一索引。
+18. `sql/release/fix_payment_confirm_acl_20260617_sqlplus.sql` 需要 SYS/DBA 用户执行，不纳入本目录的 APPS 自动安装步骤。
 
 ## 范围边界
 

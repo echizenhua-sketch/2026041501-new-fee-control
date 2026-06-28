@@ -3958,6 +3958,7 @@ END CUX_DOC_HEC_PCK;
 
       X_APPLY_REC.INTERFACE_ID         := EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY_S.NEXTVAL;
       X_APPLY_REC.SOURCE_ID            := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
+      X_APPLY_REC.SOURCE               := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE'), 'N_HEC');
       X_APPLY_REC.PROXY_USER           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
       X_APPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_APPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
@@ -4301,6 +4302,7 @@ END CUX_DOC_HEC_PCK;
                 EMS_CHECK_NUM,
                 EMS_INVOICE_ID,
                 EMS_INVOICE_NUM,
+                SOURCE,
                 LAST_UPDATE_DATE,
                 LAST_UPDATED_BY,
                 LAST_UPDATE_LOGIN,
@@ -4347,6 +4349,7 @@ END CUX_DOC_HEC_PCK;
                 L_APPLY_TBL(I).EMS_CHECK_NUM,
                 L_APPLY_TBL(I).EMS_INVOICE_ID,
                 L_APPLY_TBL(I).EMS_INVOICE_NUM,
+                L_APPLY_TBL(I).SOURCE,
                 L_APPLY_TBL(I).LAST_UPDATE_DATE,
                 L_APPLY_TBL(I).LAST_UPDATED_BY,
                 L_APPLY_TBL(I).LAST_UPDATE_LOGIN,

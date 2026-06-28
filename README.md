@@ -354,6 +354,7 @@ sql/alter_cux_erp_prepay_num_apply_source_id_sqlplus.sql
 
 | 目标表 | 字段/索引 | 用途 |
 | --- | --- | --- |
+| `EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY` | `SOURCE VARCHAR2(30)` | 来源系统编码，新接口默认 `N_HEC`，历史数据不回填 |
 | `EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY` | `SOURCE_ID VARCHAR2(50)` | 来源系统核销记录 ID，新接口必填，历史数据不回填 |
 | `EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY_U2` | 唯一索引 `(SOURCE_ID)` | 发票核销信息按来源 ID 防重复 |
 
@@ -511,7 +512,7 @@ pkg/CUX_DOC_HEC_PCK.pck
 | --- | --- | --- |
 | `RECEIVE_REIMB_INVOICE(P_REQUEST_DATA)` | Function | 接收 HEC 应付发票 JSON 报文，解析头行、校验必填和一致性，写入 `CUX_REIMB_INVOICE_H`、`CUX_REIMB_INVOICE_L` |
 | `RECEIVE_PREPAY_INVOICE(P_REQUEST_DATA)` | Function | 接收 HEC 预付款发票 JSON 报文，解析头行、校验必填和一致性，写入 `CUX_CHECKS_REQUEST_H`、`CUX_CHECKS_REQUEST_L` |
-| `RECEIVE_PREPAY_NUM_APPLY(P_REQUEST_DATA)` | Function | 接收 HEC 发票核销信息 JSON 报文，支持 `DATA` 数组多行接收，校验必填和 `SOURCE_ID` 防重，写入 `CUX_ERP_PREPAY_NUM_APPLY` |
+| `RECEIVE_PREPAY_NUM_APPLY(P_REQUEST_DATA)` | Function | 接收 HEC 发票核销信息 JSON 报文，支持 `DATA` 数组多行接收，校验必填和 `SOURCE_ID` 防重，写入 `CUX_ERP_PREPAY_NUM_APPLY`，`SOURCE` 默认 `N_HEC` |
 | `RECEIVE_PAYMENT_SCHEDULES(P_REQUEST_DATA)` | Function | 接收 HEC 付款计划信息 JSON 报文，支持 `DATA` 数组多行接收，校验必填和 `SOURCE_ID` 防重，写入 `CUX_PAYMENT_SCHEDULES` |
 
 应付发票处理链路：
@@ -540,7 +541,7 @@ pkg/CUX_DOC_HEC_PCK.pck
 | --- | --- |
 | `PARSE_PREPAY_NUM_APPLY` | 解析发票核销 JSON，内部主键由系统序列生成，不接收外部传入；`SOURCE_ID` 按入参读取 |
 | `VALIDATE_PREPAY_NUM_APPLY` | 校验发票核销对外必填字段：`SOURCE_ID`、`PROXY_USER`、`ORG_ID`、`INT_STATUS` |
-| `SAVE_PREPAY_NUM_APPLY_DOC` | 发票核销保存主流程：校验 JSON、优先解析 `DATA` 数组、兼容原单对象格式、校验必填、按 `SOURCE_ID` 做报文内和数据库防重、用 `FORALL SAVE EXCEPTIONS` 批量插入 `CUX_ERP_PREPAY_NUM_APPLY`；批量异常按原始行号返回，唯一索引冲突会带出 `SOURCE_ID`；任一行失败则整体失败并回滚 |
+| `SAVE_PREPAY_NUM_APPLY_DOC` | 发票核销保存主流程：校验 JSON、优先解析 `DATA` 数组、兼容原单对象格式、校验必填、按 `SOURCE_ID` 做报文内和数据库防重、`SOURCE` 默认 `N_HEC`、用 `FORALL SAVE EXCEPTIONS` 批量插入 `CUX_ERP_PREPAY_NUM_APPLY`；批量异常按原始行号返回，唯一索引冲突会带出 `SOURCE_ID`；任一行失败则整体失败并回滚 |
 
 付款计划信息处理链路：
 
@@ -584,6 +585,7 @@ pkg/CUX_DOC_HEC_PCK.pck
 | 预付款发票 | `EMSTOERP.CUX_CHECKS_REQUEST_H` | `SOURCE + SOURCE_ID` | 头表按来源系统和来源头 ID 防重复 |
 | 预付款发票 | `EMSTOERP.CUX_CHECKS_REQUEST_L` | `SOURCE_LINE_ID` | 行表按来源行 ID 防重复 |
 | 发票核销信息 | `EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY` | `SOURCE_ID` | 核销记录按来源 ID 防重复 |
+| 发票核销信息 | `EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY` | `SOURCE` | 核销处理范围按来源系统收敛，当前仅处理 `N_HEC` |
 | 付款计划信息 | `EMSTOERP.CUX_PAYMENT_SCHEDULES` | `SOURCE_ID` | 付款计划按来源 ID 防重复 |
 
 ## 九、上线后验证
