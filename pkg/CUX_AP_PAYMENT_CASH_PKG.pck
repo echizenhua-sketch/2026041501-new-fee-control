@@ -187,6 +187,7 @@ END cux_ap_payment_cash_pkg;
     V_ERROR_COUNT    NUMBER;
     V_FLAG           NUMBER := 0;
     V_TAX_AMOUNT     NUMBER;
+    V_PREPAY_COUNT    NUMBER := 0;
   BEGIN
     RETCODE := 0;
     LOG('付款现金流自动填充开始，OU:' || NVL(TO_CHAR(P_ORG_ID), '全部') ||
@@ -216,8 +217,16 @@ END cux_ap_payment_cash_pkg;
           V_BUSINESS_CASH := NULL;
           V_CASH_NUMBER   := NULL;
       END;
+      SELECT COUNT(1)
+        INTO V_PREPAY_COUNT
+        FROM AP_INVOICE_PAYMENTS_ALL AIP,
+             AP_INVOICES_ALL         AIA
+       WHERE AIP.INVOICE_ID = AIA.INVOICE_ID
+         AND AIP.CHECK_ID = REC_CHECK.CHECK_ID
+         AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT';
       --发票头部有维护现金流量项和事业部则直接取发票维护的事业部和计划项
-      IF V_BUSINESS_CASH IS NOT NULL AND V_CASH_NUMBER IS NOT NULL THEN
+      IF V_BUSINESS_CASH IS NOT NULL AND V_CASH_NUMBER IS NOT NULL AND
+         V_PREPAY_COUNT = 0 THEN
         FOR DATA IN (SELECT *
                        FROM AP_INVOICE_PAYMENTS_ALL AIP
                       WHERE AIP.CHECK_ID = REC_CHECK.CHECK_ID) LOOP
@@ -270,7 +279,8 @@ END cux_ap_payment_cash_pkg;
             V_INVOICE_ID     := NULL;
             V_PAYMENT_AMOUNT := NULL;
           END IF;
-          IF REC_CASH.ATTRIBUTE14 IS NULL THEN
+          IF REC_CASH.ATTRIBUTE14 IS NULL OR
+             REC_CASH.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' THEN
             --检验现金流项目关系是否有维护；预付款按会计科目+费控费用类型编码匹配，应付发票保留原会计科目匹配逻辑。
             BEGIN
               IF REC_CASH.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' THEN
@@ -305,7 +315,8 @@ END cux_ap_payment_cash_pkg;
             V_CASH_NUMBER := REC_CASH.ATTRIBUTE14;
           END IF;
           --检验COA事业部段与现金流项事业部关系是否有维护
-          IF REC_CASH.ATTRIBUTE13 IS NULL THEN
+          IF REC_CASH.ATTRIBUTE13 IS NULL OR
+             REC_CASH.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' THEN
             BEGIN
               SELECT CBC.BUSINESS_CASH
                 INTO V_BUSINESS_CASH
