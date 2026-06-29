@@ -1,0 +1,45 @@
+SET LINESIZE 240
+SET PAGESIZE 200
+SET SERVEROUTPUT ON
+
+PROMPT === Batch candidate summary by company ===
+SELECT H.ORG_ID COMPANY_CODE,
+       COUNT(1) CANDIDATE_COUNT,
+       SUM(CASE
+              WHEN H.GL_DATE IS NULL THEN
+               1
+              ELSE
+               0
+           END) NULL_GL_DATE_COUNT,
+       SUM(CASE
+              WHEN H.ATTRIBUTE3 IS NULL THEN
+               1
+              ELSE
+               0
+           END) NULL_POSITIVE_INV_COUNT
+  FROM CUX_REIMB_INVOICE_H H
+ WHERE H.SOURCE = 'N_HEC'
+   AND H.INVOICE_TYPE_LOOKUP_CODE = 'CREDIT'
+   AND H.INT_STATUS = 'COMPLETE'
+   AND NVL(H.CREDIT_ZERO_PAY_STATUS, '#') <> 'SUCCESS'
+ GROUP BY H.ORG_ID
+ ORDER BY H.ORG_ID;
+
+PROMPT === Batch candidate sample ===
+SELECT *
+  FROM (SELECT H.ORG_ID COMPANY_CODE,
+               H.INVOICE_NUM,
+               H.ATTRIBUTE3 POSITIVE_INVOICE_NUM,
+               TO_CHAR(H.GL_DATE, 'YYYY-MM-DD') GL_DATE,
+               H.CREDIT_ZERO_PAY_STATUS,
+               SUBSTR(H.CREDIT_ZERO_PAY_MSG, 1, 120) CREDIT_ZERO_PAY_MSG
+          FROM CUX_REIMB_INVOICE_H H
+         WHERE H.SOURCE = 'N_HEC'
+           AND H.INVOICE_TYPE_LOOKUP_CODE = 'CREDIT'
+           AND H.INT_STATUS = 'COMPLETE'
+           AND NVL(H.CREDIT_ZERO_PAY_STATUS, '#') <> 'SUCCESS'
+         ORDER BY H.ORG_ID,
+                  H.INVOICE_NUM)
+ WHERE ROWNUM <= 20;
+
+EXIT;

@@ -10617,6 +10617,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_SQL                  VARCHAR2(4000);
       L_DUP_COUNT            NUMBER;
       L_SCHEDULE_COUNT       NUMBER;
+      L_POS_TOTAL_REMAINING  NUMBER;
+      L_CREDIT_TOTAL_REMAINING NUMBER;
       L_TOTAL_REMAINING      NUMBER;
       L_TOTAL_CNT            NUMBER := 0;
       L_SUCCESS_CNT          NUMBER := 0;
@@ -10667,8 +10669,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          COUNTRY                PO_VENDOR_SITES_ALL.COUNTRY%TYPE,
          ZIP                    PO_VENDOR_SITES_ALL.ZIP%TYPE);
 
+      TYPE T_INV_TAB IS TABLE OF T_INV_REC;
+
       L_CREDIT_INV T_INV_REC;
       L_POS_INV    T_INV_REC;
+      L_CREDIT_INV_LINES T_INV_TAB;
+      L_POS_INV_LINES    T_INV_TAB;
 
       PROCEDURE RAISE_ERROR(P_MSG IN VARCHAR2) IS
       BEGIN
@@ -10685,10 +10691,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       END RAISE_ERROR;
 
       PROCEDURE LOAD_AP_INVOICE(P_INVOICE_NUM IN VARCHAR2,
-                                X_INV         OUT T_INV_REC) IS
+                                X_INV         OUT T_INV_REC,
+                                X_INV_LINES   OUT T_INV_TAB,
+                                X_TOTAL_REMAINING OUT NUMBER) IS
          L_LOCK_AMOUNT_REMAINING AP_PAYMENT_SCHEDULES_ALL.AMOUNT_REMAINING%TYPE;
       BEGIN
-         -- 1. 读取 AP 发票、供应商、供应商地点和唯一待付付款计划。
+         X_TOTAL_REMAINING := 0;
+
+         -- 1. 读取 AP 发票、供应商、供应商地点和全部待付付款计划，按 PAYMENT_NUM 排序处理。
          SELECT AIA.INVOICE_ID,
                 AIA.INVOICE_NUM,
                 AIA.INVOICE_TYPE_LOOKUP_CODE,
@@ -10716,33 +10726,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 PVSA.COUNTY,
                 PVSA.COUNTRY,
                 PVSA.ZIP
-           INTO X_INV.INVOICE_ID,
-                X_INV.INVOICE_NUM,
-                X_INV.INVOICE_TYPE,
-                X_INV.INVOICE_AMOUNT,
-                X_INV.AMOUNT_PAID,
-                X_INV.VENDOR_ID,
-                X_INV.VENDOR_SITE_ID,
-                X_INV.PARTY_ID,
-                X_INV.PARTY_SITE_ID,
-                X_INV.CURRENCY_CODE,
-                X_INV.SET_OF_BOOKS_ID,
-                X_INV.ORG_ID,
-                X_INV.PAYMENT_METHOD_CODE,
-                X_INV.PAYMENT_NUM,
-                X_INV.AMOUNT_REMAINING,
-                X_INV.VENDOR_NAME,
-                X_INV.VENDOR_SITE_CODE,
-                X_INV.ADDRESS_LINE1,
-                X_INV.ADDRESS_LINE2,
-                X_INV.ADDRESS_LINE3,
-                X_INV.ADDRESS_LINE4,
-                X_INV.CITY,
-                X_INV.STATE,
-                X_INV.PROVINCE,
-                X_INV.COUNTY,
-                X_INV.COUNTRY,
-                X_INV.ZIP
+           BULK COLLECT
+           INTO X_INV_LINES
            FROM AP_INVOICES_ALL AIA,
                 AP_PAYMENT_SCHEDULES_ALL APS,
                 PO_VENDORS PV,
@@ -10754,23 +10739,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND AIA.ORG_ID = PVSA.ORG_ID(+)
             AND AIA.INVOICE_NUM = P_INVOICE_NUM
             AND AIA.ORG_ID = L_ORG_ID
-            AND NVL(APS.AMOUNT_REMAINING, 0) <> 0;
-
-         -- 2. 单独锁定付款计划行，避免复杂查询加锁在不同 Oracle 版本上表现不一致。
-         SELECT APS.AMOUNT_REMAINING
-           INTO L_LOCK_AMOUNT_REMAINING
-           FROM AP_PAYMENT_SCHEDULES_ALL APS
-          WHERE APS.INVOICE_ID = X_INV.INVOICE_ID
-            AND APS.PAYMENT_NUM = X_INV.PAYMENT_NUM
             AND NVL(APS.AMOUNT_REMAINING, 0) <> 0
-          FOR UPDATE NOWAIT;
+          ORDER BY APS.PAYMENT_NUM;
 
-         X_INV.AMOUNT_REMAINING := L_LOCK_AMOUNT_REMAINING;
+         IF X_INV_LINES.COUNT = 0 THEN
+            RAISE_APPLICATION_ERROR(-20001, '未找到待付款 AP 发票或付款计划，INVOICE_NUM=' || P_INVOICE_NUM);
+         END IF;
+
+         X_INV := X_INV_LINES(1);
+
+         -- 2. 逐条锁定付款计划行，兼容一张发票存在多条待付付款计划。
+         FOR I IN 1 .. X_INV_LINES.COUNT LOOP
+            SELECT APS.AMOUNT_REMAINING
+              INTO L_LOCK_AMOUNT_REMAINING
+              FROM AP_PAYMENT_SCHEDULES_ALL APS
+             WHERE APS.INVOICE_ID = X_INV_LINES(I).INVOICE_ID
+               AND APS.PAYMENT_NUM = X_INV_LINES(I).PAYMENT_NUM
+               AND NVL(APS.AMOUNT_REMAINING, 0) <> 0
+             FOR UPDATE NOWAIT;
+
+            X_INV_LINES(I).AMOUNT_REMAINING := L_LOCK_AMOUNT_REMAINING;
+            X_TOTAL_REMAINING := X_TOTAL_REMAINING + NVL(L_LOCK_AMOUNT_REMAINING, 0);
+         END LOOP;
+
+         X_INV.AMOUNT_REMAINING := X_TOTAL_REMAINING;
       EXCEPTION
          WHEN NO_DATA_FOUND THEN
-            RAISE_APPLICATION_ERROR(-20001, '未找到唯一待付款 AP 发票或付款计划，INVOICE_NUM=' || P_INVOICE_NUM);
-         WHEN TOO_MANY_ROWS THEN
-            RAISE_APPLICATION_ERROR(-20002, 'AP 发票存在多条待付款付款计划，当前请求只支持正负发票各一条付款计划，INVOICE_NUM=' || P_INVOICE_NUM);
+            RAISE_APPLICATION_ERROR(-20001, '未找到待付款 AP 发票或付款计划，INVOICE_NUM=' || P_INVOICE_NUM);
          WHEN OTHERS THEN
             IF SQLCODE = -54 THEN
                RAISE_APPLICATION_ERROR(-20003, 'AP 发票付款计划正在被其他请求处理，请稍后重试，INVOICE_NUM=' || P_INVOICE_NUM);
@@ -11023,9 +11018,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       BEGIN
          LOAD_AP_INVOICE(P_INVOICE_NUM => L_INVOICE_NUM,
-                         X_INV         => L_CREDIT_INV);
+                         X_INV         => L_CREDIT_INV,
+                         X_INV_LINES   => L_CREDIT_INV_LINES,
+                         X_TOTAL_REMAINING => L_CREDIT_TOTAL_REMAINING);
          LOAD_AP_INVOICE(P_INVOICE_NUM => L_POSITIVE_INVOICE_NUM,
-                         X_INV         => L_POS_INV);
+                         X_INV         => L_POS_INV,
+                         X_INV_LINES   => L_POS_INV_LINES,
+                         X_TOTAL_REMAINING => L_POS_TOTAL_REMAINING);
       EXCEPTION
          WHEN OTHERS THEN
             RAISE_ERROR(SQLERRM);
@@ -11068,23 +11067,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          RETURN;
       END IF;
 
-      L_TOTAL_REMAINING := NVL(L_POS_INV.AMOUNT_REMAINING, 0) + NVL(L_CREDIT_INV.AMOUNT_REMAINING, 0);
+      L_TOTAL_REMAINING := NVL(L_POS_TOTAL_REMAINING, 0) + NVL(L_CREDIT_TOTAL_REMAINING, 0);
       IF ROUND(L_TOTAL_REMAINING, 2) <> 0 THEN
          RAISE_ERROR('正数发票与反冲发票待付余额合计不为0，正数发票余额=' ||
-                     L_POS_INV.AMOUNT_REMAINING || '，反冲发票余额=' ||
-                     L_CREDIT_INV.AMOUNT_REMAINING);
+                     L_POS_TOTAL_REMAINING || '，反冲发票余额=' ||
+                     L_CREDIT_TOTAL_REMAINING);
          RETURN;
       END IF;
 
-      SELECT COUNT(1)
-        INTO L_SCHEDULE_COUNT
-        FROM AP_PAYMENT_SCHEDULES_ALL APS
-       WHERE APS.INVOICE_ID IN (L_POS_INV.INVOICE_ID, L_CREDIT_INV.INVOICE_ID)
-         AND NVL(APS.AMOUNT_REMAINING, 0) <> 0;
-
-      IF L_SCHEDULE_COUNT <> 2 THEN
-         RAISE_ERROR('正负发票待付款计划数量不是2，当前数量=' || L_SCHEDULE_COUNT ||
-                     '，正数发票=' || L_POSITIVE_INVOICE_NUM ||
+      L_SCHEDULE_COUNT := NVL(L_POS_INV_LINES.COUNT, 0) + NVL(L_CREDIT_INV_LINES.COUNT, 0);
+      IF NVL(L_POS_INV_LINES.COUNT, 0) = 0 OR NVL(L_CREDIT_INV_LINES.COUNT, 0) = 0 THEN
+         RAISE_ERROR('正数发票或反冲发票不存在待付款计划，正数发票=' || L_POSITIVE_INVOICE_NUM ||
                      '，反冲发票=' || L_INVOICE_NUM);
          RETURN;
       END IF;
@@ -11345,9 +11338,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                    X_ORG_ID                      => L_ORG_ID,
                                                    X_INVOICE_ADJUSTMENT_EVENT_ID => NULL);
 
-      -- 8. 写入正数发票和反冲发票付款行，更新余额后创建会计事件。
-      INSERT_INVOICE_PAYMENT(L_POS_INV);
-      INSERT_INVOICE_PAYMENT(L_CREDIT_INV);
+      -- 8. 写入正数发票和反冲发票全部付款计划行，更新余额后创建会计事件。
+      FOR I IN 1 .. L_POS_INV_LINES.COUNT LOOP
+         INSERT_INVOICE_PAYMENT(L_POS_INV_LINES(I));
+      END LOOP;
+
+      FOR I IN 1 .. L_CREDIT_INV_LINES.COUNT LOOP
+         INSERT_INVOICE_PAYMENT(L_CREDIT_INV_LINES(I));
+      END LOOP;
       AP_ACCOUNTING_CREDIT_ZERO_PAY(L_CHECK_ID);
 
       UPDATE_CREDIT_ZERO_PAY_STATUS(P_INVOICE_INTERFACE_ID => L_INTERFACE_ID,
