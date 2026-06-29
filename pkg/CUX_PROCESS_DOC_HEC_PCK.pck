@@ -10774,6 +10774,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             END IF;
       END LOAD_AP_INVOICE;
 
+      PROCEDURE VALIDATE_SCHEDULE_DIRECTION(P_INV_LINES IN T_INV_TAB,
+                                            P_EXPECT_SIGN IN NUMBER,
+                                            P_ROLE        IN VARCHAR2) IS
+      BEGIN
+         -- 1. 校验付款计划方向，防止异常正负余额被 0 金额付款误清。
+         FOR I IN 1 .. P_INV_LINES.COUNT LOOP
+            IF (P_EXPECT_SIGN > 0 AND NVL(P_INV_LINES(I).AMOUNT_REMAINING, 0) <= 0) OR
+               (P_EXPECT_SIGN < 0 AND NVL(P_INV_LINES(I).AMOUNT_REMAINING, 0) >= 0) THEN
+               RAISE_APPLICATION_ERROR(-20004,
+                                       P_ROLE || '付款计划余额方向异常，发票=' ||
+                                       P_INV_LINES(I).INVOICE_NUM || '，PAYMENT_NUM=' ||
+                                       P_INV_LINES(I).PAYMENT_NUM || '，AMOUNT_REMAINING=' ||
+                                       P_INV_LINES(I).AMOUNT_REMAINING);
+            END IF;
+         END LOOP;
+      END VALIDATE_SCHEDULE_DIRECTION;
+
       PROCEDURE INSERT_INVOICE_PAYMENT(P_INV IN T_INV_REC) IS
          L_INVOICE_PAYMENT_ID NUMBER;
       BEGIN
@@ -11066,6 +11083,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                      L_POSITIVE_INVOICE_NUM || '，反冲发票=' || L_INVOICE_NUM);
          RETURN;
       END IF;
+
+      VALIDATE_SCHEDULE_DIRECTION(P_INV_LINES  => L_POS_INV_LINES,
+                                  P_EXPECT_SIGN => 1,
+                                  P_ROLE        => '正数发票');
+      VALIDATE_SCHEDULE_DIRECTION(P_INV_LINES  => L_CREDIT_INV_LINES,
+                                  P_EXPECT_SIGN => -1,
+                                  P_ROLE        => '反冲发票');
 
       L_TOTAL_REMAINING := NVL(L_POS_TOTAL_REMAINING, 0) + NVL(L_CREDIT_TOTAL_REMAINING, 0);
       IF ROUND(L_TOTAL_REMAINING, 2) <> 0 THEN
