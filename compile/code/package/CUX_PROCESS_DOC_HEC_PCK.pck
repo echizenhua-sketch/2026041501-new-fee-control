@@ -10791,6 +10791,24 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          END LOOP;
       END VALIDATE_SCHEDULE_DIRECTION;
 
+      PROCEDURE VALIDATE_NO_PREPAY_DISTS(P_INV IN T_INV_REC,
+                                         P_ROLE IN VARCHAR2) IS
+         L_PREPAY_DIST_COUNT NUMBER;
+      BEGIN
+         -- 1. 预付款应用关系由专用流程处理，避免 0 金额付款误清已含 PREPAY 分配的发票。
+         SELECT COUNT(1)
+           INTO L_PREPAY_DIST_COUNT
+           FROM AP_INVOICE_DISTRIBUTIONS_ALL AID
+          WHERE AID.INVOICE_ID = P_INV.INVOICE_ID
+            AND AID.LINE_TYPE_LOOKUP_CODE = 'PREPAY';
+
+         IF L_PREPAY_DIST_COUNT > 0 THEN
+            RAISE_APPLICATION_ERROR(-20005,
+                                    P_ROLE || '存在预付款应用分配，禁止创建反冲0金额付款，发票=' ||
+                                    P_INV.INVOICE_NUM || '，PREPAY分配数=' || L_PREPAY_DIST_COUNT);
+         END IF;
+      END VALIDATE_NO_PREPAY_DISTS;
+
       PROCEDURE INSERT_INVOICE_PAYMENT(P_INV IN T_INV_REC) IS
          L_INVOICE_PAYMENT_ID NUMBER;
       BEGIN
@@ -11090,6 +11108,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       VALIDATE_SCHEDULE_DIRECTION(P_INV_LINES  => L_CREDIT_INV_LINES,
                                   P_EXPECT_SIGN => -1,
                                   P_ROLE        => '反冲发票');
+
+      VALIDATE_NO_PREPAY_DISTS(P_INV  => L_POS_INV,
+                               P_ROLE => '正数发票');
+      VALIDATE_NO_PREPAY_DISTS(P_INV  => L_CREDIT_INV,
+                               P_ROLE => '反冲发票');
 
       L_TOTAL_REMAINING := NVL(L_POS_TOTAL_REMAINING, 0) + NVL(L_CREDIT_TOTAL_REMAINING, 0);
       IF ROUND(L_TOTAL_REMAINING, 2) <> 0 THEN
