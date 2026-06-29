@@ -1,15 +1,19 @@
 ## ADDED Requirements
 
 ### Requirement: Process credit invoice zero payment by request
-The system SHALL provide an EBS concurrent request entry that accepts company code and credit invoice number, and SHALL process only the matching HEC credit invoice record.
+The system SHALL provide an EBS concurrent request entry that accepts optional company code and optional credit invoice number. When a credit invoice number is provided, the system SHALL process only the matching HEC credit invoice record. When no credit invoice number is provided, the system SHALL batch process all completed HEC credit invoice records whose credit zero-payment status is not success, optionally limited by company code.
 
 #### Scenario: Successful request creates zero payment
 - **WHEN** the request receives a company code and a credit invoice number for a completed HEC credit invoice
 - **THEN** the system creates one AP payment with payment amount 0 and links both the credit invoice and its referenced positive invoice to that payment
 
-#### Scenario: Request rejects empty invoice number
+#### Scenario: Empty invoice number triggers batch processing
 - **WHEN** the request receives no invoice number
-- **THEN** the system fails the request without performing full-table processing
+- **THEN** the system scans completed HEC credit invoices whose credit zero-payment status is not success and processes each eligible invoice independently
+
+#### Scenario: Batch processing continues after one invoice fails
+- **WHEN** one invoice in the batch fails validation or payment creation
+- **THEN** the system records the failure on that invoice and continues processing the remaining batch candidates
 
 ### Requirement: Validate eligible HEC credit invoice
 The system SHALL process only `CUX_REIMB_INVOICE_H` records whose invoice type is `CREDIT`, whose processing status is `COMPLETE`, and whose `ATTRIBUTE3` references the corresponding positive invoice number.
@@ -42,15 +46,19 @@ The system SHALL require the credit invoice and referenced positive invoice to h
 - **THEN** the system does not create AP payment data and records that non-functional-currency zero payment is not supported
 
 ### Requirement: Use virtual bank account and open AP period
-The system SHALL use `SYSDATE` as the payment date, SHALL verify the AP period for that date is open, and SHALL use the OU virtual bank account named `<company code>虚拟银行-应付总账中转`.
+The system SHALL use the HEC credit invoice `GL_DATE` as the payment date, SHALL verify the AP period for that date is open, and SHALL use the OU virtual bank account named `<company code>虚拟银行-应付总账中转`.
 
 #### Scenario: Open AP period and virtual bank are available
-- **WHEN** the AP period for `SYSDATE` is open and the OU has an active matching virtual bank account and payment document
+- **WHEN** the AP period for the HEC credit invoice `GL_DATE` is open and the OU has an active matching virtual bank account and payment document
 - **THEN** the system creates the zero payment using that bank account
 
 #### Scenario: Closed AP period is rejected
-- **WHEN** the AP period for `SYSDATE` is not open
+- **WHEN** the AP period for the HEC credit invoice `GL_DATE` is not open
 - **THEN** the system does not create AP payment data and records a period validation failure
+
+#### Scenario: Missing GL date is rejected
+- **WHEN** the HEC credit invoice `GL_DATE` is null
+- **THEN** the system does not create AP payment data and records that the payment date cannot be determined
 
 #### Scenario: Missing virtual bank is rejected
 - **WHEN** no active virtual bank account or payment document is found for the OU

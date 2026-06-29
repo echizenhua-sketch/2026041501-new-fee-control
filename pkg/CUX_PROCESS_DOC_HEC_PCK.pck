@@ -175,14 +175,15 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Parameters  :
                   out    ERRBUF          -- 并发程序错误信息
                   out    RETCODE         -- 并发程序返回状态，0成功，2错误
-                  in     P_COMPANY_CODE  -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE
-                  in     P_INVOICE_NUM   -- 反冲发票号码
+                  in     P_COMPANY_CODE  -- 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_INVOICE_NUM   -- 反冲发票号码，可为空；为空时批量处理未完成反冲发票
      Return      :   无
-     Description :   按单张 CREDIT 反冲发票生成一张 0 金额付款，付款行关联正负两张 AP 发票。
+     Description :   按单张或批量 CREDIT 反冲发票生成 0 金额付款，付款行关联正负两张 AP 发票。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-29   echizen_hua       Creation
+     V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -10573,14 +10574,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Parameters  :
                   out    ERRBUF          -- 并发程序错误信息
                   out    RETCODE         -- 并发程序返回状态，0成功，2错误
-                  in     P_COMPANY_CODE  -- 公司编码
-                  in     P_INVOICE_NUM   -- 反冲发票号码
+                  in     P_COMPANY_CODE  -- 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_INVOICE_NUM   -- 反冲发票号码，可为空；为空时批量处理未完成反冲发票
      Return      :   无
-     Description :   按单张 CREDIT 反冲发票生成一张 0 金额付款，付款行关联正负两张 AP 发票。
+     Description :   按单张或批量 CREDIT 反冲发票生成 0 金额付款，付款行关联正负两张 AP 发票。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-29   echizen_hua       Creation
+     V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -10597,7 +10599,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_INIT_MSG             VARCHAR2(4000);
       L_PERIOD_NAME          GL_PERIOD_STATUSES.PERIOD_NAME%TYPE;
       L_BASE_CURRENCY_CODE   GL_SETS_OF_BOOKS.CURRENCY_CODE%TYPE;
-      L_PAYMENT_DATE         DATE := TRUNC(SYSDATE);
+      L_GL_DATE              CUX_REIMB_INVOICE_H.GL_DATE%TYPE;
+      L_PAYMENT_DATE         DATE;
       L_CHECK_ID             NUMBER;
       L_CHECK_NUMBER         NUMBER;
       L_PAYMENT_ID           NUMBER;
@@ -10615,6 +10618,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_DUP_COUNT            NUMBER;
       L_SCHEDULE_COUNT       NUMBER;
       L_TOTAL_REMAINING      NUMBER;
+      L_TOTAL_CNT            NUMBER := 0;
+      L_SUCCESS_CNT          NUMBER := 0;
+      L_ERROR_CNT            NUMBER := 0;
+      L_CHILD_ERRBUF         VARCHAR2(4000);
+      L_CHILD_RETCODE        VARCHAR2(10);
+
+      -- 1.1 批量模式读取 HEC 已完成且本功能尚未成功的 CREDIT 反冲发票。
+      --     ATTRIBUTE3、GL_DATE 等业务必填项由单张逻辑校验并回写失败原因。
+      CURSOR C_CREDIT_INVOICE IS
+         SELECT H.ORG_ID COMPANY_CODE,
+                H.INVOICE_NUM
+           FROM CUX_REIMB_INVOICE_H H
+          WHERE H.SOURCE = G_DOC_SOURCE
+            AND H.INVOICE_TYPE_LOOKUP_CODE = 'CREDIT'
+            AND H.INT_STATUS = G_STATUS_COMPLETE
+            AND NVL(H.CREDIT_ZERO_PAY_STATUS, '#') <> G_CREDIT_ZERO_PAY_OK
+            AND (L_COMPANY_CODE IS NULL OR H.ORG_ID = L_COMPANY_CODE)
+          ORDER BY H.ORG_ID,
+                   H.INVOICE_NUM;
 
       TYPE T_INV_REC IS RECORD(
          INVOICE_ID             AP_INVOICES_ALL.INVOICE_ID%TYPE,
@@ -10840,17 +10862,94 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       RETCODE := '0';
       ERRBUF  := NULL;
 
-      -- 1. 规范化并发参数，禁止空发票号触发范围处理。
+      -- 1. 规范化并发参数；发票号为空时进入批量模式，发票号不为空时保持单张处理能力。
       L_INVOICE_NUM := TRIM(REPLACE(P_INVOICE_NUM, CHR(0), ''));
-      IF P_COMPANY_CODE IS NULL OR TRIM(REPLACE(P_COMPANY_CODE, CHR(0), '')) IS NULL THEN
-         RAISE_ERROR('反冲发票0金额付款公司编码不能为空');
+
+      IF P_COMPANY_CODE IS NOT NULL AND TRIM(REPLACE(P_COMPANY_CODE, CHR(0), '')) IS NOT NULL THEN
+         BEGIN
+            L_COMPANY_CODE := TO_NUMBER(TRIM(REPLACE(P_COMPANY_CODE, CHR(0), '')));
+         EXCEPTION
+            WHEN OTHERS THEN
+               RAISE_ERROR('反冲发票0金额付款公司编码必须是数字，当前值=' || P_COMPANY_CODE);
+               RETURN;
+         END;
+      ELSE
+         L_COMPANY_CODE := NULL;
+      END IF;
+
+      -- 1.2 批量模式参考同包应付发票处理方式：逐张发票调用单张逻辑，单张失败不影响后续发票。
+      IF L_INVOICE_NUM IS NULL THEN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始批量处理反冲发票0金额付款，COMPANY_CODE=' ||
+                                                       NVL(TO_CHAR(L_COMPANY_CODE), '全部'),
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+
+         FOR R_CREDIT IN C_CREDIT_INVOICE LOOP
+            L_TOTAL_CNT     := L_TOTAL_CNT + 1;
+            L_CHILD_ERRBUF  := NULL;
+            L_CHILD_RETCODE := '0';
+
+            -- 1.2.1 每张反冲发票输出分隔日志，便于并发请求日志定位失败单据。
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                          '张反冲发票0金额付款' ||
+                                                          R_CREDIT.INVOICE_NUM ||
+                                                          '开始处理====================',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+
+            PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         => L_CHILD_ERRBUF,
+                                        RETCODE        => L_CHILD_RETCODE,
+                                        P_COMPANY_CODE => TO_CHAR(R_CREDIT.COMPANY_CODE),
+                                        P_INVOICE_NUM  => R_CREDIT.INVOICE_NUM);
+
+            IF NVL(L_CHILD_RETCODE, '0') = '0' THEN
+               L_SUCCESS_CNT := L_SUCCESS_CNT + 1;
+            ELSE
+               L_ERROR_CNT := L_ERROR_CNT + 1;
+            END IF;
+
+            -- 1.2.2 单张处理结束输出返回码和消息，业务失败已由单张逻辑回写到 HEC 头表。
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '=============第' || TO_CHAR(L_TOTAL_CNT) ||
+                                                          '张反冲发票0金额付款' ||
+                                                          R_CREDIT.INVOICE_NUM ||
+                                                          '处理结束====================',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '处理结果：RETCODE=' ||
+                                                          NVL(L_CHILD_RETCODE, '0') ||
+                                                          '，ERRBUF=' ||
+                                                          SUBSTRB(NVL(L_CHILD_ERRBUF, 'NULL'), 1, 1000),
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+         END LOOP;
+
+         -- 1.2.3 批量汇总只反映本次扫描结果；没有候选数据时按成功结束，便于定时请求空跑。
+         IF L_TOTAL_CNT = 0 THEN
+            RETCODE := '0';
+            ERRBUF  := '反冲发票0金额付款批量处理完成，没有可处理数据，COMPANY_CODE=' ||
+                       NVL(TO_CHAR(L_COMPANY_CODE), '全部');
+         ELSIF L_ERROR_CNT > 0 AND L_SUCCESS_CNT > 0 THEN
+            RETCODE := '1';
+            ERRBUF  := '反冲发票0金额付款批量处理完成，部分失败，总数=' ||
+                       TO_CHAR(L_TOTAL_CNT) || '，成功=' ||
+                       TO_CHAR(L_SUCCESS_CNT) || '，失败=' ||
+                       TO_CHAR(L_ERROR_CNT);
+         ELSIF L_ERROR_CNT > 0 THEN
+            RETCODE := '2';
+            ERRBUF  := '反冲发票0金额付款批量处理完成，全部失败，总数=' ||
+                       TO_CHAR(L_TOTAL_CNT) || '，成功=0，失败=' ||
+                       TO_CHAR(L_ERROR_CNT);
+         ELSE
+            RETCODE := '0';
+            ERRBUF  := '反冲发票0金额付款批量处理完成，总数=' ||
+                       TO_CHAR(L_TOTAL_CNT) || '，成功=' ||
+                       TO_CHAR(L_SUCCESS_CNT) || '，失败=0';
+         END IF;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
          RETURN;
       END IF;
 
-      L_COMPANY_CODE := TO_NUMBER(TRIM(REPLACE(P_COMPANY_CODE, CHR(0), '')));
-
-      IF L_INVOICE_NUM IS NULL THEN
-         RAISE_ERROR('反冲发票0金额付款发票号码不能为空，已阻止全量处理');
+      IF L_COMPANY_CODE IS NULL THEN
+         RAISE_ERROR('反冲发票0金额付款单张处理时公司编码不能为空');
          RETURN;
       END IF;
 
@@ -10863,10 +10962,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       BEGIN
          SELECT H.INVOICE_INTERFACE_ID,
                 H.ATTRIBUTE3,
+                H.GL_DATE,
                 HOU.ORGANIZATION_ID,
                 HOU.DEFAULT_LEGAL_CONTEXT_ID
            INTO L_INTERFACE_ID,
                 L_POSITIVE_INVOICE_NUM,
+                L_GL_DATE,
                 L_ORG_ID,
                 L_LEGAL_ENTITY_ID
            FROM CUX_REIMB_INVOICE_H H,
@@ -10896,6 +10997,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          RAISE_ERROR('HEC 反冲发票 ATTRIBUTE3 为空，无法定位正数发票，INVOICE_NUM=' || L_INVOICE_NUM);
          RETURN;
       END IF;
+
+      IF L_GL_DATE IS NULL THEN
+         RAISE_ERROR('HEC 反冲发票 GL_DATE 为空，无法确定付款日期，INVOICE_NUM=' || L_INVOICE_NUM);
+         RETURN;
+      END IF;
+
+      L_PAYMENT_DATE := TRUNC(L_GL_DATE);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '反冲发票0金额付款日期取 HEC GL_DATE，INVOICE_NUM=' ||
+                                                    L_INVOICE_NUM ||
+                                                    '，PAYMENT_DATE=' ||
+                                                    TO_CHAR(L_PAYMENT_DATE, 'YYYY-MM-DD'),
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
 
       -- 3. 初始化 AP 职责上下文，并读取两张 AP 发票。
       INIT_AP_RESP_CONTEXT(P_ORG_ID        => L_ORG_ID,
@@ -11053,7 +11167,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
           WHERE FADS.CATEGORY_CODE = L_PAYMENT_DOC_CATEGORY
             AND NVL(FADS.SET_OF_BOOKS_ID, L_POS_INV.SET_OF_BOOKS_ID) = L_POS_INV.SET_OF_BOOKS_ID
             AND NVL(FADS.METHOD_CODE, 'M') = 'M'
-            AND L_PAYMENT_DATE BETWEEN FADS.START_DATE AND NVL(FADS.END_DATE, SYSDATE);
+            AND L_PAYMENT_DATE BETWEEN FADS.START_DATE AND NVL(FADS.END_DATE, L_PAYMENT_DATE);
       END IF;
 
       IF L_DOC_SEQUENCE_ID IS NOT NULL THEN
