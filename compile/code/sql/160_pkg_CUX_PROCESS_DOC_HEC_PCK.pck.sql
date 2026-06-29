@@ -163,9 +163,31 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.0     2026-05-28   vinsion         Creation
      ===============================================================*/
    PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF       OUT NOCOPY VARCHAR2,
-                                    RETCODE      OUT NOCOPY VARCHAR2,
-                                    P_COMPANY_CODE IN NUMBER DEFAULT NULL,
-                                    P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
+                                     RETCODE      OUT NOCOPY VARCHAR2,
+                                     P_COMPANY_CODE IN NUMBER DEFAULT NULL,
+                                     P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+     Program Name:   PROCESS_CREDIT_ZERO_PAYMENT
+     Author      :   echizen_hua
+     Created     :   2026-06-29
+     Purpose     :   处理 HEC 反冲发票与正数发票的 AP 0 金额付款关联
+     Parameters  :
+                  out    ERRBUF          -- 并发程序错误信息
+                  out    RETCODE         -- 并发程序返回状态，0成功，2错误
+                  in     P_COMPANY_CODE  -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_INVOICE_NUM   -- 反冲发票号码
+     Return      :   无
+     Description :   按单张 CREDIT 反冲发票生成一张 0 金额付款，付款行关联正负两张 AP 发票。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-29   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
+                                         RETCODE        OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
 
    -- vinsion@2026-05-28 新增：取消核销内部辅助方法声明
    PROCEDURE FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
@@ -216,6 +238,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    G_STATUS_ERROR           CONSTANT VARCHAR2(30) := 'ERROR';
    G_STATUS_IMPORT_SUCCESS  CONSTANT VARCHAR2(30) := 'IMPORT_SUCCESS';
    G_STATUS_VALIDATE_FAILED CONSTANT VARCHAR2(30) := 'VALIDATE_FAILED';
+   G_CREDIT_ZERO_PAY_MARK   CONSTANT VARCHAR2(30) := 'CUX_HEC_CREDIT_ZERO_PAYMENT';
+   G_CREDIT_ZERO_PAY_OK     CONSTANT VARCHAR2(30) := 'SUCCESS';
+   G_CREDIT_ZERO_PAY_ERR    CONSTANT VARCHAR2(30) := 'ERROR';
    G_PAY_STATUS_UNPROCESS        CONSTANT VARCHAR2(30) := G_STATUS_NEW;
    G_PAY_STATUS_SUCCESS          CONSTANT VARCHAR2(30) := 'COMPLETED';
    G_PAY_STATUS_FAILED           CONSTANT VARCHAR2(30) := G_STATUS_ERROR;
@@ -10269,9 +10294,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.0     2026-05-28   vinsion         Creation
    ================================================================*/
    PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF       OUT NOCOPY VARCHAR2,
-                                    RETCODE      OUT NOCOPY VARCHAR2,
-                                    P_COMPANY_CODE IN NUMBER DEFAULT NULL,
-                                    P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL) IS
+                                     RETCODE      OUT NOCOPY VARCHAR2,
+                                     P_COMPANY_CODE IN NUMBER DEFAULT NULL,
+                                     P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL) IS
       V_RETCODE        VARCHAR2(10);
       V_ERRBUF         VARCHAR2(1000);
       L_RUNNING_CNT    NUMBER;
@@ -10445,6 +10470,753 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          END;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
    END PROCESS_PREPAY_UNAPPLY;
+
+   /*===============================================================
+     Program Name:   AP_ACCOUNTING_CREDIT_ZERO_PAY
+     Author      :   echizen_hua
+     Created     :   2026-06-29
+     Purpose     :   为反冲发票 0 金额付款补充付款会计事件
+     Parameters  :
+                  in     P_CHECK_ID       -- AP 付款 ID
+     Return      :   无
+     Description :   参考 CUX_AP_PAYMENT_TO_HFM_PKG.AP_ACCOUNTING，为同一 CHECK_ID 下付款行写入会计事件。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-29   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE AP_ACCOUNTING_CREDIT_ZERO_PAY(P_CHECK_ID IN NUMBER) IS
+      L_ACCOUNTING_EVENT_ID NUMBER;
+   BEGIN
+      -- 1. 获取或创建付款历史上的会计事件 ID，保证付款行和付款历史使用同一事件。
+      BEGIN
+         SELECT ACCOUNTING_EVENT_ID
+           INTO L_ACCOUNTING_EVENT_ID
+           FROM AP_PAYMENT_HISTORY_ALL
+          WHERE CHECK_ID = P_CHECK_ID
+            AND TRANSACTION_TYPE = 'PAYMENT CREATED';
+      EXCEPTION
+         WHEN OTHERS THEN
+            SELECT AP.AP_ACCOUNTING_EVENTS_S.NEXTVAL
+              INTO L_ACCOUNTING_EVENT_ID
+              FROM DUAL;
+
+            UPDATE AP_PAYMENT_HISTORY_ALL
+               SET ACCOUNTING_EVENT_ID = L_ACCOUNTING_EVENT_ID
+             WHERE CHECK_ID = P_CHECK_ID
+               AND TRANSACTION_TYPE = 'PAYMENT CREATED';
+      END;
+
+      -- 2. 调用 AP 标准付款会计事件逻辑，并把事件 ID 回写到付款行。
+      AP_ACCOUNTING_EVENTS_PKG.UPDATE_AWT_INT_DISTS(P_EVENT_TYPE       => 'PAYMENT CREATED',
+                                                    P_CHECK_ID         => P_CHECK_ID,
+                                                    P_EVENT_ID         => L_ACCOUNTING_EVENT_ID,
+                                                    P_CALLING_SEQUENCE => 'CUX_PROCESS_DOC_HEC_PCK.PROCESS_CREDIT_ZERO_PAYMENT');
+
+      UPDATE AP.AP_INVOICE_PAYMENTS_ALL AIP
+         SET AIP.ACCOUNTING_EVENT_ID = L_ACCOUNTING_EVENT_ID,
+             AIP.ACCRUAL_POSTED_FLAG = 'N',
+             AIP.CASH_POSTED_FLAG    = 'N',
+             AIP.POSTED_FLAG         = 'N'
+       WHERE AIP.CHECK_ID = P_CHECK_ID;
+   END AP_ACCOUNTING_CREDIT_ZERO_PAY;
+
+   /*===============================================================
+     Program Name:   UPDATE_CREDIT_ZERO_PAY_STATUS
+     Author      :   echizen_hua
+     Created     :   2026-06-29
+     Purpose     :   回写 HEC 反冲发票 0 金额付款处理结果
+     Parameters  :
+                  in     P_INVOICE_INTERFACE_ID -- HEC 应付发票头 ID
+                  in     P_STATUS               -- 处理状态
+                  in     P_MSG                  -- 处理信息
+                  in     P_DO_COMMIT            -- 是否提交
+     Return      :   无
+     Description :   只更新本功能新增字段，不覆盖原应付发票接收 INT_STATUS。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-29   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE UPDATE_CREDIT_ZERO_PAY_STATUS(P_INVOICE_INTERFACE_ID IN NUMBER,
+                                           P_STATUS               IN VARCHAR2,
+                                           P_MSG                  IN VARCHAR2,
+                                           P_DO_COMMIT            IN VARCHAR2 DEFAULT 'Y') IS
+   BEGIN
+      -- 1. 回写反冲付款状态字段，保留原发票接收状态用于追溯。
+      UPDATE CUX_REIMB_INVOICE_H H
+         SET H.CREDIT_ZERO_PAY_STATUS = P_STATUS,
+             H.CREDIT_ZERO_PAY_MSG    = SUBSTRB(P_MSG, 1, 1000),
+             H.LAST_UPDATE_DATE       = SYSDATE,
+             H.LAST_UPDATED_BY        = FND_GLOBAL.USER_ID,
+             H.LAST_UPDATE_LOGIN      = FND_GLOBAL.LOGIN_ID
+       WHERE H.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '反冲发票0金额付款状态回写完成，INVOICE_INTERFACE_ID=' ||
+                                                    P_INVOICE_INTERFACE_ID ||
+                                                    '，STATUS=' || P_STATUS ||
+                                                    '，影响行数=' || SQL%ROWCOUNT,
+                                           P_MODULE => 'UPDATE_CREDIT_ZERO_PAY_STATUS',
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+      IF NVL(P_DO_COMMIT, 'Y') = 'Y' THEN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.COMMIT_STATUS(P_MODULE => 'UPDATE_CREDIT_ZERO_PAY_STATUS',
+                                                    P_REASON => '反冲发票0金额付款状态回写');
+      END IF;
+   END UPDATE_CREDIT_ZERO_PAY_STATUS;
+
+   /*===============================================================
+     Program Name:   PROCESS_CREDIT_ZERO_PAYMENT
+     Author      :   echizen_hua
+     Created     :   2026-06-29
+     Purpose     :   处理 HEC 反冲发票与正数发票的 AP 0 金额付款关联
+     Parameters  :
+                  out    ERRBUF          -- 并发程序错误信息
+                  out    RETCODE         -- 并发程序返回状态，0成功，2错误
+                  in     P_COMPANY_CODE  -- 公司编码
+                  in     P_INVOICE_NUM   -- 反冲发票号码
+     Return      :   无
+     Description :   按单张 CREDIT 反冲发票生成一张 0 金额付款，付款行关联正负两张 AP 发票。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-29   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
+                                         RETCODE        OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL) IS
+      L_API_NAME             CONSTANT VARCHAR2(30) := 'PROCESS_CREDIT_ZERO_PAYMENT';
+      L_COMPANY_CODE         NUMBER;
+      L_INVOICE_NUM          CUX_REIMB_INVOICE_H.INVOICE_NUM%TYPE;
+      L_POSITIVE_INVOICE_NUM CUX_REIMB_INVOICE_H.INVOICE_NUM%TYPE;
+      L_INTERFACE_ID         CUX_REIMB_INVOICE_H.INVOICE_INTERFACE_ID%TYPE;
+      L_ORG_ID               HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_INIT_STATUS          VARCHAR2(1);
+      L_INIT_MSG             VARCHAR2(4000);
+      L_PERIOD_NAME          GL_PERIOD_STATUSES.PERIOD_NAME%TYPE;
+      L_PAYMENT_DATE         DATE := TRUNC(SYSDATE);
+      L_CHECK_ID             NUMBER;
+      L_CHECK_NUMBER         NUMBER;
+      L_PAYMENT_ID           NUMBER;
+      L_BANK_ACCOUNT_ID      NUMBER;
+      L_BANK_ACCT_USE_ID     NUMBER;
+      L_BANK_ACCOUNT_NAME    CE_BANK_ACCOUNTS.BANK_ACCOUNT_NAME%TYPE;
+      L_BANK_ACCOUNT_NUM     CE_BANK_ACCOUNTS.BANK_ACCOUNT_NUM%TYPE;
+      L_BANK_ACCOUNT_TYPE    CE_BANK_ACCOUNTS.BANK_ACCOUNT_TYPE%TYPE;
+      L_PAYMENT_DOCUMENT_ID  CE_PAYMENT_DOCUMENTS.PAYMENT_DOCUMENT_ID%TYPE;
+      L_PAYMENT_DOC_CATEGORY CE_PAYMENT_DOCUMENTS.PAYMENT_DOC_CATEGORY%TYPE;
+      L_DOC_SEQUENCE_ID      NUMBER;
+      L_DOC_SEQUENCE_NAME    FND_DOCUMENT_SEQUENCES.DB_SEQUENCE_NAME%TYPE;
+      L_DOC_SEQUENCE_VALUE   NUMBER;
+      L_SQL                  VARCHAR2(4000);
+      L_DUP_COUNT            NUMBER;
+      L_SCHEDULE_COUNT       NUMBER;
+      L_TOTAL_REMAINING      NUMBER;
+
+      TYPE T_INV_REC IS RECORD(
+         INVOICE_ID             AP_INVOICES_ALL.INVOICE_ID%TYPE,
+         INVOICE_NUM            AP_INVOICES_ALL.INVOICE_NUM%TYPE,
+         INVOICE_TYPE           AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE%TYPE,
+         INVOICE_AMOUNT         AP_INVOICES_ALL.INVOICE_AMOUNT%TYPE,
+         AMOUNT_PAID            AP_INVOICES_ALL.AMOUNT_PAID%TYPE,
+         VENDOR_ID              AP_INVOICES_ALL.VENDOR_ID%TYPE,
+         VENDOR_SITE_ID         AP_INVOICES_ALL.VENDOR_SITE_ID%TYPE,
+         PARTY_ID               AP_INVOICES_ALL.PARTY_ID%TYPE,
+         PARTY_SITE_ID          AP_INVOICES_ALL.PARTY_SITE_ID%TYPE,
+         CURRENCY_CODE          AP_INVOICES_ALL.INVOICE_CURRENCY_CODE%TYPE,
+         SET_OF_BOOKS_ID        AP_INVOICES_ALL.SET_OF_BOOKS_ID%TYPE,
+         ORG_ID                 AP_INVOICES_ALL.ORG_ID%TYPE,
+         PAYMENT_METHOD_CODE    AP_INVOICES_ALL.PAYMENT_METHOD_CODE%TYPE,
+         PAYMENT_NUM            AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE,
+         AMOUNT_REMAINING       AP_PAYMENT_SCHEDULES_ALL.AMOUNT_REMAINING%TYPE,
+         VENDOR_NAME            PO_VENDORS.VENDOR_NAME%TYPE,
+         VENDOR_SITE_CODE       PO_VENDOR_SITES_ALL.VENDOR_SITE_CODE%TYPE,
+         ADDRESS_LINE1          PO_VENDOR_SITES_ALL.ADDRESS_LINE1%TYPE,
+         ADDRESS_LINE2          PO_VENDOR_SITES_ALL.ADDRESS_LINE2%TYPE,
+         ADDRESS_LINE3          PO_VENDOR_SITES_ALL.ADDRESS_LINE3%TYPE,
+         ADDRESS_LINE4          PO_VENDOR_SITES_ALL.ADDRESS_LINE4%TYPE,
+         CITY                   PO_VENDOR_SITES_ALL.CITY%TYPE,
+         STATE                  PO_VENDOR_SITES_ALL.STATE%TYPE,
+         PROVINCE               PO_VENDOR_SITES_ALL.PROVINCE%TYPE,
+         COUNTY                 PO_VENDOR_SITES_ALL.COUNTY%TYPE,
+         COUNTRY                PO_VENDOR_SITES_ALL.COUNTRY%TYPE,
+         ZIP                    PO_VENDOR_SITES_ALL.ZIP%TYPE);
+
+      L_CREDIT_INV T_INV_REC;
+      L_POS_INV    T_INV_REC;
+
+      PROCEDURE RAISE_ERROR(P_MSG IN VARCHAR2) IS
+      BEGIN
+         ERRBUF  := P_MSG;
+         RETCODE := '2';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => P_MSG, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => P_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+         IF L_INTERFACE_ID IS NOT NULL THEN
+            UPDATE_CREDIT_ZERO_PAY_STATUS(P_INVOICE_INTERFACE_ID => L_INTERFACE_ID,
+                                          P_STATUS               => G_CREDIT_ZERO_PAY_ERR,
+                                          P_MSG                  => P_MSG,
+                                          P_DO_COMMIT            => 'Y');
+         END IF;
+      END RAISE_ERROR;
+
+      PROCEDURE LOAD_AP_INVOICE(P_INVOICE_NUM IN VARCHAR2,
+                                X_INV         OUT T_INV_REC) IS
+      BEGIN
+         -- 1. 读取 AP 发票、供应商、供应商地点和唯一待付付款计划。
+         SELECT AIA.INVOICE_ID,
+                AIA.INVOICE_NUM,
+                AIA.INVOICE_TYPE_LOOKUP_CODE,
+                AIA.INVOICE_AMOUNT,
+                NVL(AIA.AMOUNT_PAID, 0),
+                AIA.VENDOR_ID,
+                AIA.VENDOR_SITE_ID,
+                NVL(PV.PARTY_ID, AIA.PARTY_ID),
+                NVL(PVSA.PARTY_SITE_ID, AIA.PARTY_SITE_ID),
+                AIA.INVOICE_CURRENCY_CODE,
+                AIA.SET_OF_BOOKS_ID,
+                AIA.ORG_ID,
+                NVL(AIA.PAYMENT_METHOD_CODE, 'CHECK'),
+                APS.PAYMENT_NUM,
+                APS.AMOUNT_REMAINING,
+                PV.VENDOR_NAME,
+                PVSA.VENDOR_SITE_CODE,
+                PVSA.ADDRESS_LINE1,
+                PVSA.ADDRESS_LINE2,
+                PVSA.ADDRESS_LINE3,
+                PVSA.ADDRESS_LINE4,
+                PVSA.CITY,
+                PVSA.STATE,
+                PVSA.PROVINCE,
+                PVSA.COUNTY,
+                PVSA.COUNTRY,
+                PVSA.ZIP
+           INTO X_INV.INVOICE_ID,
+                X_INV.INVOICE_NUM,
+                X_INV.INVOICE_TYPE,
+                X_INV.INVOICE_AMOUNT,
+                X_INV.AMOUNT_PAID,
+                X_INV.VENDOR_ID,
+                X_INV.VENDOR_SITE_ID,
+                X_INV.PARTY_ID,
+                X_INV.PARTY_SITE_ID,
+                X_INV.CURRENCY_CODE,
+                X_INV.SET_OF_BOOKS_ID,
+                X_INV.ORG_ID,
+                X_INV.PAYMENT_METHOD_CODE,
+                X_INV.PAYMENT_NUM,
+                X_INV.AMOUNT_REMAINING,
+                X_INV.VENDOR_NAME,
+                X_INV.VENDOR_SITE_CODE,
+                X_INV.ADDRESS_LINE1,
+                X_INV.ADDRESS_LINE2,
+                X_INV.ADDRESS_LINE3,
+                X_INV.ADDRESS_LINE4,
+                X_INV.CITY,
+                X_INV.STATE,
+                X_INV.PROVINCE,
+                X_INV.COUNTY,
+                X_INV.COUNTRY,
+                X_INV.ZIP
+           FROM AP_INVOICES_ALL AIA,
+                AP_PAYMENT_SCHEDULES_ALL APS,
+                PO_VENDORS PV,
+                PO_VENDOR_SITES_ALL PVSA
+          WHERE AIA.INVOICE_ID = APS.INVOICE_ID
+            AND AIA.VENDOR_ID = PV.VENDOR_ID(+)
+            AND AIA.VENDOR_ID = PVSA.VENDOR_ID(+)
+            AND AIA.VENDOR_SITE_ID = PVSA.VENDOR_SITE_ID(+)
+            AND AIA.ORG_ID = PVSA.ORG_ID(+)
+            AND AIA.INVOICE_NUM = P_INVOICE_NUM
+            AND AIA.ORG_ID = L_ORG_ID
+            AND NVL(APS.AMOUNT_REMAINING, 0) <> 0;
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            RAISE_APPLICATION_ERROR(-20001, '未找到唯一待付款 AP 发票或付款计划，INVOICE_NUM=' || P_INVOICE_NUM);
+         WHEN TOO_MANY_ROWS THEN
+            RAISE_APPLICATION_ERROR(-20002, 'AP 发票存在多条待付款付款计划，当前请求只支持正负发票各一条付款计划，INVOICE_NUM=' || P_INVOICE_NUM);
+      END LOAD_AP_INVOICE;
+
+      PROCEDURE INSERT_INVOICE_PAYMENT(P_INV IN T_INV_REC) IS
+         L_INVOICE_PAYMENT_ID NUMBER;
+      BEGIN
+         -- 1. 为当前发票写入付款行，金额直接使用当前付款计划剩余金额。
+         SELECT AP_INVOICE_PAYMENTS_S.NEXTVAL
+           INTO L_INVOICE_PAYMENT_ID
+           FROM DUAL;
+
+         INSERT INTO AP_INVOICE_PAYMENTS_ALL
+           (ACCOUNTING_DATE,
+            ACCRUAL_POSTED_FLAG,
+            AMOUNT,
+            CASH_POSTED_FLAG,
+            CHECK_ID,
+            INVOICE_ID,
+            INVOICE_PAYMENT_ID,
+            LAST_UPDATED_BY,
+            LAST_UPDATE_DATE,
+            PAYMENT_NUM,
+            PERIOD_NAME,
+            POSTED_FLAG,
+            SET_OF_BOOKS_ID,
+            CREATED_BY,
+            CREATION_DATE,
+            EXCHANGE_DATE,
+            EXCHANGE_RATE,
+            EXCHANGE_RATE_TYPE,
+            GAIN_CODE_COMBINATION_ID,
+            LOSS_CODE_COMBINATION_ID,
+            INVOICE_BASE_AMOUNT,
+            PAYMENT_BASE_AMOUNT,
+            FUTURE_PAY_CODE_COMBINATION_ID,
+            REVERSAL_FLAG,
+            ORG_ID)
+         VALUES
+           (L_PAYMENT_DATE,
+            'N',
+            P_INV.AMOUNT_REMAINING,
+            'N',
+            L_CHECK_ID,
+            P_INV.INVOICE_ID,
+            L_INVOICE_PAYMENT_ID,
+            FND_GLOBAL.USER_ID,
+            SYSDATE,
+            P_INV.PAYMENT_NUM,
+            L_PERIOD_NAME,
+            'N',
+            P_INV.SET_OF_BOOKS_ID,
+            FND_GLOBAL.USER_ID,
+            SYSDATE,
+            L_PAYMENT_DATE,
+            NULL,
+            'Corporate',
+            NULL,
+            NULL,
+            P_INV.AMOUNT_REMAINING,
+            P_INV.AMOUNT_REMAINING,
+            NULL,
+            'N',
+            P_INV.ORG_ID);
+
+         -- 2. 同步更新付款计划余额和发票已付金额，保持与 AP 付款行金额一致。
+         UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+            SET APS.AMOUNT_REMAINING          = APS.AMOUNT_REMAINING - P_INV.AMOUNT_REMAINING,
+                APS.DISCOUNT_AMOUNT_REMAINING = 0,
+                APS.PAYMENT_STATUS_FLAG       = 'Y',
+                APS.LAST_UPDATE_DATE          = SYSDATE,
+                APS.LAST_UPDATED_BY           = FND_GLOBAL.USER_ID,
+                APS.CHECKRUN_ID               = NULL
+          WHERE APS.INVOICE_ID = P_INV.INVOICE_ID
+            AND APS.PAYMENT_NUM = P_INV.PAYMENT_NUM;
+
+         UPDATE AP_INVOICES_ALL AIA
+            SET AIA.AMOUNT_PAID         = NVL(AIA.AMOUNT_PAID, 0) + P_INV.AMOUNT_REMAINING,
+                AIA.PAYMENT_STATUS_FLAG = 'Y',
+                AIA.LAST_UPDATE_DATE    = SYSDATE,
+                AIA.LAST_UPDATED_BY     = FND_GLOBAL.USER_ID
+          WHERE AIA.INVOICE_ID = P_INV.INVOICE_ID;
+      END INSERT_INVOICE_PAYMENT;
+   BEGIN
+      RETCODE := '0';
+      ERRBUF  := NULL;
+
+      -- 1. 规范化并发参数，禁止空发票号触发范围处理。
+      L_INVOICE_NUM := TRIM(REPLACE(P_INVOICE_NUM, CHR(0), ''));
+      IF P_COMPANY_CODE IS NULL OR TRIM(REPLACE(P_COMPANY_CODE, CHR(0), '')) IS NULL THEN
+         RAISE_ERROR('反冲发票0金额付款公司编码不能为空');
+         RETURN;
+      END IF;
+
+      L_COMPANY_CODE := TO_NUMBER(TRIM(REPLACE(P_COMPANY_CODE, CHR(0), '')));
+
+      IF L_INVOICE_NUM IS NULL THEN
+         RAISE_ERROR('反冲发票0金额付款发票号码不能为空，已阻止全量处理');
+         RETURN;
+      END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理反冲发票0金额付款，COMPANY_CODE=' ||
+                                                    L_COMPANY_CODE || '，INVOICE_NUM=' || L_INVOICE_NUM,
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 2. 锁定并校验 HEC 反冲发票头，ATTRIBUTE3 必须指向正数发票号。
+      BEGIN
+         SELECT H.INVOICE_INTERFACE_ID,
+                H.ATTRIBUTE3,
+                HOU.ORGANIZATION_ID
+           INTO L_INTERFACE_ID,
+                L_POSITIVE_INVOICE_NUM,
+                L_ORG_ID
+           FROM CUX_REIMB_INVOICE_H H,
+                HR_OPERATING_UNITS HOU
+          WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = H.ORG_ID
+            AND H.ORG_ID = L_COMPANY_CODE
+            AND H.INVOICE_NUM = L_INVOICE_NUM
+            AND H.SOURCE = G_DOC_SOURCE
+            AND H.INVOICE_TYPE_LOOKUP_CODE = 'CREDIT'
+            AND H.INT_STATUS = G_STATUS_COMPLETE
+          FOR UPDATE NOWAIT;
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            RAISE_ERROR('未找到满足条件的 HEC COMPLETE CREDIT 反冲发票，COMPANY_CODE=' ||
+                        L_COMPANY_CODE || '，INVOICE_NUM=' || L_INVOICE_NUM);
+            RETURN;
+         WHEN OTHERS THEN
+            IF SQLCODE = -54 THEN
+               RAISE_ERROR('反冲发票正在被其他请求处理，请稍后重试，INVOICE_NUM=' || L_INVOICE_NUM);
+            ELSE
+               RAISE_ERROR('锁定 HEC 反冲发票失败，INVOICE_NUM=' || L_INVOICE_NUM || '，错误：' || SQLERRM);
+            END IF;
+            RETURN;
+      END;
+
+      IF L_POSITIVE_INVOICE_NUM IS NULL THEN
+         RAISE_ERROR('HEC 反冲发票 ATTRIBUTE3 为空，无法定位正数发票，INVOICE_NUM=' || L_INVOICE_NUM);
+         RETURN;
+      END IF;
+
+      -- 3. 初始化 AP 职责上下文，并读取两张 AP 发票。
+      INIT_AP_RESP_CONTEXT(P_ORG_ID        => L_ORG_ID,
+                           X_RETURN_STATUS => L_INIT_STATUS,
+                           X_MSG_DATA      => L_INIT_MSG);
+
+      IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+         RAISE_ERROR('初始化 AP 职责失败，ORG_ID=' || L_ORG_ID || '，错误：' || L_INIT_MSG);
+         RETURN;
+      END IF;
+
+      BEGIN
+         LOAD_AP_INVOICE(P_INVOICE_NUM => L_INVOICE_NUM,
+                         X_INV         => L_CREDIT_INV);
+         LOAD_AP_INVOICE(P_INVOICE_NUM => L_POSITIVE_INVOICE_NUM,
+                         X_INV         => L_POS_INV);
+      EXCEPTION
+         WHEN OTHERS THEN
+            RAISE_ERROR(SQLERRM);
+            RETURN;
+      END;
+
+      -- 4. 校验正负发票关键属性和待付余额，余额合计必须为 0。
+      IF L_CREDIT_INV.INVOICE_TYPE <> 'CREDIT' THEN
+         RAISE_ERROR('AP 反冲发票类型不是 CREDIT，INVOICE_NUM=' || L_INVOICE_NUM);
+         RETURN;
+      END IF;
+
+      IF L_POS_INV.ORG_ID <> L_CREDIT_INV.ORG_ID OR
+         L_POS_INV.VENDOR_ID <> L_CREDIT_INV.VENDOR_ID OR
+         L_POS_INV.VENDOR_SITE_ID <> L_CREDIT_INV.VENDOR_SITE_ID OR
+         L_POS_INV.CURRENCY_CODE <> L_CREDIT_INV.CURRENCY_CODE OR
+         L_POS_INV.SET_OF_BOOKS_ID <> L_CREDIT_INV.SET_OF_BOOKS_ID THEN
+         RAISE_ERROR('正数发票与反冲发票 OU/供应商/供应商地点/币种/账套不一致，正数发票=' ||
+                     L_POSITIVE_INVOICE_NUM || '，反冲发票=' || L_INVOICE_NUM);
+         RETURN;
+      END IF;
+
+      L_TOTAL_REMAINING := NVL(L_POS_INV.AMOUNT_REMAINING, 0) + NVL(L_CREDIT_INV.AMOUNT_REMAINING, 0);
+      IF ROUND(L_TOTAL_REMAINING, 2) <> 0 THEN
+         RAISE_ERROR('正数发票与反冲发票待付余额合计不为0，正数发票余额=' ||
+                     L_POS_INV.AMOUNT_REMAINING || '，反冲发票余额=' ||
+                     L_CREDIT_INV.AMOUNT_REMAINING);
+         RETURN;
+      END IF;
+
+      SELECT COUNT(1)
+        INTO L_SCHEDULE_COUNT
+        FROM AP_PAYMENT_SCHEDULES_ALL APS
+       WHERE APS.INVOICE_ID IN (L_POS_INV.INVOICE_ID, L_CREDIT_INV.INVOICE_ID)
+         AND NVL(APS.AMOUNT_REMAINING, 0) <> 0;
+
+      IF L_SCHEDULE_COUNT <> 2 THEN
+         RAISE_ERROR('正负发票待付款计划数量不是2，当前数量=' || L_SCHEDULE_COUNT ||
+                     '，正数发票=' || L_POSITIVE_INVOICE_NUM ||
+                     '，反冲发票=' || L_INVOICE_NUM);
+         RETURN;
+      END IF;
+
+      -- 5. 重复防护：只识别本功能标记的 AP 付款。
+      SELECT COUNT(1)
+        INTO L_DUP_COUNT
+        FROM AP_INVOICE_PAYMENTS_ALL AIP,
+             AP_CHECKS_ALL AC
+       WHERE AIP.CHECK_ID = AC.CHECK_ID
+         AND AC.ATTRIBUTE_CATEGORY = G_CREDIT_ZERO_PAY_MARK
+         AND AIP.INVOICE_ID IN (L_POS_INV.INVOICE_ID, L_CREDIT_INV.INVOICE_ID);
+
+      IF L_DUP_COUNT > 0 THEN
+         RAISE_ERROR('正数发票或反冲发票已存在本功能创建的0金额付款，禁止重复创建，INVOICE_NUM=' ||
+                     L_INVOICE_NUM);
+         RETURN;
+      END IF;
+
+      -- 6. 获取虚拟银行账户、付款文档和 AP 打开期间。
+      BEGIN
+         SELECT CBA.BANK_ACCOUNT_ID,
+                CBAU.BANK_ACCT_USE_ID,
+                CBA.BANK_ACCOUNT_NAME,
+                CBA.BANK_ACCOUNT_NUM,
+                CBA.BANK_ACCOUNT_TYPE,
+                CPD.PAYMENT_DOCUMENT_ID,
+                CPD.PAYMENT_DOC_CATEGORY
+           INTO L_BANK_ACCOUNT_ID,
+                L_BANK_ACCT_USE_ID,
+                L_BANK_ACCOUNT_NAME,
+                L_BANK_ACCOUNT_NUM,
+                L_BANK_ACCOUNT_TYPE,
+                L_PAYMENT_DOCUMENT_ID,
+                L_PAYMENT_DOC_CATEGORY
+           FROM CE_BANK_ACCOUNTS CBA,
+                CE_BANK_ACCT_USES_ALL CBAU,
+                CE_PAYMENT_DOCUMENTS CPD
+          WHERE CBA.BANK_ACCOUNT_ID = CBAU.BANK_ACCOUNT_ID
+            AND CPD.INTERNAL_BANK_ACCOUNT_ID = CBA.BANK_ACCOUNT_ID
+            AND CBAU.ORG_ID = L_ORG_ID
+            AND CBA.BANK_ACCOUNT_NAME = TO_CHAR(L_COMPANY_CODE) || '虚拟银行-应付总账中转'
+            AND CBA.BANK_ACCOUNT_NAME NOT LIKE '%失效%'
+            AND NVL(CBA.END_DATE, SYSDATE + 1) > SYSDATE
+            AND CPD.INACTIVE_DATE IS NULL;
+      EXCEPTION
+         WHEN OTHERS THEN
+            RAISE_ERROR('未找到有效虚拟银行账户或付款文档，期望账户=' ||
+                        TO_CHAR(L_COMPANY_CODE) || '虚拟银行-应付总账中转，ORG_ID=' || L_ORG_ID);
+            RETURN;
+      END;
+
+      BEGIN
+         SELECT GPS.PERIOD_NAME
+           INTO L_PERIOD_NAME
+           FROM GL_PERIOD_STATUSES GPS,
+                FND_APPLICATION FA
+          WHERE GPS.SET_OF_BOOKS_ID = L_POS_INV.SET_OF_BOOKS_ID
+            AND GPS.APPLICATION_ID = FA.APPLICATION_ID
+            AND FA.APPLICATION_SHORT_NAME = 'SQLAP'
+            AND GPS.CLOSING_STATUS = 'O'
+            AND L_PAYMENT_DATE BETWEEN GPS.START_DATE AND GPS.END_DATE;
+      EXCEPTION
+         WHEN OTHERS THEN
+            RAISE_ERROR('付款日期对应的 AP 会计期间未打开，PAYMENT_DATE=' ||
+                        TO_CHAR(L_PAYMENT_DATE, 'YYYY-MM-DD') ||
+                        '，SET_OF_BOOKS_ID=' || L_POS_INV.SET_OF_BOOKS_ID);
+            RETURN;
+      END;
+
+      -- 7. 生成付款号、单据序列和付款头。
+      SELECT AP_CHECKS_S.NEXTVAL INTO L_CHECK_ID FROM DUAL;
+      SELECT CUX_AP_CHECK_NUMBER_S.NEXTVAL INTO L_CHECK_NUMBER FROM DUAL;
+      SELECT IBY_PAYMENTS_ALL_S.NEXTVAL INTO L_PAYMENT_ID FROM DUAL;
+
+      IF L_PAYMENT_DOC_CATEGORY IS NOT NULL THEN
+         SELECT MAX(DOC_SEQUENCE_ID)
+           INTO L_DOC_SEQUENCE_ID
+           FROM FND_DOC_SEQUENCE_ASSIGNMENTS FADS
+          WHERE FADS.CATEGORY_CODE = L_PAYMENT_DOC_CATEGORY
+            AND NVL(FADS.SET_OF_BOOKS_ID, L_POS_INV.SET_OF_BOOKS_ID) = L_POS_INV.SET_OF_BOOKS_ID
+            AND NVL(FADS.METHOD_CODE, 'M') = 'M'
+            AND L_PAYMENT_DATE BETWEEN FADS.START_DATE AND NVL(FADS.END_DATE, SYSDATE);
+      END IF;
+
+      IF L_DOC_SEQUENCE_ID IS NOT NULL THEN
+         SELECT FDS.DB_SEQUENCE_NAME
+           INTO L_DOC_SEQUENCE_NAME
+           FROM FND_DOCUMENT_SEQUENCES FDS
+          WHERE FDS.DOC_SEQUENCE_ID = L_DOC_SEQUENCE_ID;
+      END IF;
+
+      IF L_DOC_SEQUENCE_NAME IS NOT NULL THEN
+         L_SQL := 'SELECT ' || L_DOC_SEQUENCE_NAME || '.NEXTVAL FROM DUAL';
+         EXECUTE IMMEDIATE L_SQL INTO L_DOC_SEQUENCE_VALUE;
+      END IF;
+
+      INSERT INTO AP_CHECKS_ALL
+        (AMOUNT,
+         CE_BANK_ACCT_USE_ID,
+         BANK_ACCOUNT_NAME,
+         CHECK_DATE,
+         CHECK_ID,
+         CHECK_NUMBER,
+         CURRENCY_CODE,
+         LAST_UPDATED_BY,
+         LAST_UPDATE_DATE,
+         PAYMENT_TYPE_FLAG,
+         ADDRESS_LINE1,
+         ADDRESS_LINE2,
+         ADDRESS_LINE3,
+         CHECKRUN_NAME,
+         CHECK_FORMAT_ID,
+         CHECK_STOCK_ID,
+         CITY,
+         COUNTRY,
+         CREATED_BY,
+         CREATION_DATE,
+         LAST_UPDATE_LOGIN,
+         STATUS_LOOKUP_CODE,
+         VENDOR_NAME,
+         VENDOR_SITE_CODE,
+         EXTERNAL_BANK_ACCOUNT_ID,
+         ZIP,
+         BANK_ACCOUNT_NUM,
+         IBAN_NUMBER,
+         BANK_ACCOUNT_TYPE,
+         BANK_NUM,
+         CHECK_VOUCHER_NUM,
+         CLEARED_AMOUNT,
+         CLEARED_DATE,
+         DOC_CATEGORY_CODE,
+         DOC_SEQUENCE_ID,
+         DOC_SEQUENCE_VALUE,
+         PROVINCE,
+         RELEASED_DATE,
+         RELEASED_BY,
+         STATE,
+         STOPPED_DATE,
+         STOPPED_BY,
+         VOID_DATE,
+         ATTRIBUTE1,
+         ATTRIBUTE2,
+         ATTRIBUTE3,
+         ATTRIBUTE_CATEGORY,
+         DESCRIPTION,
+         ORG_ID,
+         PAYMENT_METHOD_CODE,
+         PAYMENT_PROFILE_ID,
+         PAYMENT_DOCUMENT_ID,
+         PARTY_ID,
+         PARTY_SITE_ID,
+         PAYMENT_ID,
+         REMIT_TO_SUPPLIER_NAME,
+         REMIT_TO_SUPPLIER_ID,
+         REMIT_TO_SUPPLIER_SITE,
+         REMIT_TO_SUPPLIER_SITE_ID)
+      VALUES
+        (0,
+         L_BANK_ACCT_USE_ID,
+         L_BANK_ACCOUNT_NAME,
+         L_PAYMENT_DATE,
+         L_CHECK_ID,
+         L_CHECK_NUMBER,
+         L_POS_INV.CURRENCY_CODE,
+         FND_GLOBAL.USER_ID,
+         SYSDATE,
+         'Q',
+         L_POS_INV.ADDRESS_LINE1,
+         L_POS_INV.ADDRESS_LINE2,
+         L_POS_INV.ADDRESS_LINE3,
+         'HEC反冲0付款-' || L_INVOICE_NUM,
+         NULL,
+         NULL,
+         L_POS_INV.CITY,
+         L_POS_INV.COUNTRY,
+         FND_GLOBAL.USER_ID,
+         SYSDATE,
+         FND_GLOBAL.LOGIN_ID,
+         'NEGOTIABLE',
+         L_POS_INV.VENDOR_NAME,
+         L_POS_INV.VENDOR_SITE_CODE,
+         NULL,
+         L_POS_INV.ZIP,
+         L_BANK_ACCOUNT_NUM,
+         NULL,
+         L_BANK_ACCOUNT_TYPE,
+         NULL,
+         NULL,
+         NULL,
+         NULL,
+         L_PAYMENT_DOC_CATEGORY,
+         L_DOC_SEQUENCE_ID,
+         L_DOC_SEQUENCE_VALUE,
+         L_POS_INV.PROVINCE,
+         NULL,
+         NULL,
+         L_POS_INV.STATE,
+         NULL,
+         NULL,
+         NULL,
+         L_INVOICE_NUM,
+         L_POSITIVE_INVOICE_NUM,
+         TO_CHAR(L_INTERFACE_ID),
+         G_CREDIT_ZERO_PAY_MARK,
+         'HEC反冲发票0金额付款',
+         L_ORG_ID,
+         L_POS_INV.PAYMENT_METHOD_CODE,
+         141,
+         L_PAYMENT_DOCUMENT_ID,
+         L_POS_INV.PARTY_ID,
+         L_POS_INV.PARTY_SITE_ID,
+         L_PAYMENT_ID,
+         L_POS_INV.VENDOR_NAME,
+         L_POS_INV.VENDOR_ID,
+         L_POS_INV.VENDOR_SITE_CODE,
+         L_POS_INV.VENDOR_SITE_ID);
+
+      AP_RECONCILIATION_PKG.INSERT_PAYMENT_HISTORY(X_CHECK_ID                    => L_CHECK_ID,
+                                                   X_TRANSACTION_TYPE            => 'PAYMENT CREATED',
+                                                   X_ACCOUNTING_DATE             => L_PAYMENT_DATE,
+                                                   X_TRX_BANK_AMOUNT             => NULL,
+                                                   X_ERRORS_BANK_AMOUNT          => NULL,
+                                                   X_CHARGES_BANK_AMOUNT         => NULL,
+                                                   X_BANK_CURRENCY_CODE          => NULL,
+                                                   X_BANK_TO_BASE_XRATE_TYPE     => NULL,
+                                                   X_BANK_TO_BASE_XRATE_DATE     => NULL,
+                                                   X_BANK_TO_BASE_XRATE          => NULL,
+                                                   X_TRX_PMT_AMOUNT              => 0,
+                                                   X_ERRORS_PMT_AMOUNT           => NULL,
+                                                   X_CHARGES_PMT_AMOUNT          => NULL,
+                                                   X_PMT_CURRENCY_CODE           => L_POS_INV.CURRENCY_CODE,
+                                                   X_PMT_TO_BASE_XRATE_TYPE      => NULL,
+                                                   X_PMT_TO_BASE_XRATE_DATE      => L_PAYMENT_DATE,
+                                                   X_PMT_TO_BASE_XRATE           => NULL,
+                                                   X_TRX_BASE_AMOUNT             => NULL,
+                                                   X_ERRORS_BASE_AMOUNT          => NULL,
+                                                   X_CHARGES_BASE_AMOUNT         => NULL,
+                                                   X_MATCHED_FLAG                => NULL,
+                                                   X_REV_PMT_HIST_ID             => NULL,
+                                                   X_CREATION_DATE               => SYSDATE,
+                                                   X_CREATED_BY                  => FND_GLOBAL.USER_ID,
+                                                   X_LAST_UPDATE_DATE            => SYSDATE,
+                                                   X_LAST_UPDATED_BY             => FND_GLOBAL.USER_ID,
+                                                   X_LAST_UPDATE_LOGIN           => FND_GLOBAL.LOGIN_ID,
+                                                   X_PROGRAM_UPDATE_DATE         => NULL,
+                                                   X_PROGRAM_APPLICATION_ID      => NULL,
+                                                   X_PROGRAM_ID                  => NULL,
+                                                   X_REQUEST_ID                  => FND_GLOBAL.CONC_REQUEST_ID,
+                                                   X_CALLING_SEQUENCE            => L_API_NAME,
+                                                   X_ACCOUNTING_EVENT_ID         => NULL,
+                                                   X_ORG_ID                      => L_ORG_ID,
+                                                   X_INVOICE_ADJUSTMENT_EVENT_ID => NULL);
+
+      -- 8. 写入正数发票和反冲发票付款行，更新余额后创建会计事件。
+      INSERT_INVOICE_PAYMENT(L_POS_INV);
+      INSERT_INVOICE_PAYMENT(L_CREDIT_INV);
+      AP_ACCOUNTING_CREDIT_ZERO_PAY(L_CHECK_ID);
+
+      UPDATE_CREDIT_ZERO_PAY_STATUS(P_INVOICE_INTERFACE_ID => L_INTERFACE_ID,
+                                    P_STATUS               => G_CREDIT_ZERO_PAY_OK,
+                                    P_MSG                  => '反冲发票0金额付款创建成功，CHECK_ID=' ||
+                                                              L_CHECK_ID || '，CHECK_NUMBER=' || L_CHECK_NUMBER,
+                                    P_DO_COMMIT            => 'N');
+
+      COMMIT;
+      ERRBUF := '反冲发票0金额付款创建成功，CHECK_ID=' ||
+                L_CHECK_ID || '，CHECK_NUMBER=' || L_CHECK_NUMBER;
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+         RETCODE := '2';
+         ERRBUF  := '反冲发票0金额付款处理异常，INVOICE_NUM=' ||
+                    NVL(L_INVOICE_NUM, P_INVOICE_NUM) || '，错误：' || SQLCODE || SQLERRM;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' ||
+                                                       DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         IF L_INTERFACE_ID IS NOT NULL THEN
+            UPDATE_CREDIT_ZERO_PAY_STATUS(P_INVOICE_INTERFACE_ID => L_INTERFACE_ID,
+                                          P_STATUS               => G_CREDIT_ZERO_PAY_ERR,
+                                          P_MSG                  => ERRBUF,
+                                          P_DO_COMMIT            => 'Y');
+         END IF;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+   END PROCESS_CREDIT_ZERO_PAYMENT;
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /
