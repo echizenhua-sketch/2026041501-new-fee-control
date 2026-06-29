@@ -78,7 +78,7 @@ END cux_ap_payment_cash_pkg;
               T.DIST_AMOUNT,
               T.INVOICE_TYPE_LOOKUP_CODE
          FROM (SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-                      GCC.SEGMENT2 BUSINESS_SUBJECT,
+                      AILA.ATTRIBUTE2 BUSINESS_SUBJECT,
                       AIP.AMOUNT PAYMENT_AMOUT --付款金额
                     ,
                      AIA.INVOICE_ID,
