@@ -27,7 +27,7 @@ The system SHALL process only `CUX_REIMB_INVOICE_H` records whose invoice type i
 - **THEN** the system does not create AP payment data and records a failure message for the credit invoice
 
 ### Requirement: Validate matching AP invoice attributes
-The system SHALL require the credit invoice and referenced positive invoice to have the same OU, supplier, currency, and ledger before creating the zero payment.
+The system SHALL require the credit invoice and referenced positive invoice to have the same OU, supplier, currency, and ledger before creating the zero payment, and SHALL reject non-functional-currency invoices until exchange-rate handling is explicitly implemented.
 
 #### Scenario: Matching invoices pass validation
 - **WHEN** the credit invoice and positive invoice have the same OU, supplier, currency, and ledger
@@ -36,6 +36,10 @@ The system SHALL require the credit invoice and referenced positive invoice to h
 #### Scenario: Mismatched invoices are rejected
 - **WHEN** any of OU, supplier, currency, or ledger differs between the credit invoice and positive invoice
 - **THEN** the system does not create AP payment data and records the mismatch reason
+
+#### Scenario: Non-functional-currency invoices are rejected
+- **WHEN** the matched credit invoice and positive invoice currency differs from the ledger functional currency
+- **THEN** the system does not create AP payment data and records that non-functional-currency zero payment is not supported
 
 ### Requirement: Use virtual bank account and open AP period
 The system SHALL use `SYSDATE` as the payment date, SHALL verify the AP period for that date is open, and SHALL use the OU virtual bank account named `<company code>虚拟银行-应付总账中转`.
@@ -64,8 +68,12 @@ The system SHALL add two fields to `CUX_REIMB_INVOICE_H` to store credit zero-pa
 - **THEN** the credit invoice record stores a failure status and failure reason
 
 ### Requirement: Prevent duplicate zero payment creation
-The system SHALL not create a duplicate zero payment when either the credit invoice or referenced positive invoice has already been linked to an AP payment for this credit-payment process, and SHALL identify this process by an AP payment marker plus invoice payment linkage rather than only by the HEC result status fields.
+The system SHALL not create a duplicate zero payment when either the credit invoice or referenced positive invoice has already been linked to an AP payment for this credit-payment process, and SHALL identify this process by an AP payment marker plus invoice payment linkage rather than only by the HEC result status fields. The system SHALL lock the AP payment schedules for the matched invoice pair before creating payment data.
 
 #### Scenario: Existing payment link is rejected
 - **WHEN** either invoice already has an AP invoice payment created by this process
 - **THEN** the system does not create another zero payment and records a duplicate prevention message
+
+#### Scenario: Concurrent processing is rejected
+- **WHEN** another session is already locking either AP payment schedule for the matched invoice pair
+- **THEN** the system does not create AP payment data and records a retry message

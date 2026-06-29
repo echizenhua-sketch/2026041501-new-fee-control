@@ -14,3 +14,6 @@
 - [x] 3.1 Add or run a static check that confirms the new procedure, required validation branches, and result-field references exist.
 - [ ] 3.2 Compile in UAT after Git push and verify `ALL_OBJECTS` and `ALL_ERRORS`.
 - [ ] 3.3 Run one controlled UAT sample for a completed `CREDIT` HEC invoice and verify AP payment header, two payment lines, and status/message fields.
+
+Verification note:
+- 2026-06-29 UAT read-only sample check for `LX-JT2512003` / `LX-JT2512003-1` found no matching `CUX_REIMB_INVOICE_H` rows, while AP already has an existing zero-amount payment (`CHECK_ID=3387603`, `CHECK_NUMBER=1018`) linking the positive and credit invoices. The sample is therefore not suitable for executing the new request again; keep 3.3 open until a fresh completed HEC `CREDIT` sample exists.
