@@ -23,7 +23,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
                         RETCODE                        并发程序返回状态，0成功，1警告，2错误
-                        P_COMPANY_CODE                 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
                         P_BATCH_NAME                   AP 发票批名
                         P_GROUP_ID                     HEC 接收批/组标识
                         P_INVOICE_NUM                  发票号码，传入时只处理单张发票
@@ -34,7 +34,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      ===============================================================*/
    PROCEDURE PROCESS_REIMB_INVOICE(ERRBUF       OUT NOCOPY VARCHAR2,
                                    RETCODE      OUT NOCOPY VARCHAR2,
-                                   P_COMPANY_CODE IN NUMBER DEFAULT NULL,
+                                   P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
                                    P_BATCH_NAME IN VARCHAR2 DEFAULT NULL,
                                    P_GROUP_ID   IN VARCHAR2 DEFAULT NULL,
                                    P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL);
@@ -5872,7 +5872,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
                         RETCODE                        并发程序返回状态，0成功，1警告，2错误
-                        P_COMPANY_CODE                 公司编码，可为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
                         P_BATCH_NAME                   AP 发票批名
                         P_GROUP_ID                     HEC 接收批/组标识
                         P_INVOICE_NUM                  发票号码，传入时只处理单张发票
@@ -5883,7 +5883,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      ===============================================================*/
    PROCEDURE PROCESS_REIMB_INVOICE(ERRBUF       OUT NOCOPY VARCHAR2,
                                    RETCODE      OUT NOCOPY VARCHAR2,
-                                   P_COMPANY_CODE IN NUMBER DEFAULT NULL,
+                                   P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
                                    P_BATCH_NAME IN VARCHAR2 DEFAULT NULL,
                                    P_GROUP_ID   IN VARCHAR2 DEFAULT NULL,
                                    P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL) IS
@@ -5904,6 +5904,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_SUCCESS_CNT NUMBER := 0;
       L_FINAL_ERROR_CNT NUMBER := 0;
       L_PENDING_CNT NUMBER := 0;
+      L_COMPANY_CODE_PARAM VARCHAR2(240);
+      L_COMPANY_CODE NUMBER;
 
       -- 主处理只读取本请求已锁定、且公司编码能映射到 EBS OU 的发票头。
       -- H.ORG_ID 是 SHORT_CODE；HOU.ORGANIZATION_ID 才是 AP 接口和职责初始化需要的 ORG_ID。
@@ -5919,7 +5921,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 HR_OPERATING_UNITS HOU
           -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
           WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = H.ORG_ID
-            AND (P_COMPANY_CODE IS NULL OR H.ORG_ID = P_COMPANY_CODE)
+            AND (L_COMPANY_CODE IS NULL OR H.ORG_ID = L_COMPANY_CODE)
             AND H.SOURCE = G_DOC_SOURCE
             AND H.INT_STATUS IN
                 (G_STATUS_NEW, G_STATUS_ERROR)
@@ -5936,7 +5938,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       RETCODE := '0';
       ERRBUF  := NULL;
 
-      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理 HEC 应付发票，P_COMPANY_CODE=' || P_COMPANY_CODE ||
+      -- 1.0 公司编码参数兼容并发请求传入 ALL 的场景，ALL 按全公司处理。
+      L_COMPANY_CODE_PARAM := TRIM(REPLACE(P_COMPANY_CODE, CHR(0), ''));
+      IF L_COMPANY_CODE_PARAM IS NULL OR UPPER(L_COMPANY_CODE_PARAM) = 'ALL' THEN
+         L_COMPANY_CODE := NULL;
+      ELSE
+         BEGIN
+            L_COMPANY_CODE := TO_NUMBER(L_COMPANY_CODE_PARAM);
+         EXCEPTION
+            WHEN VALUE_ERROR THEN
+               RETCODE := '2';
+               ERRBUF  := '应付发票处理公司编码必须是数字或 ALL，当前值=' || P_COMPANY_CODE;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+               RETURN;
+         END;
+      END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理 HEC 应付发票，P_COMPANY_CODE=' || NVL(TO_CHAR(L_COMPANY_CODE), '全部') ||
               '，P_BATCH_NAME=' || P_BATCH_NAME ||
               '，P_GROUP_ID=' || P_GROUP_ID ||
               '，P_INVOICE_NUM=' || P_INVOICE_NUM, P_MODULE => 'PROCESS_REIMB_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
@@ -5950,7 +5968,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
        WHERE FCR.PHASE_CODE IN ('R')
          AND FCR.CONCURRENT_PROGRAM_ID = FND_GLOBAL.CONC_PROGRAM_ID
          AND FCR.REQUEST_ID <> FND_GLOBAL.CONC_REQUEST_ID
-         AND NVL(FCR.ARGUMENT1, '#NULL#') = NVL(TO_CHAR(P_COMPANY_CODE), '#NULL#')
+         AND NVL(CASE
+                   WHEN FCR.ARGUMENT1 IS NULL OR
+                        TRIM(REPLACE(FCR.ARGUMENT1, CHR(0), '')) IS NULL OR
+                        UPPER(TRIM(REPLACE(FCR.ARGUMENT1, CHR(0), ''))) = 'ALL' THEN
+                    NULL
+                   ELSE
+                    TRIM(REPLACE(FCR.ARGUMENT1, CHR(0), ''))
+                 END,
+                 '#NULL#') = NVL(TO_CHAR(L_COMPANY_CODE), '#NULL#')
          AND NVL(FCR.ARGUMENT2, '#NULL#') = NVL(TO_CHAR(P_BATCH_NAME), '#NULL#')
          AND NVL(FCR.ARGUMENT3, '#NULL#') = NVL(TO_CHAR(P_GROUP_ID), '#NULL#')
          AND NVL(FCR.ARGUMENT4, '#NULL#') = NVL(TO_CHAR(P_INVOICE_NUM), '#NULL#');
@@ -5977,7 +6003,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
               INTO L_OU_NAME
               FROM HR_OPERATING_UNITS HOU
              -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
-             WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = P_COMPANY_CODE;
+             WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = L_COMPANY_CODE;
          EXCEPTION
             WHEN OTHERS THEN
                L_OU_NAME := NULL;
@@ -5987,7 +6013,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数如下', P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求ID：' || TO_CHAR(L_LOCK_REQUEST_ID), P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '批名：' || NVL(P_BATCH_NAME, '空'), P_PACKAGE_NAME => G_PKG_NAME);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '公司编码：' || NVL(TO_CHAR(P_COMPANY_CODE), '全部'), P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '公司编码：' || NVL(TO_CHAR(L_COMPANY_CODE), '全部'), P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '业务实体：' || NVL(L_OU_NAME, '按单据公司编码自动匹配'), P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'HEC来源：' || G_DOC_SOURCE, P_PACKAGE_NAME => G_PKG_NAME);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => 'GROUP_ID：' || NVL(P_GROUP_ID, '空'), P_PACKAGE_NAME => G_PKG_NAME);
@@ -5995,7 +6021,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '**********************', P_PACKAGE_NAME => G_PKG_NAME);
       ELSE
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '请求参数摘要：REQUEST_ID=' || TO_CHAR(L_LOCK_REQUEST_ID) ||
-                                                      '，公司编码=' || NVL(TO_CHAR(P_COMPANY_CODE), '全部') ||
+                                                      '，公司编码=' || NVL(TO_CHAR(L_COMPANY_CODE), '全部') ||
                                                       '，批名=' || NVL(P_BATCH_NAME, '空') ||
                                                       '，GROUP_ID=' || NVL(P_GROUP_ID, '空') ||
                                                       '，发票号码=' || NVL(P_INVOICE_NUM, '全部') ||
@@ -6006,7 +6032,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       FREEZE_REIMB_INVOICE_DATA(X_RETURN_STATUS => L_LOCK_STATUS,
                                 X_MSG_DATA      => L_LOCK_MSG,
                                 X_LOCK_COUNT    => L_LOCK_COUNT,
-                                P_COMPANY_CODE  => P_COMPANY_CODE,
+                                P_COMPANY_CODE  => L_COMPANY_CODE,
                                 P_GROUP_ID      => P_GROUP_ID,
                                 P_INVOICE_NUM   => P_INVOICE_NUM);
 
