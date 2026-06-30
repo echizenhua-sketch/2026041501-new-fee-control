@@ -2364,12 +2364,22 @@ END CUX_DATABASE_HEC_PKG_V2;
                      AND NVL(HOU.SHORT_CODE, '#') <> '20'
                      AND ASSA.LAST_UPDATE_DATE > I_OPERATE_DATE) OR EXISTS
                  (SELECT 1
-                    FROM IBY_ACCOUNT_OWNERS IAO
+                   FROM IBY_ACCOUNT_OWNERS IAO
                     JOIN IBY_EXT_BANK_ACCOUNTS IEBA
                       ON IEBA.EXT_BANK_ACCOUNT_ID = IAO.EXT_BANK_ACCOUNT_ID
                    WHERE IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
                      AND (IAO.LAST_UPDATE_DATE > I_OPERATE_DATE OR
-                         IEBA.LAST_UPDATE_DATE > I_OPERATE_DATE)))
+                         IEBA.LAST_UPDATE_DATE > I_OPERATE_DATE OR EXISTS
+                         (SELECT 1
+                            FROM IBY_PMT_INSTR_USES_ALL PIU
+                            JOIN IBY_EXTERNAL_PAYEES_ALL EPA
+                              ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
+                           WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                             AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                             AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                             AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                             AND (PIU.LAST_UPDATE_DATE > I_OPERATE_DATE OR
+                                 EPA.LAST_UPDATE_DATE > I_OPERATE_DATE))))
          --AND ROWNUM <= 10
           ORDER BY PV.SEGMENT1;
 
