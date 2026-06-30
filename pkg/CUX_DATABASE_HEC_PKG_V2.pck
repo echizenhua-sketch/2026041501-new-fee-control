@@ -2379,7 +2379,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                              AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
                              AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
                              AND (PIU.LAST_UPDATE_DATE > I_OPERATE_DATE OR
-                                 EPA.LAST_UPDATE_DATE > I_OPERATE_DATE))))
+                                 EPA.LAST_UPDATE_DATE > I_OPERATE_DATE)))))
          --AND ROWNUM <= 10
           ORDER BY PV.SEGMENT1;
 
