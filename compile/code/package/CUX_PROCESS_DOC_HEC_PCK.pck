@@ -9539,9 +9539,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                   P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL) IS
       -- vinsion@2026-05-21 新增：付款确认回传HEC主方法
       L_API_NAME CONSTANT VARCHAR2(30) := 'SYNC_PAYMENT_CONFIRM';
-      -- vinsion@2026-05-22 协议改为 HTTP
-      -- vinsion@2026-06-02 修改：接口地址追加 clientId 参数
-      L_HTTP_URL CONSTANT VARCHAR2(500) := 'http://adp-api-qa.gdalpha.com/hec-transfer-api/hec/ebsPaymentConfirm?clientId=2ebd1696f0493126';
+      L_HTTP_URL          VARCHAR2(500);
+      L_HTTP_BASE_URL     VARCHAR2(500);
+      L_HTTP_CLIENT_ID    VARCHAR2(240);
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
@@ -9682,6 +9682,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                         P_RETURN_DATA => ERRBUF);
          RETURN;
       END IF;
+
+      -- 5.0 从快码读取付款确认接口地址，避免环境地址和 clientId 写死在包内。
+      SELECT MAX(CASE
+                    WHEN LOWER(FLV.MEANING) = 'url' THEN
+                     TRIM(FLV.DESCRIPTION)
+                 END),
+             MAX(CASE
+                    WHEN LOWER(FLV.MEANING) = 'clientid' THEN
+                     TRIM(FLV.DESCRIPTION)
+                 END)
+        INTO L_HTTP_BASE_URL,
+             L_HTTP_CLIENT_ID
+        FROM FND_LOOKUP_VALUES_VL FLV
+       WHERE FLV.LOOKUP_TYPE = 'CUX_ERP_2_HEC_HTTP'
+         AND FLV.ENABLED_FLAG = 'Y'
+         AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FLV.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                AND NVL(TRUNC(FLV.END_DATE_ACTIVE), TRUNC(SYSDATE));
+
+      IF L_HTTP_BASE_URL IS NULL OR L_HTTP_CLIENT_ID IS NULL THEN
+         RAISE_APPLICATION_ERROR(-20001,
+                                 '付款确认接口快码 CUX_ERP_2_HEC_HTTP 缺少 url 或 clientid 配置');
+      END IF;
+
+      L_HTTP_URL := L_HTTP_BASE_URL || 'clientId=' || L_HTTP_CLIENT_ID;
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款确认接口地址已从快码 CUX_ERP_2_HEC_HTTP 获取',
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
 
       -- 5. 调用HTTP POST接口推送JSON数据
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
