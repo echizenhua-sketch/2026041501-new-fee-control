@@ -9546,25 +9546,34 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
       CURSOR CUR_PAYMENT_CONFIRM IS
-         SELECT BUSINESS_CODE, EMPLOYEE_ID, DOCUMENT_COMPANY_CODE, ORDER_TYPE, PAYMENT_TIME
-            FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
-                         PF.ATTRIBUTE2 EMPLOYEE_ID,
-                         HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
-                         CASE
-                             WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
-                              '1'
-                             ELSE
-                              '0'
-                         END ORDER_TYPE,
-                         TO_CHAR(TRUNC(MAX(AC.CHECK_DATE)), 'YYYY-MM-DD') PAYMENT_TIME
-                   FROM AP_INVOICES_ALL AI,
+         SELECT BUSINESS_CODE,
+                EMPLOYEE_ID,
+                DOCUMENT_COMPANY_CODE,
+                ORDER_TYPE,
+                PAYMENT_TIME,
+                DOC_TYPE
+           FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
+                        PF.ATTRIBUTE2 EMPLOYEE_ID,
+                        HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
+                        CASE
+                           WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                            '1'
+                           ELSE
+                            '0'
+                        END ORDER_TYPE,
+                        TO_CHAR(TRUNC(MAX(AC.CHECK_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
+                        DECODE(AI.INVOICE_TYPE_LOOKUP_CODE,
+                               'PREPAYMENT',
+                               'PREPAYMENT',
+                               'NOPREPAYMENT') DOC_TYPE
+                   FROM AP_INVOICES_ALL          AI,
                         AP_PAYMENT_SCHEDULES_ALL APS,
-                        AP_INVOICE_PAYMENTS_ALL AIP,
-                        AP_CHECKS_ALL AC,
-                        HR_OPERATING_UNITS HOU,
-                        FND_USER FU,
-                        PER_ALL_PEOPLE_F PF,
-                        CUX_PAYMENT_SCHEDULES CPS
+                        AP_INVOICE_PAYMENTS_ALL  AIP,
+                        AP_CHECKS_ALL            AC,
+                        HR_OPERATING_UNITS       HOU,
+                        FND_USER                 FU,
+                        PER_ALL_PEOPLE_F         PF,
+                        CUX_PAYMENT_SCHEDULES    CPS
                   WHERE 1 = 1
                     AND AI.INVOICE_ID = APS.INVOICE_ID
                     AND AI.INVOICE_ID = AIP.INVOICE_ID
@@ -9574,17 +9583,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     AND AI.ORG_ID = HOU.ORGANIZATION_ID
                     AND AC.CREATED_BY = FU.USER_ID
                     AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
-                    AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
+                    AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND
+                        PF.EFFECTIVE_END_DATE(+)
                     AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
-                    AND EXISTS (
-                        SELECT 1
-                          FROM CUX_PAYMENT_SCHEDULES CPS2
-                         WHERE CPS2.SOURCE_ID = APS.ATTRIBUTE2
-                           AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
-                    )
-                    -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
+                    AND EXISTS
+                  (SELECT 1
+                           FROM CUX_PAYMENT_SCHEDULES CPS2
+                          WHERE CPS2.SOURCE_ID = APS.ATTRIBUTE2
+                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS')
+                       -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
                     AND (P_BUSINESS_CODE IS NULL OR
-                         NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = P_BUSINESS_CODE)
+                        NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = P_BUSINESS_CODE)
                   GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
                            PF.ATTRIBUTE2,
                            HOU.SHORT_CODE,
@@ -9594,7 +9603,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                               ELSE
                                '0'
                            END,
-                           AI.INVOICE_DATE
+                           AI.INVOICE_DATE,
+                           DECODE(AI.INVOICE_TYPE_LOOKUP_CODE,
+                               'PREPAYMENT',
+                               'PREPAYMENT',
+                               'NOPREPAYMENT')
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
                   ORDER BY MAX(AC.CHECK_DATE) DESC)
           WHERE ROWNUM <= 5;
@@ -9631,18 +9644,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          END IF;
 
          -- 3.2 拼接单条JSON对象，字段值中的双引号需转义避免破坏JSON结构
-         L_JSON_BODY := L_JSON_BODY || '{' ||
-            '"businessCode":"' || REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-            '"comment":"",' ||
-             '"corporateFlag":true,' ||
-             '"createPaymentJournal":true,' ||
-             '"documentCompanyCode":"' || REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-             '"employeeID":"' || REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-             '"orderType":' || NVL(REC.ORDER_TYPE, '0') || ',' ||
-             '"payAccountNumber":"",' ||
-            '"payCompanyCode":"",' ||
-            '"paymentTime":"' || NVL(REC.PAYMENT_TIME, '') || ' 23:59:59"' ||
-            '}';
+         L_JSON_BODY := L_JSON_BODY || '{' || '"businessCode":"' ||
+                        REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+                        '"comment":"",' || '"corporateFlag":true,' ||
+                        '"createPaymentJournal":true,' || '"documentCompanyCode":"' ||
+                        REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+                        '"employeeID":"' ||
+                        REPLACE(NVL(REC.EMPLOYEE_ID, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
+                        '"orderType":' || NVL(REC.ORDER_TYPE, '0') || ',' ||
+                        '"payAccountNumber":"",' || '"payCompanyCode":"",' || '"paymentTime":"' ||
+                        NVL(REC.PAYMENT_TIME, '') || ' 23:59:59"' || ',' || '"docType":"' ||
+                        REPLACE(NVL(REC.DOC_TYPE, ''), CHR(34), CHR(92) || CHR(34))  || '"}';
       END LOOP;
 
       L_JSON_BODY := L_JSON_BODY || ']';
