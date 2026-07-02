@@ -384,6 +384,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
    FUNCTION GET_PREPAY_APPLY_LOCK_REQUEST_ID RETURN NUMBER;
 
+   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2) RETURN NUMBER;
+
    PROCEDURE FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
                                       X_MSG_DATA      OUT NOCOPY VARCHAR2,
                                       X_LOCK_COUNT    OUT NOCOPY NUMBER,
@@ -523,6 +525,49 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                             '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
    END INIT_AP_RESP_CONTEXT;
+
+   /*===============================================================
+     Program Name:   GET_USER_ID
+     Author      :   echizen_hua
+     Created     :   2026-07-02
+     Purpose     :   根据费控用户编码获取 EBS 用户 ID
+     Parameters  :
+                  in     P_USER_CODE -- 费控应付发票头 GROUP_ID
+     Return      :   FND_USER.USER_ID，未匹配人员时返回 NULL
+     Description :   按 PER_ALL_PEOPLE_F.ATTRIBUTE2 定位人员，再按
+                     FND_USER.EMPLOYEE_ID 获取用户 ID，供 AP 接口
+                     CREATED_BY 字段使用。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-02   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2) RETURN NUMBER IS
+      L_EMPLOYEE_ID NUMBER;
+      L_USER_ID     NUMBER;
+   BEGIN
+      -- 1. 按费控用户编码查找当前有效人员，未匹配时返回 NULL。
+      BEGIN
+         SELECT PPF.PERSON_ID
+           INTO L_EMPLOYEE_ID
+           FROM PER_ALL_PEOPLE_F PPF
+          WHERE PPF.ATTRIBUTE2 = P_USER_CODE
+            AND SYSDATE BETWEEN NVL(PPF.EFFECTIVE_START_DATE, SYSDATE - 1) AND
+                NVL(PPF.EFFECTIVE_END_DATE, SYSDATE + 1);
+      EXCEPTION
+         WHEN OTHERS THEN
+            RETURN NULL;
+      END;
+
+      -- 2. 按人员 ID 获取 EBS 用户 ID，作为 AP 接口 CREATED_BY。
+      IF L_EMPLOYEE_ID IS NOT NULL THEN
+         SELECT FU.USER_ID
+           INTO L_USER_ID
+           FROM FND_USER FU
+          WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID;
+         RETURN L_USER_ID;
+      END IF;
+   END GET_USER_ID;
 
    /*============================================================================
    Function  :  GET_ERROR_MSG
@@ -3225,6 +3270,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_RCV_MATCH_RESERVED_QTY  NUMBER;        -- 本次实际预占的 PO 接收数量
       L_RCV_MATCH_STATUS      VARCHAR2(1);     -- PO 接收数量预占方法返回状态
       L_RCV_MATCH_MSG         VARCHAR2(2000);  -- PO 接收数量预占方法返回消息
+      L_CREATED_BY            NUMBER;          -- AP 接口 CREATED_BY，按 HEC 头 GROUP_ID 解析
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -3585,6 +3631,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          V_AP_INVOICE_ID  := NULL;
          L_VALIDATE_WARNING_MSG := NULL;
          L_POST_PROCESS_MSG := NULL;
+         L_CREATED_BY := GET_USER_ID(R_INVOICES_H.GROUP_ID);
 
          V_INVOICE_NUMBER := R_INVOICES_H.INVOICE_NUM;
          V_ERROR_MSG      := '开始处理 HEC 应付发票:' || R_INVOICES_H.INVOICE_NUM;
@@ -4347,7 +4394,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                          FND_GLOBAL.USER_ID,
                          SYSDATE,
                          -1,
-                         FND_GLOBAL.USER_ID,
+                         L_CREATED_BY,
                          SYSDATE,
                          R_INVOICES_H.ORG_ID,
                          R_INVOICES_L.ATTRIBUTE2,
@@ -4479,7 +4526,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                       FND_GLOBAL.USER_ID,
                       SYSDATE,
                       -1,
-                      FND_GLOBAL.USER_ID,
+                      L_CREATED_BY,
                       SYSDATE,
                       R_INVOICES_H.ORG_ID,
                       R_INVOICES_L.ATTRIBUTE2,
@@ -4644,7 +4691,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 FND_GLOBAL.USER_ID,
                 -1,
                 SYSDATE,
-                FND_GLOBAL.USER_ID,
+                L_CREATED_BY,
                 NULL,
                 G_AP_IMPORT_SOURCE,
                 R_INVOICES_H.INVOICE_INTERFACE_ID,
