@@ -533,7 +533,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Purpose     :   根据费控用户编码获取 EBS 用户 ID
      Parameters  :
                   in     P_USER_CODE -- 费控应付发票头 GROUP_ID
-     Return      :   FND_USER.USER_ID，未匹配人员时返回 NULL
+     Return      :   FND_USER.USER_ID，未匹配人员或用户时返回 NULL
      Description :   按 PER_ALL_PEOPLE_F.ATTRIBUTE2 定位人员，再按
                      FND_USER.EMPLOYEE_ID 获取用户 ID，供 AP 接口
                      CREATED_BY 字段使用。
@@ -561,11 +561,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       -- 2. 按人员 ID 获取 EBS 用户 ID，作为 AP 接口 CREATED_BY。
       IF L_EMPLOYEE_ID IS NOT NULL THEN
-         SELECT FU.USER_ID
-           INTO L_USER_ID
-           FROM FND_USER FU
-          WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID;
-         RETURN L_USER_ID;
+         BEGIN
+            SELECT FU.USER_ID
+              INTO L_USER_ID
+              FROM FND_USER FU
+             WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID;
+            RETURN L_USER_ID;
+         EXCEPTION
+            WHEN OTHERS THEN
+               RETURN NULL;
+         END;
       END IF;
    END GET_USER_ID;
 
@@ -2207,6 +2212,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          V_PAYMENT_METHOD_CODE := NULL;
          V_DOC_CATEGORY_CODE   := NULL;
          L_PREPAY_CREATED_BY := GET_USER_ID(R_PREPAY_H.ERP_USER_ID);
+         IF L_PREPAY_CREATED_BY IS NULL THEN
+            V_RETCODE    := G_STATUS_ERROR;
+            V_ERROR_CODE := '1025';
+            V_ERROR_MSG  := '费控用户编码未匹配有效 EBS 用户，ERP_USER_ID=' ||
+                            R_PREPAY_H.ERP_USER_ID || '，请检查人员是否维护 FND_USER';
+            RAISE ERROR1_EXP;
+         END IF;
 
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理 HEC 预付款发票，CHECK_REQUEST_ID=' ||
                  R_PREPAY_H.CHECK_REQUEST_ID || '，CHECK_REQUEST_NUMBER=' ||
@@ -3634,6 +3646,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          L_VALIDATE_WARNING_MSG := NULL;
          L_POST_PROCESS_MSG := NULL;
          L_CREATED_BY := GET_USER_ID(R_INVOICES_H.GROUP_ID);
+         IF L_CREATED_BY IS NULL THEN
+            V_RETCODE    := G_STATUS_ERROR;
+            V_ERROR_CODE := '1025';
+            V_ERROR_MSG  := '费控用户编码未匹配有效 EBS 用户，GROUP_ID=' ||
+                            R_INVOICES_H.GROUP_ID || '，请检查人员是否维护 FND_USER';
+            RAISE ERROR1_EXP;
+         END IF;
 
          V_INVOICE_NUMBER := R_INVOICES_H.INVOICE_NUM;
          V_ERROR_MSG      := '开始处理 HEC 应付发票:' || R_INVOICES_H.INVOICE_NUM;
