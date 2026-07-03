@@ -252,6 +252,7 @@
      V1.5      2026-05-21    echizen_hua      供应商银行记录仅保留有效付款工具分配。
      V1.6      2026-05-21    echizen_hua      仅同步在系统上线日(2026-01-01)仍处于有效期内的供应商主信息。
      V1.7      2026-05-29    echizen_hua      GET_VENDOR_INFO 严格按 P_OPERATE_DATE 和 P_VENDOR_NUMBERS 解析请求参数。
+     V1.8      2026-07-03    echizen_hua      供应商银行按有效付款工具链路获取，避免缺少账户所有人关系时漏同步。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2364,11 +2365,19 @@ END CUX_DATABASE_HEC_PKG_V2;
                      AND NVL(HOU.SHORT_CODE, '#') <> '20'
                      AND ASSA.LAST_UPDATE_DATE > I_OPERATE_DATE) OR EXISTS
                  (SELECT 1
-                    FROM IBY_ACCOUNT_OWNERS IAO
+                    FROM IBY_EXTERNAL_PAYEES_ALL EPA
+                    JOIN IBY_PMT_INSTR_USES_ALL PIU
+                      ON PIU.EXT_PMT_PARTY_ID = EPA.EXT_PAYEE_ID
                     JOIN IBY_EXT_BANK_ACCOUNTS IEBA
-                      ON IEBA.EXT_BANK_ACCOUNT_ID = IAO.EXT_BANK_ACCOUNT_ID
-                   WHERE IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
-                     AND (IAO.LAST_UPDATE_DATE > I_OPERATE_DATE OR
+                      ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
+                   WHERE EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                     -- 1.4 供应商银行增量按有效付款工具链路判断，覆盖缺少账户所有人关系的数据
+                     AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                     AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                     AND NVL(TRUNC(PIU.END_DATE), SYSDATE + 1) >= TRUNC(SYSDATE)
+                     AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE
+                     AND (EPA.LAST_UPDATE_DATE > I_OPERATE_DATE OR
+                         PIU.LAST_UPDATE_DATE > I_OPERATE_DATE OR
                          IEBA.LAST_UPDATE_DATE > I_OPERATE_DATE)))
          --AND ROWNUM <= 10
           ORDER BY PV.SEGMENT1;
@@ -2412,26 +2421,21 @@ END CUX_DATABASE_HEC_PKG_V2;
                          NULL PAYMENT_METHOD_CODE,
                          DECODE(IEBA.ATTRIBUTE1, '1', '02', '0', '01', NULL) ACCOUNT_MARK
            FROM AP_SUPPLIERS ASS
-           JOIN IBY_ACCOUNT_OWNERS IAO
-             ON IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
+           JOIN IBY_EXTERNAL_PAYEES_ALL EPA
+             ON EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+           JOIN IBY_PMT_INSTR_USES_ALL PIU
+             ON PIU.EXT_PMT_PARTY_ID = EPA.EXT_PAYEE_ID
            JOIN IBY_EXT_BANK_ACCOUNTS IEBA
-             ON IEBA.EXT_BANK_ACCOUNT_ID = IAO.EXT_BANK_ACCOUNT_ID
+             ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
            LEFT JOIN IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
              ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
           WHERE ASS.VENDOR_ID = I_VENDOR_ID
             AND ASS.PARTY_ID = I_PARTY_ID
             -- 1.2 仅输出已分配给供应商付款用途的有效银行账户，过滤界面不可见的历史账户
-            AND EXISTS
-           (SELECT 1
-                   FROM IBY_PMT_INSTR_USES_ALL PIU
-                   JOIN IBY_EXTERNAL_PAYEES_ALL EPA
-                     ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
-                  WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-                    AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
-                    AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-                    AND NVL(PIU.END_DATE, SYSDATE + 1) > SYSDATE
-                    AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
-                    AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE)
+            AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+            AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+            AND NVL(TRUNC(PIU.END_DATE), SYSDATE + 1) >= TRUNC(SYSDATE)
+            AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE
            ORDER BY ACCOUNT_ID;
 
       -- 1 开始主流程
