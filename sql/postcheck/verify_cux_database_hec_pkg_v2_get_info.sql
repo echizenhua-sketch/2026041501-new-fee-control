@@ -277,8 +277,8 @@ SELECT *
                'all' APPLICABLE_PERSON_SCOPE,
                SI.COMPANY_CODE,
                CASE
-                  WHEN NVL(ASS.START_DATE_ACTIVE, TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
-                       NVL(ASS.END_DATE_ACTIVE, TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
+                  WHEN NVL(TRUNC(ASS.START_DATE_ACTIVE), TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
+                       NVL(TRUNC(ASS.END_DATE_ACTIVE), TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
                    1001
                   ELSE
                    1002
@@ -424,8 +424,8 @@ SELECT *
                    NULL
                END BANK_OPERATOR_NUMBER,
                CASE
-                  WHEN NVL(IEBA.START_DATE, TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
-                       NVL(IEBA.END_DATE, TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
+                  WHEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
+                       NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
                    1001
                   ELSE
                    1002

@@ -35,6 +35,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    echizen          Creation
+     V1.1      2026-07-03    echizen_hua      开始/结束日期按日期粒度判断，避免当天带时间误判失效。
    ===============================================================*/
    FUNCTION REPLACE_LINE_FEED(P_VARCHAR IN VARCHAR2) RETURN VARCHAR2;
 
@@ -53,6 +54,7 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    echizen          Creation
+     V1.1      2026-07-03    echizen_hua      开始/结束日期按日期粒度判断，避免当天带时间误判失效。
    ===============================================================*/
    FUNCTION GET_ENABLED_FLAG(P_START_DATE IN DATE,
                              P_END_DATE   IN DATE) RETURN VARCHAR2;
@@ -583,8 +585,8 @@ END CUX_DATABASE_HEC_PKG_V2;
 
       -- 1 开始主流程
    BEGIN
-      IF NVL(P_START_DATE, TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
-         NVL(P_END_DATE, TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
+      IF NVL(TRUNC(P_START_DATE), TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
+         NVL(TRUNC(P_END_DATE), TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
 
          -- 2 返回处理结果
          RETURN 'Y';
