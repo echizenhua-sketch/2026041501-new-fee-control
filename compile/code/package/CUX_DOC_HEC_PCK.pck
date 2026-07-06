@@ -4523,11 +4523,13 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-06-12   echizen_hua       增加 PAYMENT_METHOD 有效性校验
+     V1.2      2026-07-06   echizen_hua       付款计划接收前校验对应发票接口数据
    ===============================================================*/
    PROCEDURE VALIDATE_PAYMENT_SCHEDULES(P_SCHEDULE_REC  IN CUX_PAYMENT_SCHEDULES%ROWTYPE,
                                         X_RETURN_STATUS OUT VARCHAR2,
                                         X_RETURN_MESG   OUT VARCHAR2) IS
       L_PAYMENT_METHOD_COUNT NUMBER := 0;
+      L_INVOICE_COUNT        NUMBER := 0;
    BEGIN
       LOG_MSG('开始校验付款计划信息，INTERFACE_ID=' || P_SCHEDULE_REC.INTERFACE_ID, 'VALIDATE_PAYMENT_SCHEDULES');
 
@@ -4563,6 +4565,35 @@ END CUX_DOC_HEC_PCK;
             APPEND_RETURN_MSG('字段【PAYMENT_METHOD】取值【' ||
                               P_SCHEDULE_REC.PAYMENT_METHOD ||
                               '】不存在或已失效;',
+                              X_RETURN_MESG);
+          END IF;
+       END IF;
+
+      -- 1.3 付款计划必须先有对应应付发票或预付发票接口头，避免孤立付款计划行落表。
+      IF P_SCHEDULE_REC.EXPENSE_DOC_NUM IS NOT NULL
+         AND P_SCHEDULE_REC.ORG_ID IS NOT NULL THEN
+         LOG_MSG('开始校验付款计划对应发票接口数据，EXPENSE_DOC_NUM=' ||
+                 P_SCHEDULE_REC.EXPENSE_DOC_NUM || '，ORG_ID=' ||
+                 P_SCHEDULE_REC.ORG_ID,
+                 'VALIDATE_PAYMENT_SCHEDULES');
+
+         SELECT COUNT(1)
+           INTO L_INVOICE_COUNT
+           FROM DUAL
+          WHERE EXISTS (SELECT 1
+                          FROM CUX_REIMB_INVOICE_H CRH
+                         WHERE CRH.INVOICE_NUM = P_SCHEDULE_REC.EXPENSE_DOC_NUM
+                           AND CRH.ORG_ID = P_SCHEDULE_REC.ORG_ID)
+             OR EXISTS (SELECT 1
+                          FROM CUX_CHECKS_REQUEST_H CCH
+                         WHERE (CCH.CHECK_REQUEST_NUMBER = P_SCHEDULE_REC.EXPENSE_DOC_NUM
+                                OR CCH.INVOICE_NUM = P_SCHEDULE_REC.EXPENSE_DOC_NUM)
+                           AND CCH.ORG_ID = P_SCHEDULE_REC.ORG_ID);
+
+         IF L_INVOICE_COUNT = 0 THEN
+            APPEND_RETURN_MSG('付款计划对应的应付发票或预付发票接口数据不存在，EXPENSE_DOC_NUM=' ||
+                              P_SCHEDULE_REC.EXPENSE_DOC_NUM ||
+                              '，ORG_ID=' || TO_CHAR(P_SCHEDULE_REC.ORG_ID) || ';',
                               X_RETURN_MESG);
          END IF;
       END IF;
