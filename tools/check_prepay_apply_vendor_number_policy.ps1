@@ -50,7 +50,7 @@ foreach ($path in $packageFiles) {
     $failures.Add("$path does not lookup PO_VENDORS by SEGMENT1")
   }
 
-  if ($block -notmatch "IF\s+L_VENDOR_CODE\s+IS\s+NOT\s+NULL\s+THEN") {
+  if ($block -notmatch "L_VENDOR_CODE\s+IS\s+NOT\s+NULL\s+THEN") {
     $failures.Add("$path should only lookup vendor_id when input VENDOR_ID is provided")
   }
 

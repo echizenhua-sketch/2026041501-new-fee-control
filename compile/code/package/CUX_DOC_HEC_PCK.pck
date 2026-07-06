@@ -3949,6 +3949,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
+     V1.1      2026-07-06   echizen_hua       Distinguish private/public BILL_TYPE vendor handling
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_NUM_APPLY(P_JSON_DATA IN JSON,
                                     X_APPLY_REC IN OUT CUX_ERP_PREPAY_NUM_APPLY%ROWTYPE) IS
@@ -3962,10 +3963,18 @@ END CUX_DOC_HEC_PCK;
       X_APPLY_REC.PROXY_USER           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
       X_APPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_APPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
+      X_APPLY_REC.BILL_TYPE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'BILL_TYPE');
       L_VENDOR_CODE                    := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_ID');
-      -- 1.1 VENDOR_ID 入参按供应商编码 vendor_number 接收；未传时保持为空，由后续处理链路按既有逻辑判断。
-      IF L_VENDOR_CODE IS NOT NULL THEN
-         LOG_MSG('VENDOR_ID 入参按供应商编码回填，VENDOR_NUMBER=' || L_VENDOR_CODE,
+      -- 1.1 VENDOR_ID 入参按 BILL_TYPE 区分处理：对私单据忽略入参置空，对公单据按供应商编码 vendor_number 反查校验。
+      IF X_APPLY_REC.BILL_TYPE IN ('报销单', '借款单', '还款单') THEN
+         X_APPLY_REC.VENDOR_ID := NULL;
+         LOG_MSG('BILL_TYPE=' || X_APPLY_REC.BILL_TYPE ||
+                 ' 为对私单据，接收侧忽略 VENDOR_ID 入参并置空',
+                 'PARSE_PREPAY_NUM_APPLY');
+      ELSIF X_APPLY_REC.BILL_TYPE IN ('对公支付单', '对公收款单', '预提单')
+            AND L_VENDOR_CODE IS NOT NULL THEN
+         LOG_MSG('VENDOR_ID 入参按供应商编码回填，BILL_TYPE=' || X_APPLY_REC.BILL_TYPE ||
+                 ', VENDOR_NUMBER=' || L_VENDOR_CODE,
                  'PARSE_PREPAY_NUM_APPLY');
          BEGIN
             SELECT PV.VENDOR_ID INTO X_APPLY_REC.VENDOR_ID
@@ -4037,8 +4046,7 @@ END CUX_DOC_HEC_PCK;
       X_APPLY_REC.ATTRIBUTE_CATEGORY   := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY');
       X_APPLY_REC.VENDOR_SITE_ID       := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_APPLY_REC.CHECK_REQUEST_NUMBER := JSON_EXT.GET_STRING(P_JSON_DATA, 'CHECK_REQUEST_NUMBER');
-      X_APPLY_REC.BILL_TYPE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'BILL_TYPE');
-      -- 1.1 内部关联 ID 不接收外部入参，保留为空由后续内部链路处理。
+      -- 1.4 内部关联 ID 不接收外部入参，保留为空由后续内部链路处理。
       X_APPLY_REC.CHECK_REQUEST_ID     := NULL;
       X_APPLY_REC.FEE_LOAN_ID          := NULL;
       X_APPLY_REC.REPAY_INFO_L_ID      := NULL;
