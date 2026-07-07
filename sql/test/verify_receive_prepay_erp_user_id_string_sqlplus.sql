@@ -31,13 +31,13 @@ BEGIN
      "PAYMENT_TYPE": "AP",
      "VENDOR_CODE": "100165",
      "VENDOR_NAME": "汕头市澄海区迪铭玩具工艺有限公司",
-     "VENDOR_SITE_ID": 7567,
+     "VENDOR_SITE_ID": "7567",
      "VENDOR_ADDRESS": "迪铭",
-     "AMOUNT": 1000,
+     "AMOUNT": "1000",
      "CURRENCY_CODE": "CNY",
      "GL_DATE": "2026-05-15",
      "REMARK": "ERP_USER_ID字符串接收测试",
-     "ORG_ID": 101,
+     "ORG_ID": "101",
      "ATTRIBUTE1": "汕头市澄海区迪铭玩具工艺有限公司",
      "ATTRIBUTE4": "62226666999988887777",
      "ATTRIBUTE7": "Corporate",
@@ -53,11 +53,11 @@ BEGIN
      "SOURCE_ID": "20260707000101",
      "LINE": [
        {
-         "PAYMENT_NUM": 1,
-         "AMOUNT": 1000,
-         "VENDOR_ID": 1005,
+         "PAYMENT_NUM": "1",
+         "AMOUNT": "1000",
+         "VENDOR_ID": "1005",
          "REMARK": "ERP_USER_ID字符串接收测试-第1行",
-         "ORG_ID": 101
+         "ORG_ID": "101"
        }
      ]
    }';
