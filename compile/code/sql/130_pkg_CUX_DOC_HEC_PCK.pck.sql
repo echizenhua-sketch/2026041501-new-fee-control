@@ -1566,9 +1566,10 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-12   echizen_hua       增加接收起止日期解析
+     V1.2      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_HEADER(P_JSON_DATA  IN JSON,
-                                        X_HEADER_REC IN OUT CUX_REIMB_INVOICE_H%ROWTYPE) IS
+                                         X_HEADER_REC IN OUT CUX_REIMB_INVOICE_H%ROWTYPE) IS
       L_VENDOR_TYPE_CODE PO_VENDORS.VENDOR_TYPE_LOOKUP_CODE%TYPE;
       L_IS_EMPLOYEE_VENDOR BOOLEAN := FALSE;
    BEGIN
@@ -1735,7 +1736,8 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.OPP_ACCOUNT_CODE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_CODE');
       X_HEADER_REC.ERP_BANK_PARTY_ID        := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_BANK_PARTY_ID');
       X_HEADER_REC.ERP_BRANCH_PARTY_ID      := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_BRANCH_PARTY_ID');
-      X_HEADER_REC.ERP_USER_ID              := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_USER_ID');
+      -- 1.8 ERP_USER_ID 为费控用户编码，允许 AF000855 等字符串。
+      X_HEADER_REC.ERP_USER_ID              := TRIM(JSON_EXT.GET_STRING(P_JSON_DATA, 'ERP_USER_ID'));
       X_HEADER_REC.OPP_ACCOUNT_NAME         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_NAME');
       X_HEADER_REC.OPP_ACCOUNT_BANK         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_BANK');
       -- 1.7 对方银行账号和支行编码有效时，按银行账户主数据回填 EBS 银行/支行 PARTY_ID。
@@ -2075,9 +2077,10 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     V1.1      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_INVOICE_HEADER(P_JSON_DATA  IN JSON,
-                                         X_HEADER_REC IN OUT CUX_CHECKS_REQUEST_H%ROWTYPE) IS
+                                          X_HEADER_REC IN OUT CUX_CHECKS_REQUEST_H%ROWTYPE) IS
    BEGIN
       LOG_MSG('开始解析预付款发票头数据', 'PARSE_PREPAY_INVOICE_HEADER');
 
@@ -2176,7 +2179,8 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.OPP_ACCOUNT_CODE      := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_CODE');
       X_HEADER_REC.ERP_BANK_PARTY_ID     := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_BANK_PARTY_ID');
       X_HEADER_REC.ERP_BRANCH_PARTY_ID   := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_BRANCH_PARTY_ID');
-      X_HEADER_REC.ERP_USER_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'ERP_USER_ID');
+      -- 1.4 ERP_USER_ID 为费控用户编码，允许 AF000855 等字符串。
+      X_HEADER_REC.ERP_USER_ID           := TRIM(JSON_EXT.GET_STRING(P_JSON_DATA, 'ERP_USER_ID'));
       X_HEADER_REC.OPP_ACCOUNT_NAME      := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_NAME');
       X_HEADER_REC.OPP_ACCOUNT_BANK      := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_BANK');
       /**
