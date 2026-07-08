@@ -236,6 +236,7 @@ SELECT *
 
 -- ==================== 7. GET_VENDOR_INFO ====================
 -- 说明: 供应商主信息，对齐 CUR_VENDOR_MAIN。
+-- 供应商银行增量按付款工具链路判断，包含失效变更以触发覆盖同步。
 -- 参数条件: I_OPERATE_DATE = DATE '1990-01-01', I_VENDOR_NUMBER_STR IS NULL
 WITH CONTACT_INFO AS
  (SELECT OBJECT_ID PARTY_ID,
@@ -354,8 +355,6 @@ SELECT *
                   WHERE EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
                     AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
                     AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-                    AND NVL(TRUNC(PIU.END_DATE), SYSDATE + 1) >= TRUNC(SYSDATE)
-                    AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE
                     AND (EPA.LAST_UPDATE_DATE > DATE '1990-01-01' OR
                         PIU.LAST_UPDATE_DATE > DATE '1990-01-01' OR
                         IEBA.LAST_UPDATE_DATE > DATE '1990-01-01')))
@@ -365,6 +364,7 @@ SELECT *
 
 -- ==================== 8. GET_VENDOR_INFO - BANK ACCOUNTS ====================
 -- 说明: 供应商银行信息明细，对齐 CUR_VENDOR_BANK；实际接口中嵌套在 GET_VENDOR_INFO 返回。
+-- 供应商银行范围不过滤失效，状态按付款工具、付款对象和银行账户失效时间判断。
 -- 参数条件: VENDOR_SCOPE 使用 CUR_VENDOR_MAIN 同口径。
 WITH VENDOR_SCOPE AS
  (SELECT ASS.VENDOR_ID,
@@ -404,8 +404,6 @@ WITH VENDOR_SCOPE AS
             WHERE EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
               AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
               AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-              AND NVL(TRUNC(PIU.END_DATE), SYSDATE + 1) >= TRUNC(SYSDATE)
-              AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE
               AND (EPA.LAST_UPDATE_DATE > DATE '1990-01-01' OR
                   PIU.LAST_UPDATE_DATE > DATE '1990-01-01' OR
                   IEBA.LAST_UPDATE_DATE > DATE '1990-01-01')))
@@ -424,11 +422,12 @@ SELECT *
                    NULL
                END BANK_OPERATOR_NUMBER,
                CASE
-                  WHEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE)) <= TRUNC(SYSDATE) AND
-                       NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE) THEN
-                   1001
-                  ELSE
+                  WHEN (PIU.END_DATE IS NOT NULL AND PIU.END_DATE <= SYSDATE) OR
+                       (EPA.INACTIVE_DATE IS NOT NULL AND EPA.INACTIVE_DATE <= SYSDATE) OR
+                       (IEBA.END_DATE IS NOT NULL AND IEBA.END_DATE <= SYSDATE) THEN
                    1002
+                  ELSE
+                   1001
                END STATUS,
                NULL CUSTOM_FORM_VALUES,
                NVL(IEBA.DESCRIPTION, IEB.DESCRIPTION) REMARK,
@@ -457,8 +456,6 @@ SELECT *
             ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
          WHERE PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
            AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-           AND NVL(TRUNC(PIU.END_DATE), SYSDATE + 1) >= TRUNC(SYSDATE)
-           AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE
          ORDER BY ACCOUNT_ID)
  WHERE ROWNUM <= 20;
 
