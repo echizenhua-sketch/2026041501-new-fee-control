@@ -384,7 +384,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
    FUNCTION GET_PREPAY_APPLY_LOCK_REQUEST_ID RETURN NUMBER;
 
-   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2) RETURN NUMBER;
+   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2,
+                        X_ERROR_MSG OUT NOCOPY VARCHAR2) RETURN NUMBER;
 
    PROCEDURE FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
                                       X_MSG_DATA      OUT NOCOPY VARCHAR2,
@@ -532,20 +533,26 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Created     :   2026-07-02
      Purpose     :   根据费控用户编码获取 EBS 用户 ID
      Parameters  :
-                  in     P_USER_CODE -- 费控应付发票头 GROUP_ID
-     Return      :   FND_USER.USER_ID，未匹配人员或用户时返回 NULL
+                  in     P_USER_CODE -- 费控用户编码
+                  out    X_ERROR_MSG -- 未匹配或多匹配时的错误原因
+     Return      :   FND_USER.USER_ID，未唯一匹配当前有效用户时返回 NULL
      Description :   按 PER_ALL_PEOPLE_F.ATTRIBUTE2 定位人员，再按
-                     FND_USER.EMPLOYEE_ID 获取用户 ID，供 AP 接口
-                     CREATED_BY 字段使用。
+                     FND_USER.EMPLOYEE_ID 获取当前有效用户 ID，供 AP
+                     接口 CREATED_BY 字段使用。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-07-02   echizen_hua       Creation
    ===============================================================*/
-   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2) RETURN NUMBER IS
+   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2,
+                        X_ERROR_MSG OUT NOCOPY VARCHAR2) RETURN NUMBER IS
       L_EMPLOYEE_ID NUMBER;
       L_USER_ID     NUMBER;
+      L_USER_COUNT  NUMBER;
+      L_USER_LIST   VARCHAR2(1000);
    BEGIN
+      X_ERROR_MSG := NULL;
+
       -- 1. 按费控用户编码查找当前有效人员，未匹配时返回 NULL。
       BEGIN
          SELECT PPF.PERSON_ID
@@ -555,22 +562,56 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
             AND SYSDATE BETWEEN NVL(PPF.EFFECTIVE_START_DATE, SYSDATE - 1) AND
                 NVL(PPF.EFFECTIVE_END_DATE, SYSDATE + 1);
       EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            X_ERROR_MSG := '费控用户编码未匹配当前有效人员，USER_CODE=' || P_USER_CODE;
+            RETURN NULL;
+         WHEN TOO_MANY_ROWS THEN
+            X_ERROR_MSG := '费控用户编码匹配多个当前有效人员，USER_CODE=' || P_USER_CODE;
+            RETURN NULL;
          WHEN OTHERS THEN
+            X_ERROR_MSG := '费控用户编码匹配人员异常，USER_CODE=' || P_USER_CODE ||
+                           '，错误：' || SQLCODE || SQLERRM;
             RETURN NULL;
       END;
 
-      -- 2. 按人员 ID 获取 EBS 用户 ID，作为 AP 接口 CREATED_BY。
+      -- 2. 按人员 ID 只获取当前有效 EBS 用户，避免历史失效用户造成多匹配。
       IF L_EMPLOYEE_ID IS NOT NULL THEN
-         BEGIN
+         SELECT COUNT(*), SUBSTR(LISTAGG(FU.USER_NAME, ',') WITHIN GROUP(ORDER BY FU.USER_NAME), 1, 1000)
+           INTO L_USER_COUNT, L_USER_LIST
+           FROM FND_USER FU
+          WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID
+            AND SYSDATE BETWEEN NVL(FU.START_DATE, SYSDATE - 1) AND
+                NVL(FU.END_DATE, SYSDATE + 1);
+
+         IF L_USER_COUNT = 1 THEN
             SELECT FU.USER_ID
               INTO L_USER_ID
               FROM FND_USER FU
-             WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID;
+             WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID
+               AND SYSDATE BETWEEN NVL(FU.START_DATE, SYSDATE - 1) AND
+                   NVL(FU.END_DATE, SYSDATE + 1);
             RETURN L_USER_ID;
-         EXCEPTION
-            WHEN OTHERS THEN
-               RETURN NULL;
-         END;
+         ELSIF L_USER_COUNT > 1 THEN
+            X_ERROR_MSG := '费控用户编码匹配多个当前有效 EBS 用户，USER_CODE=' ||
+                           P_USER_CODE || '，PERSON_ID=' || L_EMPLOYEE_ID ||
+                           '，USER_NAME=' || L_USER_LIST;
+            RETURN NULL;
+         ELSE
+            SELECT COUNT(*), SUBSTR(LISTAGG(FU.USER_NAME, ',') WITHIN GROUP(ORDER BY FU.USER_NAME), 1, 1000)
+              INTO L_USER_COUNT, L_USER_LIST
+              FROM FND_USER FU
+             WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID;
+
+            IF L_USER_COUNT > 1 THEN
+               X_ERROR_MSG := '费控用户编码匹配多个 EBS 用户但没有当前有效用户，USER_CODE=' ||
+                              P_USER_CODE || '，PERSON_ID=' || L_EMPLOYEE_ID ||
+                              '，USER_NAME=' || L_USER_LIST;
+            ELSE
+               X_ERROR_MSG := '费控用户编码未匹配当前有效 EBS 用户，USER_CODE=' ||
+                              P_USER_CODE || '，PERSON_ID=' || L_EMPLOYEE_ID;
+            END IF;
+            RETURN NULL;
+         END IF;
       END IF;
    END GET_USER_ID;
 
@@ -1968,6 +2009,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_VENDOR_ID             NUMBER;
       L_VENDOR_SITE_ID        NUMBER;
       L_PREPAY_CREATED_BY     NUMBER;          -- AP 接口 CREATED_BY，按预付款头 ERP_USER_ID 解析
+      L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
       ERROR1_EXP EXCEPTION;
 
       -- CUX_CHECKS_REQUEST_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -2214,12 +2256,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          V_INVOICE_NUMBER  := R_PREPAY_H.EMS_CHECK_NUM;
          V_PAYMENT_METHOD_CODE := NULL;
          V_DOC_CATEGORY_CODE   := NULL;
-         L_PREPAY_CREATED_BY := GET_USER_ID(R_PREPAY_H.ERP_USER_ID);
+         L_PREPAY_CREATED_BY := GET_USER_ID(R_PREPAY_H.ERP_USER_ID,
+                                            L_USER_ERROR_MSG);
          IF L_PREPAY_CREATED_BY IS NULL THEN
             V_RETCODE    := G_STATUS_ERROR;
             V_ERROR_CODE := '1025';
-            V_ERROR_MSG  := '费控用户编码未匹配有效 EBS 用户，ERP_USER_ID=' ||
-                            R_PREPAY_H.ERP_USER_ID || '，请检查人员是否维护 FND_USER';
+            V_ERROR_MSG  := NVL(L_USER_ERROR_MSG,
+                                '费控用户编码未匹配当前有效 EBS 用户，ERP_USER_ID=' ||
+                                R_PREPAY_H.ERP_USER_ID || '，请检查人员是否维护 FND_USER');
             RAISE ERROR1_EXP;
          END IF;
 
@@ -3288,6 +3332,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       L_RCV_MATCH_STATUS      VARCHAR2(1);     -- PO 接收数量预占方法返回状态
       L_RCV_MATCH_MSG         VARCHAR2(2000);  -- PO 接收数量预占方法返回消息
       L_CREATED_BY            NUMBER;          -- AP 接口 CREATED_BY，按 HEC 头 GROUP_ID 解析
+      L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
       ERROR1_EXP EXCEPTION;
 
       -- CUX_REIMB_INVOICE_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -3648,12 +3693,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          V_AP_INVOICE_ID  := NULL;
          L_VALIDATE_WARNING_MSG := NULL;
          L_POST_PROCESS_MSG := NULL;
-         L_CREATED_BY := GET_USER_ID(R_INVOICES_H.GROUP_ID);
+         L_CREATED_BY := GET_USER_ID(R_INVOICES_H.GROUP_ID,
+                                     L_USER_ERROR_MSG);
          IF L_CREATED_BY IS NULL THEN
             V_RETCODE    := G_STATUS_ERROR;
             V_ERROR_CODE := '1025';
-            V_ERROR_MSG  := '费控用户编码未匹配有效 EBS 用户，GROUP_ID=' ||
-                            R_INVOICES_H.GROUP_ID || '，请检查人员是否维护 FND_USER';
+            V_ERROR_MSG  := NVL(L_USER_ERROR_MSG,
+                                '费控用户编码未匹配当前有效 EBS 用户，GROUP_ID=' ||
+                                R_INVOICES_H.GROUP_ID || '，请检查人员是否维护 FND_USER');
             RAISE ERROR1_EXP;
          END IF;
 
