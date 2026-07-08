@@ -4930,10 +4930,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                 X_RETURN_STATUS => X_RETURN_STATUS,
                                 X_MSG_DATA      => X_RETURN_MSG);
          IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-            V_RETCODE    := G_STATUS_ERROR;
-            V_ERROR_CODE := '1029';
-            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 250);
-            RAISE ERROR1_EXP;
+            -- 15.1 AP 发票已创建成功后，批控制清理失败只记录后置提示，不阻断 AP 验证和付款计划创建。
+            APPEND_POST_PROCESS_MSG('AP批控制清空失败，继续执行发票验证和付款计划处理，错误：' ||
+                                    NVL(X_RETURN_MSG, '未知错误'));
+            X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+            X_RETURN_MSG    := NULL;
          END IF;
 
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始验证发票', P_PACKAGE_NAME => G_PKG_NAME);
