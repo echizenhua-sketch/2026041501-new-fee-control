@@ -2010,6 +2010,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
+     V1.2      2026-07-08   echizen_hua       预付款支行编码回填增加去重
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                           X_HEADER_REC IN OUT CUX_CHECKS_REQUEST_H%ROWTYPE) IS
@@ -2123,6 +2124,7 @@ END CUX_DOC_HEC_PCK;
        * @Date 2026-05-28
        **/
       -- 1.3 ERP_BANK_PARTY_ID/ERP_BRANCH_PARTY_ID 任一为空且支行编码非空时，按 BRANCH_NUMBER 反查 EBS 标准银行视图；
+      --     同一支行编码可能存在重复视图行，先按银行/分行 PARTY_ID 去重再回填。
       --     查不到或多条命中时保留原值为空，交由后续业务自行判断处理。
       IF (X_HEADER_REC.ERP_BANK_PARTY_ID IS NULL OR X_HEADER_REC.ERP_BRANCH_PARTY_ID IS NULL)
          AND X_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
@@ -2132,9 +2134,11 @@ END CUX_DOC_HEC_PCK;
          BEGIN
             SELECT CBB.BANK_PARTY_ID, CBB.BRANCH_PARTY_ID
               INTO X_HEADER_REC.ERP_BANK_PARTY_ID, X_HEADER_REC.ERP_BRANCH_PARTY_ID
-              FROM APPS.CE_BANK_BRANCHES_V CBB
-             WHERE CBB.BRANCH_NUMBER = X_HEADER_REC.OPP_ACCOUNT_BANK
-               AND (CBB.END_DATE IS NULL OR CBB.END_DATE >= TRUNC(SYSDATE));
+              FROM (SELECT DISTINCT CBB.BANK_PARTY_ID,
+                                    CBB.BRANCH_PARTY_ID
+                      FROM APPS.CE_BANK_BRANCHES_V CBB
+                     WHERE CBB.BRANCH_NUMBER = X_HEADER_REC.OPP_ACCOUNT_BANK
+                       AND (CBB.END_DATE IS NULL OR CBB.END_DATE >= TRUNC(SYSDATE))) CBB;
 
             LOG_MSG('按支行编码回填成功，OPP_ACCOUNT_BANK=' ||
                     X_HEADER_REC.OPP_ACCOUNT_BANK || ', ERP_BANK_PARTY_ID=' ||
