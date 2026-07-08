@@ -804,6 +804,7 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-06-12   echizen_hua       Creation
      V1.1      2026-06-12   echizen_hua       VENDOR_NUM 必填及有效性校验
      V1.2      2026-06-27   echizen_hua       员工场景同步校验员工编号 VENDOR_NUM
+     V1.3      2026-07-08   echizen_hua       银行分行按支行编码校验，不依赖银行账号主数据
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_MESG IN OUT VARCHAR2) IS
@@ -817,7 +818,6 @@ END CUX_DOC_HEC_PCK;
       L_BANK_COUNT          NUMBER := 0;
       L_BRANCH_COUNT        NUMBER := 0;
       L_BRANCH_NUMBER_COUNT NUMBER := 0;
-      L_BANK_ACCOUNT_COUNT  NUMBER := 0;
       L_BANK_MATCH_COUNT    NUMBER := 0;
    BEGIN
       LOG_MSG('开始校验应付发票头业务主数据，INVOICE_INTERFACE_ID=' ||
@@ -972,73 +972,17 @@ END CUX_DOC_HEC_PCK;
          END IF;
       END IF;
 
-      -- 7. 非员工供应商按 GET_VENDOR_INFO 的银行账户口径，校验对方银行账号和支行编码组合有效。
-      IF NOT L_IS_EMPLOYEE_VENDOR
-         AND P_HEADER_REC.OPP_ACCOUNT_CODE IS NOT NULL
-         AND P_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
-         IF L_VENDOR_COUNT = 1 THEN
-            SELECT COUNT(1)
-              INTO L_BANK_ACCOUNT_COUNT
-              FROM AP_SUPPLIERS ASS
-              JOIN IBY.IBY_ACCOUNT_OWNERS IAO
-                ON IAO.ACCOUNT_OWNER_PARTY_ID = ASS.PARTY_ID
-              JOIN IBY.IBY_EXT_BANK_ACCOUNTS IEBA
-                ON IEBA.EXT_BANK_ACCOUNT_ID = IAO.EXT_BANK_ACCOUNT_ID
-              LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
-                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-             WHERE ASS.VENDOR_ID = L_VENDOR_ID
-               AND NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
-                   P_HEADER_REC.OPP_ACCOUNT_CODE
-               AND (TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK OR
-                   IEB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK)
-               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
-                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE))
-               AND EXISTS
-             (SELECT 1
-                      FROM IBY.IBY_PMT_INSTR_USES_ALL PIU
-                      JOIN IBY.IBY_EXTERNAL_PAYEES_ALL EPA
-                        ON EPA.EXT_PAYEE_ID = PIU.EXT_PMT_PARTY_ID
-                     WHERE PIU.INSTRUMENT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-                       AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
-                       AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-                       AND NVL(PIU.END_DATE, SYSDATE + 1) > SYSDATE
-                       AND EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
-                       AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE);
-         ELSE
-            SELECT COUNT(1)
-              INTO L_BANK_ACCOUNT_COUNT
-              FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
-              LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
-                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-             WHERE NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
-                   P_HEADER_REC.OPP_ACCOUNT_CODE
-               AND (TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK OR
-                   IEB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK)
-               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
-                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE));
-         END IF;
-
-         IF L_BANK_ACCOUNT_COUNT = 0 THEN
-            APPEND_RETURN_MSG('对方银行账号和支行编码不匹配或已失效，OPP_ACCOUNT_CODE=' ||
-                              P_HEADER_REC.OPP_ACCOUNT_CODE ||
-                              '，OPP_ACCOUNT_BANK=' ||
-                              P_HEADER_REC.OPP_ACCOUNT_BANK || ';',
-                              X_RETURN_MESG);
-         END IF;
-      END IF;
-
-      -- 8. 支行编码同时兼容 IBY_EXT_BANK_ACCOUNTS.BRANCH_ID 和 GET_VENDOR_INFO 输出的 BRANCH_NUMBER。
+      -- 7. 银行账号在 EBS 银行账户主数据中不一定存在，接收侧仅按支行编码校验有效分行。
       IF NOT L_IS_EMPLOYEE_VENDOR
          AND P_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
-         SELECT COUNT(1)
+         SELECT COUNT(DISTINCT CBB.BANK_PARTY_ID || ':' || CBB.BRANCH_PARTY_ID)
            INTO L_BRANCH_NUMBER_COUNT
-           FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
-           LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
-             ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-          WHERE (TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK OR
-                IEB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK)
-            AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
-                                   AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE));
+           FROM CE_BANK_BRANCHES_V CBB
+          WHERE CBB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK
+            AND (CBB.BANK_END_DATE IS NULL OR
+                TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
+            AND (CBB.END_DATE IS NULL OR
+                TRUNC(CBB.END_DATE) > TRUNC(SYSDATE));
 
          IF L_BRANCH_NUMBER_COUNT = 0 THEN
             APPEND_RETURN_MSG('对方开户行【OPP_ACCOUNT_BANK=' ||
@@ -1048,7 +992,7 @@ END CUX_DOC_HEC_PCK;
          END IF;
       END IF;
 
-      -- 9. 如传入 ERP 银行/分行 Party ID，继续校验其与对方支行编码归属同一 CE 有效支行。
+      -- 8. 如传入 ERP 银行/分行 Party ID，继续校验其与对方支行编码归属同一 CE 有效支行。
       IF NOT L_IS_EMPLOYEE_VENDOR
          AND P_HEADER_REC.ERP_BANK_PARTY_ID IS NOT NULL
          AND P_HEADER_REC.ERP_BRANCH_PARTY_ID IS NOT NULL
@@ -1061,15 +1005,7 @@ END CUX_DOC_HEC_PCK;
            FROM CE_BANK_BRANCHES_V CBB
           WHERE CBB.BANK_PARTY_ID = P_HEADER_REC.ERP_BANK_PARTY_ID
             AND CBB.BRANCH_PARTY_ID = P_HEADER_REC.ERP_BRANCH_PARTY_ID
-            AND (CBB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK OR EXISTS
-                 (SELECT 1
-                    FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
-                   WHERE TO_CHAR(IEBA.BRANCH_ID) = P_HEADER_REC.OPP_ACCOUNT_BANK
-                     AND EXISTS
-                   (SELECT 1
-                            FROM APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
-                           WHERE IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-                             AND IEB.BRANCH_NUMBER = CBB.BRANCH_NUMBER)))
+            AND CBB.BRANCH_NUMBER = P_HEADER_REC.OPP_ACCOUNT_BANK
             AND (CBB.BANK_END_DATE IS NULL OR
                 TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
             AND (CBB.END_DATE IS NULL OR
@@ -1574,6 +1510,7 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-05-12   echizen_hua       增加接收起止日期解析
      V1.2      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
+     V1.3      2026-07-08   echizen_hua       ERP 银行/分行 PARTY_ID 改为按支行编码回填
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                          X_HEADER_REC IN OUT CUX_REIMB_INVOICE_H%ROWTYPE) IS
@@ -1747,11 +1684,9 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.ERP_USER_ID              := TRIM(JSON_EXT.GET_STRING(P_JSON_DATA, 'ERP_USER_ID'));
       X_HEADER_REC.OPP_ACCOUNT_NAME         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_NAME');
       X_HEADER_REC.OPP_ACCOUNT_BANK         := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_ACCOUNT_BANK');
-      -- 1.7 对方银行账号和支行编码有效时，按银行账户主数据回填 EBS 银行/支行 PARTY_ID。
-      IF X_HEADER_REC.OPP_ACCOUNT_CODE IS NOT NULL
-         AND X_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
-         LOG_MSG('开始按对方账号和支行编码回写 ERP 银行/支行 PARTY_ID，OPP_ACCOUNT_CODE=' ||
-                 X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+      -- 1.7 银行账号在 EBS 银行账户主数据中不一定存在，仅按支行编码去重后回填 EBS 银行/支行 PARTY_ID。
+      IF X_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
+         LOG_MSG('开始按支行编码回写 ERP 银行/支行 PARTY_ID，OPP_ACCOUNT_BANK=' ||
                  X_HEADER_REC.OPP_ACCOUNT_BANK,
                  'PARSE_REIMB_INVOICE_HEADER');
          BEGIN
@@ -1759,37 +1694,27 @@ END CUX_DOC_HEC_PCK;
                    CBB.BRANCH_PARTY_ID
               INTO X_HEADER_REC.ERP_BANK_PARTY_ID,
                    X_HEADER_REC.ERP_BRANCH_PARTY_ID
-              FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
-              JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
-                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-              JOIN APPS.CE_BANK_BRANCHES_V CBB
-                ON CBB.BRANCH_NUMBER = IEB.BRANCH_NUMBER
-               AND (CBB.BANK_END_DATE IS NULL OR
-                   TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
-               AND (CBB.END_DATE IS NULL OR
-                   TRUNC(CBB.END_DATE) > TRUNC(SYSDATE))
-             WHERE NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
-                   X_HEADER_REC.OPP_ACCOUNT_CODE
-               AND (TO_CHAR(IEBA.BRANCH_ID) = X_HEADER_REC.OPP_ACCOUNT_BANK OR
-                   IEB.BRANCH_NUMBER = X_HEADER_REC.OPP_ACCOUNT_BANK)
-               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
-                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE));
+              FROM (SELECT DISTINCT CBB.BANK_PARTY_ID,
+                                    CBB.BRANCH_PARTY_ID
+                      FROM APPS.CE_BANK_BRANCHES_V CBB
+                     WHERE CBB.BRANCH_NUMBER = X_HEADER_REC.OPP_ACCOUNT_BANK
+                       AND (CBB.BANK_END_DATE IS NULL OR
+                           TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
+                       AND (CBB.END_DATE IS NULL OR
+                           TRUNC(CBB.END_DATE) > TRUNC(SYSDATE))) CBB;
 
-            LOG_MSG('按对方账号和支行编码回填 PARTY_ID 成功，OPP_ACCOUNT_CODE=' ||
-                    X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+            LOG_MSG('按支行编码回填 PARTY_ID 成功，OPP_ACCOUNT_BANK=' ||
                     X_HEADER_REC.OPP_ACCOUNT_BANK || ', ERP_BANK_PARTY_ID=' ||
                     X_HEADER_REC.ERP_BANK_PARTY_ID || ', ERP_BRANCH_PARTY_ID=' ||
                     X_HEADER_REC.ERP_BRANCH_PARTY_ID,
                     'PARSE_REIMB_INVOICE_HEADER');
          EXCEPTION
             WHEN NO_DATA_FOUND THEN
-               LOG_MSG('按对方账号和支行编码未找到有效银行/支行，保留 PARTY_ID 原值，OPP_ACCOUNT_CODE=' ||
-                       X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+               LOG_MSG('按支行编码未找到有效银行/支行，保留 PARTY_ID 原值，OPP_ACCOUNT_BANK=' ||
                        X_HEADER_REC.OPP_ACCOUNT_BANK,
                        'PARSE_REIMB_INVOICE_HEADER');
             WHEN TOO_MANY_ROWS THEN
-               LOG_MSG('按对方账号和支行编码找到多个有效银行/支行，保留 PARTY_ID 原值，OPP_ACCOUNT_CODE=' ||
-                       X_HEADER_REC.OPP_ACCOUNT_CODE || ', OPP_ACCOUNT_BANK=' ||
+               LOG_MSG('按支行编码找到多个有效银行/支行，保留 PARTY_ID 原值，OPP_ACCOUNT_BANK=' ||
                        X_HEADER_REC.OPP_ACCOUNT_BANK,
                        'PARSE_REIMB_INVOICE_HEADER');
          END;
