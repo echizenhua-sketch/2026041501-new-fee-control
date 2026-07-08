@@ -156,7 +156,7 @@ SELECT VENDOR_NUMBER,
 
 PROMPT ============================================================
 PROMPT Unsafe target rows: same bank account object is used by kept/other payment uses
-PROMPT These rows stop execution because updating IEBA would affect non-target rows.
+PROMPT These rows are skipped because updating IEBA would affect non-target rows.
 PROMPT ============================================================
 
 WITH BASE AS
@@ -249,6 +249,7 @@ DECLARE
    L_DUP_GROUPS       NUMBER := 0;
    L_TARGET_ROWS      NUMBER := 0;
    L_UNSAFE_ROWS      NUMBER := 0;
+   L_SAFE_ROWS        NUMBER := 0;
    L_TOO_LONG_ROWS    NUMBER := 0;
    L_BACKUP_ROWS      NUMBER := 0;
    L_PIU_UPDATED_ROWS NUMBER := 0;
@@ -335,14 +336,23 @@ BEGIN
                 AND NOT EXISTS
               (SELECT 1
                        FROM TARGET_ROWS TX
-                      WHERE TX.PIU_ID = PIU2.INSTRUMENT_PAYMENT_USE_ID)))
+                      WHERE TX.PIU_ID = PIU2.INSTRUMENT_PAYMENT_USE_ID))),
+   SAFE_TARGET_ROWS AS
+    (SELECT T.*
+       FROM TARGET_ROWS T
+      WHERE NOT EXISTS
+      (SELECT 1
+               FROM UNSAFE_TARGET_ROWS U
+              WHERE U.PIU_ID = T.PIU_ID))
    SELECT (SELECT COUNT(1) FROM DUP_GROUPS),
           (SELECT COUNT(1) FROM TARGET_ROWS),
           (SELECT COUNT(1) FROM UNSAFE_TARGET_ROWS),
-          (SELECT COUNT(1) FROM TARGET_ROWS WHERE LENGTH(NEW_BANK_ACCOUNT) > 100)
+          (SELECT COUNT(1) FROM SAFE_TARGET_ROWS),
+          (SELECT COUNT(1) FROM SAFE_TARGET_ROWS WHERE LENGTH(NEW_BANK_ACCOUNT) > 100)
      INTO L_DUP_GROUPS,
           L_TARGET_ROWS,
           L_UNSAFE_ROWS,
+          L_SAFE_ROWS,
           L_TOO_LONG_ROWS
      FROM DUAL;
 
@@ -351,9 +361,10 @@ BEGIN
    DBMS_OUTPUT.PUT_LINE('DUPLICATE_GROUPS=' || L_DUP_GROUPS);
    DBMS_OUTPUT.PUT_LINE('TARGET_ROWS=' || L_TARGET_ROWS);
    DBMS_OUTPUT.PUT_LINE('UNSAFE_SHARED_ACCOUNT_ROWS=' || L_UNSAFE_ROWS);
+   DBMS_OUTPUT.PUT_LINE('SAFE_TARGET_ROWS=' || L_SAFE_ROWS);
    DBMS_OUTPUT.PUT_LINE('TOO_LONG_NEW_ACCOUNT_ROWS=' || L_TOO_LONG_ROWS);
 
-   IF L_TARGET_ROWS = 0 THEN
+   IF L_SAFE_ROWS = 0 THEN
       DBMS_OUTPUT.PUT_LINE('No rows need to be updated.');
       RETURN;
    END IF;
@@ -361,11 +372,6 @@ BEGIN
    IF L_TOO_LONG_ROWS > 0 THEN
       RAISE_APPLICATION_ERROR(-20002,
                               'New bank account exceeds 100 chars. Please resolve preview rows first.');
-   END IF;
-
-   IF L_UNSAFE_ROWS > 0 THEN
-      RAISE_APPLICATION_ERROR(-20003,
-                              'Some target bank account objects are used by kept/other payment uses. Stop to avoid cross-row impact.');
    END IF;
 
    IF UPPER('&&P_EXECUTE_DML') <> 'Y' THEN
@@ -539,7 +545,33 @@ BEGIN
                   ELSE
                    B.BANK_ACCOUNT || '-1'
                END NEW_BANK_ACCOUNT
-          FROM BASE B)
+          FROM BASE B),
+      TARGET_ROWS AS
+       (SELECT *
+          FROM RANKED
+         WHERE DUP_COUNT > 1
+           AND DUP_RN > 1
+           AND NOT (OLD_STATUS = 1002 AND SUBSTR(BANK_ACCOUNT, -2) = '-1')),
+      UNSAFE_TARGET_ROWS AS
+       (SELECT T.*
+          FROM TARGET_ROWS T
+         WHERE EXISTS
+         (SELECT 1
+                  FROM IBY_PMT_INSTR_USES_ALL PIU2
+                 WHERE PIU2.INSTRUMENT_ID = T.ACCOUNT_ID
+                   AND PIU2.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                   AND PIU2.PAYMENT_FLOW = 'DISBURSEMENTS'
+                   AND NOT EXISTS
+                 (SELECT 1
+                          FROM TARGET_ROWS TX
+                         WHERE TX.PIU_ID = PIU2.INSTRUMENT_PAYMENT_USE_ID))),
+      SAFE_TARGET_ROWS AS
+       (SELECT T.*
+          FROM TARGET_ROWS T
+         WHERE NOT EXISTS
+         (SELECT 1
+                  FROM UNSAFE_TARGET_ROWS U
+                 WHERE U.PIU_ID = T.PIU_ID))
       SELECT L_BACKUP_ID_START + ROW_NUMBER() OVER(ORDER BY VENDOR_NUMBER, BANK_ACCOUNT, BRANCH_ACCOUNT, DUP_RN, PIU_ID),
              L_BATCH_ID,
              SYSDATE,
@@ -575,10 +607,7 @@ BEGIN
              L_USER_ID,
              SYSDATE,
              L_USER_ID
-        FROM RANKED
-       WHERE DUP_COUNT > 1
-         AND DUP_RN > 1
-         AND NOT (OLD_STATUS = 1002 AND SUBSTR(BANK_ACCOUNT, -2) = '-1');
+       FROM SAFE_TARGET_ROWS;
 
    L_BACKUP_ROWS := SQL%ROWCOUNT;
 
