@@ -9634,10 +9634,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                             '0'
                         END ORDER_TYPE,
                         TO_CHAR(TRUNC(MAX(AC.CHECK_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
-                        DECODE(AI.INVOICE_TYPE_LOOKUP_CODE,
-                               'PREPAYMENT',
-                               'PREPAYMENT',
-                               'NOPREPAYMENT') DOC_TYPE
+                        CASE
+                           WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
+                                NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
+                            'PREPAYMENT'
+                           ELSE
+                            'NOPREPAYMENT'
+                        END DOC_TYPE
                    FROM AP_INVOICES_ALL          AI,
                         AP_PAYMENT_SCHEDULES_ALL APS,
                         AP_INVOICE_PAYMENTS_ALL  AIP,
@@ -9676,10 +9679,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                '0'
                            END,
                            AI.INVOICE_DATE,
-                           DECODE(AI.INVOICE_TYPE_LOOKUP_CODE,
-                               'PREPAYMENT',
-                               'PREPAYMENT',
-                               'NOPREPAYMENT')
+                           CASE
+                              WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
+                                   NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
+                               'PREPAYMENT'
+                              ELSE
+                               'NOPREPAYMENT'
+                           END
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
                   ORDER BY MAX(AC.CHECK_DATE) DESC)
           WHERE ROWNUM <= 5;
