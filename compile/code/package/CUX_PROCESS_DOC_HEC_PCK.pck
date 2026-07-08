@@ -3960,15 +3960,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                RAISE ERROR1_EXP;
          END;
 
-         -- 7. 付款条件和付款方式优先使用 HEC 传入值；缺失时从供应商地点取默认付款条件。
+         -- 7. 付款条件和付款方式优先使用 HEC 传入值；缺失时先取供应商地点，地点为空再取供应商头默认付款条件。
          IF R_INVOICES_H.TERMS_ID IS NULL OR R_INVOICES_H.PAYMENT_METHOD_CODE IS NULL THEN
             BEGIN
-               SELECT PVSA.TERMS_ID
+               SELECT NVL(R_INVOICES_H.TERMS_ID, NVL(PVSA.TERMS_ID, PV.TERMS_ID))
                  INTO V_VENDOR_TERMS_ID
                  FROM PO_VENDOR_SITES_ALL PVSA
-                WHERE (PVSA.INACTIVE_DATE IS NULL OR TRUNC(PVSA.INACTIVE_DATE) > TRUNC(SYSDATE))
-                  AND PVSA.VENDOR_ID = L_VENDOR_ID
-                  AND PVSA.VENDOR_SITE_ID = L_VENDOR_SITE_ID;
+                 JOIN PO_VENDORS PV
+                   ON PV.VENDOR_ID = PVSA.VENDOR_ID
+                 WHERE (PVSA.INACTIVE_DATE IS NULL OR TRUNC(PVSA.INACTIVE_DATE) > TRUNC(SYSDATE))
+                   AND PVSA.VENDOR_ID = L_VENDOR_ID
+                   AND PVSA.VENDOR_SITE_ID = L_VENDOR_SITE_ID;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '供应商付款条件取值完成，VENDOR_ID=' || L_VENDOR_ID ||
+                           '，VENDOR_SITE_ID=' || L_VENDOR_SITE_ID ||
+                           '，TERMS_ID=' || V_VENDOR_TERMS_ID,
+                  P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
             EXCEPTION
                WHEN OTHERS THEN
                   V_RETCODE    := G_STATUS_ERROR;
