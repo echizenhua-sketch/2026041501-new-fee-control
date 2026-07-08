@@ -257,6 +257,7 @@
      V1.8      2026-07-03    echizen_hua      供应商银行按有效付款工具链路获取，避免缺少账户所有人关系时漏同步。
      V1.9      2026-07-03    echizen_hua      供应商编码数组兼容 vendorNumbers 入参。
      V1.10     2026-07-08    echizen_hua      供应商银行失效变更也触发供应商增量同步。
+     V1.11     2026-07-08    echizen_hua      供应商银行今日失效记录当天仍输出。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2436,11 +2437,11 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
           WHERE ASS.VENDOR_ID = I_VENDOR_ID
             AND ASS.PARTY_ID = I_PARTY_ID
-            -- 1.2 仅输出已分配给供应商付款用途的有效银行账户，过滤界面不可见的历史账户
+            -- 1.2 仅输出已分配给供应商付款用途的有效银行账户；当天失效记录次日再过滤
             AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
             AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-            AND NVL(TRUNC(PIU.END_DATE), SYSDATE + 1) >= TRUNC(SYSDATE)
-            AND NVL(EPA.INACTIVE_DATE, SYSDATE + 1) > SYSDATE
+            AND NVL(TRUNC(PIU.END_DATE), TRUNC(SYSDATE)) >= TRUNC(SYSDATE) - 1
+            AND NVL(TRUNC(EPA.INACTIVE_DATE), TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE)
            ORDER BY ACCOUNT_ID;
 
       -- 1 开始主流程
