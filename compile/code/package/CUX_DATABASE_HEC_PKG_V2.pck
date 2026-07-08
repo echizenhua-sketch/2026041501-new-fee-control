@@ -258,6 +258,7 @@
      V1.9      2026-07-03    echizen_hua      供应商编码数组兼容 vendorNumbers 入参。
      V1.10     2026-07-08    echizen_hua      供应商银行失效变更也触发供应商增量同步。
      V1.11     2026-07-08    echizen_hua      供应商银行今日失效记录当天仍输出。
+     V1.12     2026-07-08    echizen_hua      供应商银行范围不过滤失效，状态按失效时间判断。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2407,13 +2408,14 @@ END CUX_DATABASE_HEC_PKG_V2;
                             ELSE
                              NULL
                          END BANK_OPERATOR_NUMBER,
-                         CASE
-                            WHEN GET_ENABLED_FLAG(P_START_DATE => IEBA.START_DATE,
-                                                  P_END_DATE   => IEBA.END_DATE) = 'Y' THEN
-                             1001
-                            ELSE
-                             1002
-                         END STATUS,
+                          CASE
+                             WHEN (PIU.END_DATE IS NOT NULL AND PIU.END_DATE <= SYSDATE) OR
+                                  (EPA.INACTIVE_DATE IS NOT NULL AND EPA.INACTIVE_DATE <= SYSDATE) OR
+                                  (IEBA.END_DATE IS NOT NULL AND IEBA.END_DATE <= SYSDATE) THEN
+                              1002
+                             ELSE
+                              1001
+                          END STATUS,
                          NULL CUSTOM_FORM_VALUES,
                          NVL(IEBA.DESCRIPTION, IEB.DESCRIPTION) REMARK,
                          NULL BANK_ADDRESS,
@@ -2437,11 +2439,9 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
           WHERE ASS.VENDOR_ID = I_VENDOR_ID
             AND ASS.PARTY_ID = I_PARTY_ID
-            -- 1.2 仅输出已分配给供应商付款用途的有效银行账户；当天失效记录次日再过滤
+            -- 1.2 输出已分配给供应商付款用途的银行账户，失效状态由STATUS字段表达
             AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
             AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-            AND NVL(TRUNC(PIU.END_DATE), TRUNC(SYSDATE)) >= TRUNC(SYSDATE) - 1
-            AND NVL(TRUNC(EPA.INACTIVE_DATE), TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE)
            ORDER BY ACCOUNT_ID;
 
       -- 1 开始主流程
