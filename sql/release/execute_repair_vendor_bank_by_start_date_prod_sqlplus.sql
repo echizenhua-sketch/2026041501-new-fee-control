@@ -653,6 +653,8 @@ SELECT OBJECT_NAME, OBJECT_TYPE, STATUS
  WHERE OWNER = 'APPS'
    AND OBJECT_NAME = 'CUX_CODEX_REPAIR_VENDOR_BANK_SD';
 
+ALTER SESSION CLOSE DATABASE LINK TO_EBS_PROD_APPS;
+
 PROMPT ============================================================
 PROMPT Precheck repair rows, no DML
 PROMPT ============================================================
