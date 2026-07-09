@@ -290,6 +290,7 @@
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
      V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
+     V1.2      2026-07-09    echizen_hua      供应商地点失效日期兼容 PO_VENDOR_SITES_ALL。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2794,6 +2795,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-24    ECHIZEN          Creation
      V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
+     V1.2      2026-07-09    echizen_hua      供应商地点失效日期兼容 PO_VENDOR_SITES_ALL。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_SITE_INFO';
@@ -2816,9 +2818,9 @@ END CUX_DATABASE_HEC_PKG_V2;
                 HOU.SHORT_CODE ENTITY_CODE,
                 --APS.VENDOR_SITE_CODE ADDRESS,
                 APS.ADDRESS_LINE1 ADDRESS,
-                TO_CHAR(APS.INACTIVE_DATE, 'YYYY-MM-DD HH24:MI:SS') INACTIVE_DATE,
+                TO_CHAR(NVL(APS.INACTIVE_DATE, PVSA.INACTIVE_DATE), 'YYYY-MM-DD HH24:MI:SS') INACTIVE_DATE,
                 CASE
-                   WHEN NVL(APS.INACTIVE_DATE, SYSDATE + 1) >= SYSDATE THEN
+                   WHEN NVL(NVL(APS.INACTIVE_DATE, PVSA.INACTIVE_DATE), SYSDATE + 1) >= SYSDATE THEN
                     'true'
                    ELSE
                     'false'
@@ -2831,6 +2833,9 @@ END CUX_DATABASE_HEC_PKG_V2;
            FROM AP_SUPPLIERS APL
            JOIN AP_SUPPLIER_SITES_ALL APS
              ON APL.VENDOR_ID = APS.VENDOR_ID
+           JOIN PO_VENDOR_SITES_ALL PVSA
+             ON PVSA.VENDOR_ID = APL.VENDOR_ID
+            AND APS.VENDOR_SITE_ID = PVSA.VENDOR_SITE_ID
            JOIN HR_OPERATING_UNITS HOU
              ON APS.ORG_ID = HOU.ORGANIZATION_ID
            LEFT JOIN GL_CODE_COMBINATIONS_KFV GCC
