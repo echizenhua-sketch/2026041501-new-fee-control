@@ -1,7 +1,8 @@
-SET SERVEROUTPUT ON SIZE UNLIMITED;
+SET SERVEROUTPUT ON SIZE 1000000;
 SET TIMING ON;
 SET LINESIZE 320;
 SET PAGESIZE 1000;
+SET VERIFY OFF;
 WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK;
 
 PROMPT ============================================================
@@ -49,6 +50,58 @@ END;
 PROMPT ============================================================
 PROMPT Create PROD helper procedure
 PROMPT ============================================================
+
+DECLARE
+   L_TABLE_COUNT NUMBER := 0;
+BEGIN
+   -- 1.1 修复过程内有静态 SQL 读取备份表，必须先保证表存在再编译过程。
+   SELECT COUNT(1)
+     INTO L_TABLE_COUNT
+     FROM ALL_TABLES@TO_EBS_PROD_APPS
+    WHERE OWNER = 'CUX'
+      AND TABLE_NAME = 'CUX_HEC_VENDOR_BANK_REPAIR_BAK';
+
+   IF L_TABLE_COUNT = 0 THEN
+      DBMS_UTILITY.EXEC_DDL_STATEMENT@TO_EBS_PROD_APPS(q'[
+         CREATE TABLE CUX.CUX_HEC_VENDOR_BANK_REPAIR_BAK
+         (
+            REPAIR_ID                          NUMBER,
+            REPAIR_BATCH_ID                    NUMBER,
+            REPAIR_DATE                        DATE,
+            SOURCE_BACKUP_BATCH_ID             NUMBER,
+            SOURCE_BACKUP_ID                   NUMBER,
+            ISSUE_TYPE                         VARCHAR2(30),
+            ACTION_TYPE                        VARCHAR2(30),
+            VENDOR_NUMBER                      VARCHAR2(30),
+            VENDOR_NAME                        VARCHAR2(240),
+            VENDOR_ID                          NUMBER,
+            EXT_PAYEE_ID                       NUMBER,
+            PIU_ID                             NUMBER,
+            ACCOUNT_ID                         NUMBER,
+            BANK_ACCOUNT_KEY                   VARCHAR2(100),
+            BRANCH_ACCOUNT                     VARCHAR2(30),
+            CURRENT_PIU_END_DATE               DATE,
+            CURRENT_PIU_OBJECT_VERSION_NUMBER  NUMBER,
+            CURRENT_PIU_LAST_UPDATE_DATE       DATE,
+            CURRENT_BANK_ACCOUNT_NUM           VARCHAR2(100),
+            CURRENT_BANK_ACCOUNT_NUM_ELEC      VARCHAR2(100),
+            CURRENT_IEBA_OBJECT_VERSION_NUMBER NUMBER,
+            CURRENT_IEBA_LAST_UPDATE_DATE      DATE,
+            REPAIR_PIU_END_DATE                DATE,
+            REPAIR_BANK_ACCOUNT_NUM            VARCHAR2(100),
+            REPAIR_BANK_ACCOUNT_NUM_ELEC       VARCHAR2(100),
+            EXPECTED_RN                        NUMBER,
+            EXPECTED_KEEP_PIU_ID               NUMBER,
+            SCRIPT_KEEP_PIU_ID                 NUMBER,
+            CREATION_DATE                      DATE,
+            CREATED_BY                         NUMBER,
+            LAST_UPDATE_DATE                   DATE,
+            LAST_UPDATED_BY                    NUMBER
+         )
+      ]');
+   END IF;
+END;
+/
 
 BEGIN
    DBMS_UTILITY.EXEC_DDL_STATEMENT@TO_EBS_PROD_APPS(q'~
