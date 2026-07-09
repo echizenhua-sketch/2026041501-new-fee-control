@@ -642,7 +642,6 @@ BEGIN
       X_IEBA_UPDATED_ROWS := X_IEBA_UPDATED_ROWS + SQL%ROWCOUNT;
    END LOOP;
 
-   COMMIT;
 END;
 ~');
 END;
@@ -652,8 +651,6 @@ SELECT OBJECT_NAME, OBJECT_TYPE, STATUS
   FROM ALL_OBJECTS@TO_EBS_PROD_APPS
  WHERE OWNER = 'APPS'
    AND OBJECT_NAME = 'CUX_CODEX_REPAIR_VENDOR_BANK_SD';
-
-ALTER SESSION CLOSE DATABASE LINK TO_EBS_PROD_APPS;
 
 PROMPT ============================================================
 PROMPT Precheck repair rows, no DML
@@ -754,6 +751,8 @@ BEGIN
    DBMS_OUTPUT.PUT_LINE('IEBA_UPDATED_ROWS=' || L_IEBA_ROWS);
 END;
 /
+
+COMMIT;
 
 PROMPT ============================================================
 PROMPT Latest repair backup batch
