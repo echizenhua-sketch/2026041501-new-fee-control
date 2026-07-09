@@ -1511,6 +1511,7 @@ END CUX_DOC_HEC_PCK;
      V1.1      2026-05-12   echizen_hua       增加接收起止日期解析
      V1.2      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
      V1.3      2026-07-08   echizen_hua       ERP 银行/分行 PARTY_ID 改为按支行编码回填
+     V1.4      2026-07-09   echizen_hua       ATTRIBUTE2/3 为空时补齐银行/分行 PARTY_ID
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                          X_HEADER_REC IN OUT CUX_REIMB_INVOICE_H%ROWTYPE) IS
@@ -1742,6 +1743,9 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.ATTRIBUTE17              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE17');
       X_HEADER_REC.ATTRIBUTE18              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE18');
       X_HEADER_REC.ATTRIBUTE19              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE19');
+      -- 1.9 无论 PARTY_ID 来自支行编码反查还是调用方直传，ATTRIBUTE2/3 为空时统一按银行/分行 PARTY_ID 回填。
+      X_HEADER_REC.ATTRIBUTE2 := NVL(X_HEADER_REC.ATTRIBUTE2, TO_CHAR(X_HEADER_REC.ERP_BANK_PARTY_ID));
+      X_HEADER_REC.ATTRIBUTE3 := NVL(X_HEADER_REC.ATTRIBUTE3, TO_CHAR(X_HEADER_REC.ERP_BRANCH_PARTY_ID));
 
       X_HEADER_REC.CREATION_DATE     := SYSDATE;
       X_HEADER_REC.CREATED_BY        := GET_USER_ID;
