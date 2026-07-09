@@ -291,6 +291,7 @@
      V1.0      2026-04-24    ECHIZEN          Creation
      V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
      V1.2      2026-07-09    echizen_hua      供应商地点失效日期兼容 PO_VENDOR_SITES_ALL。
+     V1.3      2026-07-09    echizen_hua      PO_VENDOR_SITES_ALL 失效日期参与增量过滤。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2796,6 +2797,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.0      2026-04-24    ECHIZEN          Creation
      V1.1      2026-05-21    echizen_hua      供应商地点接口排除公司编码20的数据。
      V1.2      2026-07-09    echizen_hua      供应商地点失效日期兼容 PO_VENDOR_SITES_ALL。
+     V1.3      2026-07-09    echizen_hua      PO_VENDOR_SITES_ALL 失效日期参与增量过滤。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_SITE_INFO';
@@ -2848,7 +2850,9 @@ END CUX_DATABASE_HEC_PKG_V2;
                 NVL(HOU.DATE_TO, SYSDATE + 1)
             -- 1.1 供应商地点接口排除公司编码20，避免向HEC同步该公司地点层数据
             AND NVL(HOU.SHORT_CODE, '#') <> '20'
-            AND (APL.LAST_UPDATE_DATE >= I_OPERATE_DATE OR APS.LAST_UPDATE_DATE >= I_OPERATE_DATE)
+            -- 1.2 PO 供应商地点失效日期非空时，也作为供应商地点接口增量触发条件
+            AND (APL.LAST_UPDATE_DATE >= I_OPERATE_DATE OR APS.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                (PVSA.INACTIVE_DATE IS NOT NULL AND PVSA.INACTIVE_DATE >= I_OPERATE_DATE))
          --AND HOU.SHORT_CODE = '100'
          --AND APL.SEGMENT1 = '100544'
          --AND ROWNUM <= 20
