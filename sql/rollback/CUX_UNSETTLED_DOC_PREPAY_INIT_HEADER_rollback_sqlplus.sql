@@ -1,0 +1,27 @@
+SET SERVEROUTPUT ON
+SET FEEDBACK ON
+SET VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK
+
+PROMPT ===============================================================
+PROMPT 回滚未结单据表2预付款初始化头记录
+PROMPT 目标环境：通过 TO_EBS_PROD_APPS DBLink 删除 PROD 数据
+PROMPT ===============================================================
+
+DECLARE
+    L_ROLLBACK_COUNT NUMBER;
+BEGIN
+    -- 1. 仅回滚本次初始化批次，避免影响正常 N_HEC 接口数据。
+    DELETE FROM EMSTOERP.CUX_CHECKS_REQUEST_H@TO_EBS_PROD_APPS H
+     WHERE H.SOURCE = 'N_HEC'
+       AND H.ATTRIBUTE_CATEGORY = 'CUX_UNSETTLED_DOC_INIT'
+       AND H.ATTRIBUTE17 = '20260710125739'
+       AND H.INT_STATUS = 'COMPLETE'
+       AND H.INT_MES = '初始化数据';
+
+    L_ROLLBACK_COUNT := SQL%ROWCOUNT;
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('回滚头记录行数=' || L_ROLLBACK_COUNT);
+END;
+/
+EXIT;
