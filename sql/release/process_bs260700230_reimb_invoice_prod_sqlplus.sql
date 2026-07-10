@@ -1,0 +1,159 @@
+SET SERVEROUTPUT ON SIZE 1000000;
+SET LINESIZE 260;
+SET PAGESIZE 200;
+SET VERIFY OFF;
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK;
+
+PROMPT ============================================================
+PROMPT Process PROD reimbursement invoice BS260700230
+PROMPT ============================================================
+
+DECLARE
+   L_GLOBAL_NAME VARCHAR2(100);
+   L_DB_NAME     VARCHAR2(100);
+BEGIN
+   -- 1. 确认 DBLink 目标为 PROD，避免单据处理落入非生产环境。
+   SELECT GLOBAL_NAME INTO L_GLOBAL_NAME FROM GLOBAL_NAME@TO_EBS_PROD_APPS;
+   SELECT NAME INTO L_DB_NAME FROM V$DATABASE@TO_EBS_PROD_APPS;
+
+   IF L_GLOBAL_NAME <> 'PROD.AULDEY.COM' OR L_DB_NAME <> 'PRODCDB' THEN
+      RAISE_APPLICATION_ERROR(-20001,
+                              'Unexpected DBLink target: ' || L_GLOBAL_NAME || '/' || L_DB_NAME);
+   END IF;
+END;
+/
+
+PROMPT ============================================================
+PROMPT Precheck
+PROMPT ============================================================
+
+DECLARE
+   L_READY_ROWS      NUMBER := 0;
+   L_AP_INVOICE_ROWS NUMBER := 0;
+   L_AP_INTERFACE_ROWS NUMBER := 0;
+BEGIN
+   -- 1. 仅允许处理已补齐银行 ID、未锁定且处于可重试状态的目标接口头。
+   SELECT COUNT(1)
+     INTO L_READY_ROWS
+     FROM EMSTOERP.CUX_REIMB_INVOICE_H@TO_EBS_PROD_APPS H
+    WHERE H.INVOICE_INTERFACE_ID = 285385
+      AND H.INVOICE_NUM = 'BS260700230'
+      AND H.ORG_ID = 100
+      AND H.SOURCE = 'N_HEC'
+      AND H.INT_STATUS IN ('NEW', 'ERROR')
+      AND NVL(H.OBJECT_VERSION_NUMBER, 1) = 1
+      AND H.ERP_BANK_PARTY_ID = 4115
+      AND H.ERP_BRANCH_PARTY_ID = 851962
+      AND EXISTS (SELECT 1
+                    FROM EMSTOERP.CUX_REIMB_INVOICE_L@TO_EBS_PROD_APPS L
+                   WHERE L.INVOICE_INTERFACE_ID = H.INVOICE_INTERFACE_ID)
+      AND H.ENTERED_AMOUNT = (SELECT SUM(L.ENTERED_AMOUNT)
+                                FROM EMSTOERP.CUX_REIMB_INVOICE_L@TO_EBS_PROD_APPS L
+                               WHERE L.INVOICE_INTERFACE_ID = H.INVOICE_INTERFACE_ID);
+
+   IF L_READY_ROWS <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20002,
+                              'Unexpected retry-ready row count: ' || L_READY_ROWS);
+   END IF;
+
+   -- 2. 处理前必须不存在同号 AP 发票或 AP 接口残留，防止重复创建标准发票。
+   SELECT COUNT(1)
+     INTO L_AP_INVOICE_ROWS
+     FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+    WHERE AI.INVOICE_NUM = 'BS260700230'
+      AND AI.ORG_ID = 100;
+
+   SELECT COUNT(1)
+     INTO L_AP_INTERFACE_ROWS
+     FROM AP_INVOICES_INTERFACE@TO_EBS_PROD_APPS AII
+    WHERE AII.INVOICE_NUM = 'BS260700230'
+      AND AII.ORG_ID = 100;
+
+   IF L_AP_INVOICE_ROWS <> 0 OR L_AP_INTERFACE_ROWS <> 0 THEN
+      RAISE_APPLICATION_ERROR(-20003,
+                              'AP duplicate precheck failed. AP_INVOICES_ALL=' ||
+                              L_AP_INVOICE_ROWS || ', AP_INVOICES_INTERFACE=' ||
+                              L_AP_INTERFACE_ROWS);
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('RETRY_READY_ROWS=' || L_READY_ROWS);
+   DBMS_OUTPUT.PUT_LINE('AP_INVOICE_ROWS=' || L_AP_INVOICE_ROWS);
+   DBMS_OUTPUT.PUT_LINE('AP_INTERFACE_ROWS=' || L_AP_INTERFACE_ROWS);
+END;
+/
+
+PROMPT ============================================================
+PROMPT Process invoice
+PROMPT ============================================================
+
+DECLARE
+   L_ERRBUF  VARCHAR2(2000);
+   L_RETCODE VARCHAR2(100);
+BEGIN
+   -- 3. 单张调用处理包，按现有 ERROR 重试机制创建并验证 AP 标准发票。
+   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_REIMB_INVOICE(
+      ERRBUF         => L_ERRBUF,
+      RETCODE        => L_RETCODE,
+      P_COMPANY_CODE => '100',
+      P_BATCH_NAME   => NULL,
+      P_GROUP_ID     => NULL,
+      P_INVOICE_NUM  => 'BS260700230');
+
+   DBMS_OUTPUT.PUT_LINE('RETCODE=' || NVL(L_RETCODE, 'NULL'));
+   DBMS_OUTPUT.PUT_LINE('ERRBUF=' || NVL(L_ERRBUF, 'NULL'));
+
+   IF NVL(L_RETCODE, '2') <> '0' THEN
+      RAISE_APPLICATION_ERROR(-20004,
+                              'PROCESS_REIMB_INVOICE failed. RETCODE=' ||
+                              NVL(L_RETCODE, 'NULL') || ', ERRBUF=' ||
+                              NVL(L_ERRBUF, 'NULL'));
+   END IF;
+END;
+/
+
+PROMPT ============================================================
+PROMPT Postcheck
+PROMPT ============================================================
+
+SELECT H.INVOICE_INTERFACE_ID,
+       H.INVOICE_NUM,
+       H.INT_STATUS,
+       H.INT_CODE,
+       H.INT_MES,
+       H.REQUEST_ID,
+       H.VENDOR_ID,
+       H.VENDOR_SITE_ID,
+       H.ERP_BANK_PARTY_ID,
+       H.ERP_BRANCH_PARTY_ID
+  FROM EMSTOERP.CUX_REIMB_INVOICE_H@TO_EBS_PROD_APPS H
+ WHERE H.INVOICE_INTERFACE_ID = 285385;
+
+SELECT AI.INVOICE_ID,
+       AI.INVOICE_NUM,
+       AI.INVOICE_TYPE_LOOKUP_CODE,
+       AI.ORG_ID,
+       AI.VENDOR_ID,
+       AI.VENDOR_SITE_ID,
+       AI.INVOICE_AMOUNT,
+       AI.INVOICE_CURRENCY_CODE,
+       AI.ATTRIBUTE2,
+       TO_CHAR(AI.CREATION_DATE, 'YYYY-MM-DD HH24:MI:SS') CREATION_DATE
+  FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+ WHERE AI.INVOICE_NUM = 'BS260700230'
+   AND AI.ORG_ID = 100
+ ORDER BY AI.INVOICE_ID;
+
+SELECT APS.INVOICE_ID,
+       APS.PAYMENT_NUM,
+       APS.GROSS_AMOUNT,
+       APS.AMOUNT_REMAINING,
+       APS.ATTRIBUTE2
+  FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+ WHERE APS.INVOICE_ID IN
+       (SELECT AI.INVOICE_ID
+          FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+         WHERE AI.INVOICE_NUM = 'BS260700230'
+           AND AI.ORG_ID = 100)
+ ORDER BY APS.PAYMENT_NUM;
+
+EXIT;
