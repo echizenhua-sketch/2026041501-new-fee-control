@@ -134,7 +134,7 @@ SELECT 'READY_INSERT_ROWS', COUNT(1)
                     WHERE H.SOURCE = 'N_HEC'
                       AND H.ORG_ID = R.ORG_ID
                       AND H.INVOICE_NUM = R.INVOICE_NUM)
-ORDER BY CHECK_ITEM;
+ORDER BY 1;
 
 PROMPT ============================================================
 PROMPT Source duplicate keys - resolve before setting P_EXECUTE_DML=Y
