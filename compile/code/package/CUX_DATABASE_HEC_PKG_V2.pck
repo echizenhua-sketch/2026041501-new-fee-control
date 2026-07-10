@@ -2396,55 +2396,91 @@ END CUX_DATABASE_HEC_PKG_V2;
 
       CURSOR CUR_VENDOR_BANK(I_VENDOR_ID IN NUMBER,
                              I_PARTY_ID  IN NUMBER) IS
-         SELECT DISTINCT IEBA.EXT_BANK_ACCOUNT_ID ACCOUNT_ID,
-                         NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) BANK_ACCOUNT,
-                         'BANKCARD_ACCOUNT' ACCOUNT_TYPE,
-                         NULL PRIMARY_FLAG,
-                         NULL OWNER_NAME,
-                         -- 1.1 供应商银行户名直接取银行账户名称，不再按银行/分行信息置空
-                         IEBA.BANK_ACCOUNT_NAME VEN_BANK_NUMBER_NAME,
-                         CASE
-                            WHEN IEBA.BANK_ID IS NOT NULL OR IEBA.BRANCH_ID IS NOT NULL OR
-                                 IEB.BRANCH_NUMBER IS NOT NULL THEN
-                             IEB.BRANCH_NUMBER
-                            ELSE
-                             NULL
-                         END BANK_OPERATOR_NUMBER,
-                          CASE
-                             WHEN (PIU.END_DATE IS NOT NULL AND PIU.END_DATE <= SYSDATE) OR
-                                  (EPA.INACTIVE_DATE IS NOT NULL AND EPA.INACTIVE_DATE <= SYSDATE) OR
-                                  (IEBA.END_DATE IS NOT NULL AND IEBA.END_DATE <= SYSDATE) THEN
-                              1002
-                             ELSE
-                              1001
-                          END STATUS,
-                         NULL CUSTOM_FORM_VALUES,
-                         NVL(IEBA.DESCRIPTION, IEB.DESCRIPTION) REMARK,
-                         NULL BANK_ADDRESS,
-                         IEB.BANK_NAME,
-                         IEB.BANK_BRANCH_NAME,
-                         NULL COMPANY_RANGE,
-                         NULL COMPANY_LIST,
-                         NULL COMPANY_GROUP_LIST,
-                         NVL(IEBA.CURRENCY_CODE, IEB.CURRENCY_CODE) CURRENCY_LIST,
-                         NULL ACCOUNT_BUSINESS_TYPE,
-                         NULL PAYMENT_METHOD_CODE,
-                         DECODE(IEBA.ATTRIBUTE1, '1', '02', '0', '01', NULL) ACCOUNT_MARK
-           FROM AP_SUPPLIERS ASS
-           JOIN IBY_EXTERNAL_PAYEES_ALL EPA
-             ON EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
-           JOIN IBY_PMT_INSTR_USES_ALL PIU
-             ON PIU.EXT_PMT_PARTY_ID = EPA.EXT_PAYEE_ID
-           JOIN IBY_EXT_BANK_ACCOUNTS IEBA
-             ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
-           LEFT JOIN IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
-             ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-          WHERE ASS.VENDOR_ID = I_VENDOR_ID
-            AND ASS.PARTY_ID = I_PARTY_ID
-            -- 1.2 输出已分配给供应商付款用途的银行账户，失效状态由STATUS字段表达
-            AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
-            AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
-           ORDER BY ACCOUNT_ID;
+         SELECT ACCOUNT_ID,
+                BANK_ACCOUNT,
+                ACCOUNT_TYPE,
+                PRIMARY_FLAG,
+                OWNER_NAME,
+                VEN_BANK_NUMBER_NAME,
+                BANK_OPERATOR_NUMBER,
+                STATUS,
+                CUSTOM_FORM_VALUES,
+                REMARK,
+                BANK_ADDRESS,
+                BANK_NAME,
+                BANK_BRANCH_NAME,
+                COMPANY_RANGE,
+                COMPANY_LIST,
+                COMPANY_GROUP_LIST,
+                CURRENCY_LIST,
+                ACCOUNT_BUSINESS_TYPE,
+                PAYMENT_METHOD_CODE,
+                ACCOUNT_MARK
+           FROM (SELECT IEBA.EXT_BANK_ACCOUNT_ID ACCOUNT_ID,
+                        NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) BANK_ACCOUNT,
+                        'BANKCARD_ACCOUNT' ACCOUNT_TYPE,
+                        NULL PRIMARY_FLAG,
+                        NULL OWNER_NAME,
+                        -- 1.1 供应商银行户名直接取银行账户名称，不再按银行/分行信息置空
+                        IEBA.BANK_ACCOUNT_NAME VEN_BANK_NUMBER_NAME,
+                        CASE
+                           WHEN IEBA.BANK_ID IS NOT NULL OR IEBA.BRANCH_ID IS NOT NULL OR
+                                IEB.BRANCH_NUMBER IS NOT NULL THEN
+                            IEB.BRANCH_NUMBER
+                           ELSE
+                            NULL
+                        END BANK_OPERATOR_NUMBER,
+                        CASE
+                           WHEN (PIU.END_DATE IS NOT NULL AND PIU.END_DATE <= SYSDATE) OR
+                                (EPA.INACTIVE_DATE IS NOT NULL AND EPA.INACTIVE_DATE <= SYSDATE) OR
+                                (IEBA.END_DATE IS NOT NULL AND IEBA.END_DATE <= SYSDATE) THEN
+                             1002
+                           ELSE
+                             1001
+                        END STATUS,
+                        NULL CUSTOM_FORM_VALUES,
+                        NVL(IEBA.DESCRIPTION, IEB.DESCRIPTION) REMARK,
+                        NULL BANK_ADDRESS,
+                        IEB.BANK_NAME,
+                        IEB.BANK_BRANCH_NAME,
+                        NULL COMPANY_RANGE,
+                        NULL COMPANY_LIST,
+                        NULL COMPANY_GROUP_LIST,
+                        NVL(IEBA.CURRENCY_CODE, IEB.CURRENCY_CODE) CURRENCY_LIST,
+                        NULL ACCOUNT_BUSINESS_TYPE,
+                        NULL PAYMENT_METHOD_CODE,
+                        DECODE(IEBA.ATTRIBUTE1, '1', '02', '0', '01', NULL) ACCOUNT_MARK,
+                        -- 1.3 同一银行账户存在多条付款工具分配时，优先保留有效分配；
+                        --     仅存在失效分配时保留最新失效分配，避免接口重复输出同一银行账户。
+                        ROW_NUMBER() OVER(
+                           PARTITION BY PIU.INSTRUMENT_ID
+                           ORDER BY CASE
+                                      WHEN (PIU.END_DATE IS NOT NULL AND PIU.END_DATE <= SYSDATE) OR
+                                           (EPA.INACTIVE_DATE IS NOT NULL AND EPA.INACTIVE_DATE <= SYSDATE) OR
+                                           (IEBA.END_DATE IS NOT NULL AND IEBA.END_DATE <= SYSDATE) THEN
+                                       1
+                                      ELSE
+                                       0
+                                    END,
+                                    PIU.END_DATE DESC NULLS LAST,
+                                    PIU.LAST_UPDATE_DATE DESC NULLS LAST,
+                                    PIU.INSTRUMENT_PAYMENT_USE_ID DESC) RN
+                   FROM AP_SUPPLIERS ASS
+                   JOIN IBY_EXTERNAL_PAYEES_ALL EPA
+                     ON EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                   JOIN IBY_PMT_INSTR_USES_ALL PIU
+                     ON PIU.EXT_PMT_PARTY_ID = EPA.EXT_PAYEE_ID
+                   JOIN IBY_EXT_BANK_ACCOUNTS IEBA
+                     ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
+                   LEFT JOIN IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
+                     ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
+                  WHERE ASS.VENDOR_ID = I_VENDOR_ID
+                    AND ASS.PARTY_ID = I_PARTY_ID
+                    -- 1.2 输出已分配给供应商付款用途的银行账户，失效状态由STATUS字段表达
+                    AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                    AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS')
+          WHERE RN = 1
+          ORDER BY ACCOUNT_ID;
 
       -- 1 开始主流程
    BEGIN
