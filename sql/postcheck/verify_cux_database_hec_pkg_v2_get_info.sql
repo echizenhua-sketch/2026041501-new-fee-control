@@ -350,9 +350,11 @@ SELECT *
                    FROM IBY_EXTERNAL_PAYEES_ALL EPA
                    JOIN IBY_PMT_INSTR_USES_ALL PIU
                      ON PIU.EXT_PMT_PARTY_ID = EPA.EXT_PAYEE_ID
-                   JOIN IBY_EXT_BANK_ACCOUNTS IEBA
+                  JOIN IBY_EXT_BANK_ACCOUNTS IEBA
                      ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
                   WHERE EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+                    -- 1.4 仅统计供应商头层付款对象的银行变更，排除供应商地点层银行。
+                    AND EPA.SUPPLIER_SITE_ID IS NULL
                     AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
                     AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
                     AND (EPA.LAST_UPDATE_DATE > DATE '1990-01-01' OR
@@ -399,16 +401,39 @@ WITH VENDOR_SCOPE AS
              FROM IBY_EXTERNAL_PAYEES_ALL EPA
              JOIN IBY_PMT_INSTR_USES_ALL PIU
                ON PIU.EXT_PMT_PARTY_ID = EPA.EXT_PAYEE_ID
-             JOIN IBY_EXT_BANK_ACCOUNTS IEBA
+            JOIN IBY_EXT_BANK_ACCOUNTS IEBA
                ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
             WHERE EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
+              -- 1.4 仅统计供应商头层付款对象的银行变更，排除供应商地点层银行。
+              AND EPA.SUPPLIER_SITE_ID IS NULL
               AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
               AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
               AND (EPA.LAST_UPDATE_DATE > DATE '1990-01-01' OR
                   PIU.LAST_UPDATE_DATE > DATE '1990-01-01' OR
                   IEBA.LAST_UPDATE_DATE > DATE '1990-01-01'))))
 SELECT *
-  FROM (SELECT DISTINCT IEBA.EXT_BANK_ACCOUNT_ID ACCOUNT_ID,
+  FROM (SELECT ACCOUNT_ID,
+               BANK_ACCOUNT,
+               ACCOUNT_TYPE,
+               PRIMARY_FLAG,
+               OWNER_NAME,
+               VEN_BANK_NUMBER_NAME,
+               BANK_OPERATOR_NUMBER,
+               STATUS,
+               CUSTOM_FORM_VALUES,
+               REMARK,
+               BANK_ADDRESS,
+               BANK_NAME,
+               BANK_BRANCH_NAME,
+               COMPANY_RANGE,
+               COMPANY_LIST,
+               COMPANY_GROUP_LIST,
+               CURRENCY_LIST,
+               ACCOUNT_BUSINESS_TYPE,
+               PAYMENT_METHOD_CODE,
+               ACCOUNT_MARK,
+               VENDOR_NUMBER
+          FROM (SELECT IEBA.EXT_BANK_ACCOUNT_ID ACCOUNT_ID,
                NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) BANK_ACCOUNT,
                'BANKCARD_ACCOUNT' ACCOUNT_TYPE,
                NULL PRIMARY_FLAG,
@@ -441,7 +466,22 @@ SELECT *
                NULL ACCOUNT_BUSINESS_TYPE,
                NULL PAYMENT_METHOD_CODE,
                DECODE(IEBA.ATTRIBUTE1, '1', '02', '0', '01', NULL) ACCOUNT_MARK,
-               VS.VENDOR_NUMBER
+               VS.VENDOR_NUMBER,
+               -- 1.3 同一银行账户存在多条付款工具分配时，优先保留有效分配；
+               --     仅存在失效分配时保留最新失效分配，避免与接口输出不一致。
+               ROW_NUMBER() OVER(
+                  PARTITION BY PIU.INSTRUMENT_ID
+                  ORDER BY CASE
+                             WHEN (PIU.END_DATE IS NOT NULL AND PIU.END_DATE <= SYSDATE) OR
+                                  (EPA.INACTIVE_DATE IS NOT NULL AND EPA.INACTIVE_DATE <= SYSDATE) OR
+                                  (IEBA.END_DATE IS NOT NULL AND IEBA.END_DATE <= SYSDATE) THEN
+                              1
+                             ELSE
+                              0
+                           END,
+                           PIU.END_DATE DESC NULLS LAST,
+                           PIU.LAST_UPDATE_DATE DESC NULLS LAST,
+                           PIU.INSTRUMENT_PAYMENT_USE_ID DESC) RN
           FROM VENDOR_SCOPE VS
           JOIN AP_SUPPLIERS ASS
             ON ASS.VENDOR_ID = VS.VENDOR_ID
@@ -454,8 +494,11 @@ SELECT *
             ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
           LEFT JOIN IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
             ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-         WHERE PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
-           AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+         WHERE -- 1.2 仅输出供应商头层付款对象的银行账户，失效状态由 STATUS 字段表达。
+               EPA.SUPPLIER_SITE_ID IS NULL
+           AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+           AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS')
+         WHERE RN = 1
          ORDER BY ACCOUNT_ID)
  WHERE ROWNUM <= 20;
 
