@@ -806,6 +806,7 @@ END CUX_DOC_HEC_PCK;
      V1.2      2026-06-27   echizen_hua       员工场景同步校验员工编号 VENDOR_NUM
      V1.3      2026-07-08   echizen_hua       银行分行按支行编码校验，不依赖银行账号主数据
      V1.4      2026-07-09   echizen_hua       供应商收款方户名必填，支行号不再必填
+     V1.5      2026-07-10   echizen_hua       对私发票未回填银行 Party ID 时拒绝接收
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_MESG IN OUT VARCHAR2) IS
@@ -1021,6 +1022,19 @@ END CUX_DOC_HEC_PCK;
                               P_HEADER_REC.OPP_ACCOUNT_BANK || ';',
                               X_RETURN_MESG);
          END IF;
+      END IF;
+
+      -- 9. 对私发票必须完成银行/分行 PARTY_ID 回填，避免后续创建员工供应商银行信息时才出现无 ID 错误。
+      IF L_IS_EMPLOYEE_VENDOR
+         AND (P_HEADER_REC.ERP_BANK_PARTY_ID IS NULL OR
+              P_HEADER_REC.ERP_BRANCH_PARTY_ID IS NULL) THEN
+         APPEND_RETURN_MSG('员工供应商银行 Party ID 未匹配，拒绝接收。OPP_ACCOUNT_BANK=' ||
+                           NVL(P_HEADER_REC.OPP_ACCOUNT_BANK, '空') ||
+                           '，ERP_BANK_PARTY_ID=' ||
+                           NVL(TO_CHAR(P_HEADER_REC.ERP_BANK_PARTY_ID), '空') ||
+                           '，ERP_BRANCH_PARTY_ID=' ||
+                           NVL(TO_CHAR(P_HEADER_REC.ERP_BRANCH_PARTY_ID), '空') || ';',
+                           X_RETURN_MESG);
       END IF;
 
       IF X_RETURN_MESG IS NULL THEN
@@ -1513,6 +1527,7 @@ END CUX_DOC_HEC_PCK;
      V1.2      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
      V1.3      2026-07-08   echizen_hua       ERP 银行/分行 PARTY_ID 改为按支行编码回填
      V1.4      2026-07-09   echizen_hua       支行号为空时按账号银行名称和户名回填 PARTY_ID
+     V1.5      2026-07-10   echizen_hua       对私发票支持按分行 Party ID 回填
    ===============================================================*/
    PROCEDURE PARSE_REIMB_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                          X_HEADER_REC IN OUT CUX_REIMB_INVOICE_H%ROWTYPE) IS
@@ -1722,7 +1737,46 @@ END CUX_DOC_HEC_PCK;
                        'PARSE_REIMB_INVOICE_HEADER');
          END;
       END IF;
-      -- 1.8 支行号为空且 PARTY_ID 未传时，先按银行账号取银行名称，再按银行名称和收款方户名回填银行/分行 PARTY_ID。
+      -- 1.8 对私发票的 OPP_ACCOUNT_BANK 可能传入 EBS 分行 PARTY_ID；支行号未命中时按分行 PARTY_ID 兜底回填。
+      IF L_IS_EMPLOYEE_VENDOR
+         AND (X_HEADER_REC.ERP_BANK_PARTY_ID IS NULL OR
+              X_HEADER_REC.ERP_BRANCH_PARTY_ID IS NULL)
+         AND X_HEADER_REC.OPP_ACCOUNT_BANK IS NOT NULL THEN
+         LOG_MSG('对私发票支行号未回填完整，开始按分行 PARTY_ID 回填，OPP_ACCOUNT_BANK=' ||
+                 X_HEADER_REC.OPP_ACCOUNT_BANK,
+                 'PARSE_REIMB_INVOICE_HEADER');
+         BEGIN
+            SELECT CBB.BANK_PARTY_ID,
+                   CBB.BRANCH_PARTY_ID
+              INTO X_HEADER_REC.ERP_BANK_PARTY_ID,
+                   X_HEADER_REC.ERP_BRANCH_PARTY_ID
+              FROM (SELECT DISTINCT CBB.BANK_PARTY_ID,
+                                    CBB.BRANCH_PARTY_ID
+                      FROM APPS.CE_BANK_BRANCHES_V CBB
+                     WHERE TO_CHAR(CBB.BRANCH_PARTY_ID) =
+                           TRIM(X_HEADER_REC.OPP_ACCOUNT_BANK)
+                       AND (CBB.BANK_END_DATE IS NULL OR
+                           TRUNC(CBB.BANK_END_DATE) > TRUNC(SYSDATE))
+                       AND (CBB.END_DATE IS NULL OR
+                           TRUNC(CBB.END_DATE) > TRUNC(SYSDATE))) CBB;
+
+            LOG_MSG('对私发票按分行 PARTY_ID 回填成功，OPP_ACCOUNT_BANK=' ||
+                    X_HEADER_REC.OPP_ACCOUNT_BANK || ', ERP_BANK_PARTY_ID=' ||
+                    X_HEADER_REC.ERP_BANK_PARTY_ID || ', ERP_BRANCH_PARTY_ID=' ||
+                    X_HEADER_REC.ERP_BRANCH_PARTY_ID,
+                    'PARSE_REIMB_INVOICE_HEADER');
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               LOG_MSG('对私发票按分行 PARTY_ID 未找到有效银行/支行，OPP_ACCOUNT_BANK=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_BANK,
+                       'PARSE_REIMB_INVOICE_HEADER');
+            WHEN TOO_MANY_ROWS THEN
+               LOG_MSG('对私发票按分行 PARTY_ID 找到多个有效银行/支行，OPP_ACCOUNT_BANK=' ||
+                       X_HEADER_REC.OPP_ACCOUNT_BANK,
+                       'PARSE_REIMB_INVOICE_HEADER');
+         END;
+      END IF;
+      -- 1.9 支行号为空且 PARTY_ID 未传时，先按银行账号取银行名称，再按银行名称和收款方户名回填银行/分行 PARTY_ID。
       IF (X_HEADER_REC.ERP_BANK_PARTY_ID IS NULL OR X_HEADER_REC.ERP_BRANCH_PARTY_ID IS NULL)
          AND X_HEADER_REC.OPP_ACCOUNT_CODE IS NOT NULL
          AND X_HEADER_REC.OPP_ACCOUNT_NAME IS NOT NULL THEN
