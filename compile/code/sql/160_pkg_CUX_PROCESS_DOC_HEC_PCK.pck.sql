@@ -2004,6 +2004,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       X_RETURN_STATUS         VARCHAR2(1);
       X_RETURN_MSG            VARCHAR2(2000);
       X_ERR_COUNT             NUMBER;
+      L_ACCOUNTING_SUBJECT    VARCHAR2(30);
+      L_CASH_NUMBER           VARCHAR2(100);
+      L_BUSINESS_CASH         VARCHAR2(100);
+      L_HEADER_CASH_NUMBER    VARCHAR2(100);
+      L_HEADER_BUSINESS_CASH  VARCHAR2(100);
       X_VENDOR_ID             NUMBER;
       X_VENDOR_SITE_ID        NUMBER;
       L_VENDOR_ID             NUMBER;
@@ -2250,6 +2255,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
       FOR R_PREPAY_H IN C_PREPAY_H LOOP
          -- 初始化本张预付款发票的供应商、地点和发票号变量。
          V_AP_BATCH_ID    := NULL;
+         L_HEADER_CASH_NUMBER   := NULL;
+         L_HEADER_BUSINESS_CASH := NULL;
          -- HEC 预付款发票号使用 EMS_CHECK_NUM 进入 AP_INVOICES_INTERFACE.INVOICE_NUM。
          L_VENDOR_ID       := R_PREPAY_H.VENDOR_ID;
          L_VENDOR_SITE_ID  := R_PREPAY_H.VENDOR_SITE_ID;
@@ -2553,6 +2560,39 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                     '，ORG_ID=' || R_PREPAY_H.ORG_ID ||
                     '，DIST_CODE_COMBINATION_ID=' || V_CODE_COMBINATION_ID, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            -- 1.3 预付款行必须取得唯一现金流量和事业部；多行结果必须一致，才允许继续导入。
+            BEGIN
+               SELECT GCC.SEGMENT3 INTO L_ACCOUNTING_SUBJECT
+                 FROM GL_CODE_COMBINATIONS GCC
+                WHERE GCC.CODE_COMBINATION_ID = V_CODE_COMBINATION_ID;
+               SELECT CAC.CASH_NUMBER INTO L_CASH_NUMBER
+                 FROM CUX_ACCOUNT_CASH_RELATION CAC
+                WHERE CAC.ACCOUNTING_SUBJECT = L_ACCOUNTING_SUBJECT
+                  AND R_PREPAY_L.ATTRIBUTE1 IS NOT NULL
+                  AND TRIM(CAC.ATTRIBUTE1) = TRIM(R_PREPAY_L.ATTRIBUTE1);
+               SELECT CBC.BUSINESS_CASH INTO L_BUSINESS_CASH
+                 FROM CUX_BUSINESS_CASH_RELATION CBC
+                WHERE CBC.BUSINESS_SUBJECT = R_PREPAY_L.ATTRIBUTE2;
+            EXCEPTION
+               WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN
+                  V_RETCODE := G_STATUS_ERROR;
+                  V_ERROR_CODE := '1038';
+                  V_ERROR_MSG := '未获取到唯一预付款事业部或现金流量，科目=' || NVL(L_ACCOUNTING_SUBJECT, '空') ||
+                                 '，费用类型=' || NVL(R_PREPAY_L.ATTRIBUTE1, '空') || '，COA事业部=' || NVL(R_PREPAY_L.ATTRIBUTE2, '空');
+                  SAVE_PREPAY_LINE_ERROR(P_LINE_ROWID => R_PREPAY_L.LINE_ROWID, P_PROCESS_MSG => V_ERROR_MSG);
+                  RAISE ERROR1_EXP;
+            END;
+            IF L_HEADER_CASH_NUMBER IS NULL THEN
+               L_HEADER_CASH_NUMBER := L_CASH_NUMBER;
+               L_HEADER_BUSINESS_CASH := L_BUSINESS_CASH;
+            ELSIF L_HEADER_CASH_NUMBER <> L_CASH_NUMBER OR L_HEADER_BUSINESS_CASH <> L_BUSINESS_CASH THEN
+               V_RETCODE := G_STATUS_ERROR;
+               V_ERROR_CODE := '1040';
+               V_ERROR_MSG := '预付款多行事业部或现金流量不一致.';
+               SAVE_PREPAY_LINE_ERROR(P_LINE_ROWID => R_PREPAY_L.LINE_ROWID, P_PROCESS_MSG => V_ERROR_MSG);
+               RAISE ERROR1_EXP;
+            END IF;
+
             -- PROCESS_ONE_PREPAY_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
             BEGIN
                V_LINE_NUMBER := V_LINE_NUMBER + 1;
@@ -2734,8 +2774,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                 R_PREPAY_H.ATTRIBUTE10,
                 R_PREPAY_H.ATTRIBUTE13,
                 R_PREPAY_H.ATTRIBUTE12,
-                R_PREPAY_H.ATTRIBUTE17,
-                R_PREPAY_H.ATTRIBUTE18,
+                L_HEADER_BUSINESS_CASH,
+                L_HEADER_CASH_NUMBER,
                 R_PREPAY_H.ATTRIBUTE14);
          -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
          EXCEPTION
