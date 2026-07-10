@@ -28,6 +28,28 @@ PROMPT Precheck
 PROMPT ============================================================
 
 DECLARE
+   L_RELEASED_ROWS NUMBER := 0;
+BEGIN
+   -- 1. 仅释放本次 DBLink 调用失败后遗留的已结束请求锁，不影响其它请求或业务状态。
+   UPDATE EMSTOERP.CUX_REIMB_INVOICE_H@TO_EBS_PROD_APPS H
+      SET H.OBJECT_VERSION_NUMBER = 1,
+          H.REQUEST_ID            = NULL,
+          H.LAST_UPDATE_DATE      = SYSDATE,
+          H.LAST_UPDATED_BY       = -1,
+          H.LAST_UPDATE_LOGIN     = -1
+    WHERE H.INVOICE_INTERFACE_ID = 285385
+      AND H.INVOICE_NUM = 'BS260700230'
+      AND H.INT_STATUS = 'ERROR'
+      AND H.OBJECT_VERSION_NUMBER = 2
+      AND H.REQUEST_ID = -7097;
+
+   L_RELEASED_ROWS := SQL%ROWCOUNT;
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('RELEASED_FAILED_LOCK_ROWS=' || L_RELEASED_ROWS);
+END;
+/
+
+DECLARE
    L_READY_ROWS      NUMBER := 0;
    L_AP_INVOICE_ROWS NUMBER := 0;
    L_AP_INTERFACE_ROWS NUMBER := 0;
@@ -89,21 +111,55 @@ PROMPT ============================================================
 DECLARE
    L_ERRBUF  VARCHAR2(2000);
    L_RETCODE VARCHAR2(100);
+   L_CALL_ERROR VARCHAR2(4000);
 BEGIN
-   -- 3. 单张调用处理包，按现有 ERROR 重试机制创建并验证 AP 标准发票。
-   APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_REIMB_INVOICE@TO_EBS_PROD_APPS(
-      ERRBUF         => L_ERRBUF,
-      RETCODE        => L_RETCODE,
-      P_COMPANY_CODE => '100',
-      P_BATCH_NAME   => NULL,
-      P_GROUP_ID     => NULL,
-      P_INVOICE_NUM  => 'BS260700230');
+   -- 3. 在 PROD 本地自治事务中调用处理包，避免远端过程提交事务触发 ORA-02067。
+   DBMS_UTILITY.EXEC_DDL_STATEMENT@TO_EBS_PROD_APPS(q'[
+      CREATE OR REPLACE PROCEDURE APPS.CUX_CODEX_PROCESS_REIMB_230
+         (P_ERRBUF OUT VARCHAR2, P_RETCODE OUT VARCHAR2) AS
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         APPS.CUX_PROCESS_DOC_HEC_PCK.PROCESS_REIMB_INVOICE(
+            ERRBUF         => P_ERRBUF,
+            RETCODE        => P_RETCODE,
+            P_COMPANY_CODE => '100',
+            P_BATCH_NAME   => NULL,
+            P_GROUP_ID     => NULL,
+            P_INVOICE_NUM  => 'BS260700230');
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            RAISE;
+      END;
+   ]');
+
+   -- 3.1 关闭旧 DBLink 会话，避免新建自治事务 helper 命中远端对象时间戳缓存。
+   EXECUTE IMMEDIATE 'ALTER SESSION CLOSE DATABASE LINK TO_EBS_PROD_APPS';
+
+   BEGIN
+      APPS.CUX_CODEX_PROCESS_REIMB_230@TO_EBS_PROD_APPS(
+         P_ERRBUF  => L_ERRBUF,
+         P_RETCODE => L_RETCODE);
+   EXCEPTION
+      WHEN OTHERS THEN
+         L_CALL_ERROR := SQLERRM;
+   END;
+
+   -- 3.2 无论处理结果如何均清理 PROD 临时 helper，避免残留辅助对象。
+   DBMS_UTILITY.EXEC_DDL_STATEMENT@TO_EBS_PROD_APPS(
+      'DROP PROCEDURE APPS.CUX_CODEX_PROCESS_REIMB_230');
+
+   IF L_CALL_ERROR IS NOT NULL THEN
+      RAISE_APPLICATION_ERROR(-20004,
+                              'PROD local process helper failed: ' || L_CALL_ERROR);
+   END IF;
 
    DBMS_OUTPUT.PUT_LINE('RETCODE=' || NVL(L_RETCODE, 'NULL'));
    DBMS_OUTPUT.PUT_LINE('ERRBUF=' || NVL(L_ERRBUF, 'NULL'));
 
    IF NVL(L_RETCODE, '2') <> '0' THEN
-      RAISE_APPLICATION_ERROR(-20004,
+      RAISE_APPLICATION_ERROR(-20005,
                               'PROCESS_REIMB_INVOICE failed. RETCODE=' ||
                               NVL(L_RETCODE, 'NULL') || ', ERRBUF=' ||
                               NVL(L_ERRBUF, 'NULL'));
