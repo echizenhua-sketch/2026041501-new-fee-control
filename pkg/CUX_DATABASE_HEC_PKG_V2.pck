@@ -256,9 +256,10 @@
      V1.7      2026-05-29    echizen_hua      GET_VENDOR_INFO 严格按 P_OPERATE_DATE 和 P_VENDOR_NUMBERS 解析请求参数。
      V1.8      2026-07-03    echizen_hua      供应商银行按有效付款工具链路获取，避免缺少账户所有人关系时漏同步。
      V1.9      2026-07-03    echizen_hua      供应商编码数组兼容 vendorNumbers 入参。
-     V1.10     2026-07-08    echizen_hua      供应商银行失效变更也触发供应商增量同步。
-     V1.11     2026-07-08    echizen_hua      供应商银行今日失效记录当天仍输出。
-     V1.12     2026-07-08    echizen_hua      供应商银行范围不过滤失效，状态按失效时间判断。
+      V1.10     2026-07-08    echizen_hua      供应商银行失效变更也触发供应商增量同步。
+      V1.11     2026-07-08    echizen_hua      供应商银行今日失效记录当天仍输出。
+      V1.12     2026-07-08    echizen_hua      供应商银行范围不过滤失效，状态按失效时间判断。
+      V1.13     2026-07-10    echizen_hua      供应商银行仅同步供应商头层付款对象。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2379,10 +2380,11 @@ END CUX_DATABASE_HEC_PKG_V2;
                     FROM IBY_EXTERNAL_PAYEES_ALL EPA
                     JOIN IBY_PMT_INSTR_USES_ALL PIU
                       ON PIU.EXT_PMT_PARTY_ID = EPA.EXT_PAYEE_ID
-                    JOIN IBY_EXT_BANK_ACCOUNTS IEBA
-                      ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
+                   JOIN IBY_EXT_BANK_ACCOUNTS IEBA
+                     ON IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
                    WHERE EPA.PAYEE_PARTY_ID = ASS.PARTY_ID
-                      -- 1.4 供应商银行增量按付款工具链路判断，包含失效变更以触发覆盖同步
+                      -- 1.4 供应商银行增量仅统计头层付款对象，排除供应商地点层银行变更。
+                      AND EPA.SUPPLIER_SITE_ID IS NULL
                       AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
                       AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
                       AND (EPA.LAST_UPDATE_DATE > I_OPERATE_DATE OR
@@ -2476,7 +2478,8 @@ END CUX_DATABASE_HEC_PKG_V2;
                      ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
                   WHERE ASS.VENDOR_ID = I_VENDOR_ID
                     AND ASS.PARTY_ID = I_PARTY_ID
-                    -- 1.2 输出已分配给供应商付款用途的银行账户，失效状态由STATUS字段表达
+                    -- 1.2 仅输出供应商头层付款对象的银行账户，失效状态由STATUS字段表达。
+                    AND EPA.SUPPLIER_SITE_ID IS NULL
                     AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
                     AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS')
           WHERE RN = 1
