@@ -108,12 +108,8 @@ PROMPT ============================================================
 PROMPT Process invoice
 PROMPT ============================================================
 
-DECLARE
-   L_ERRBUF  VARCHAR2(2000);
-   L_RETCODE VARCHAR2(100);
-   L_CALL_ERROR VARCHAR2(4000);
 BEGIN
-   -- 3. 在 PROD 本地自治事务中调用处理包，避免远端过程提交事务触发 ORA-02067。
+   -- 3. 在 PROD 创建本地自治事务 helper，避免远端过程提交事务触发 ORA-02067。
    DBMS_UTILITY.EXEC_DDL_STATEMENT@TO_EBS_PROD_APPS(q'[
       CREATE OR REPLACE PROCEDURE APPS.CUX_CODEX_PROCESS_REIMB_230
          (P_ERRBUF OUT VARCHAR2, P_RETCODE OUT VARCHAR2) AS
@@ -131,12 +127,19 @@ BEGIN
          WHEN OTHERS THEN
             ROLLBACK;
             RAISE;
-      END;
+         END;
    ]');
+END;
+/
 
-   -- 3.1 关闭旧 DBLink 会话，避免新建自治事务 helper 命中远端对象时间戳缓存。
-   EXECUTE IMMEDIATE 'ALTER SESSION CLOSE DATABASE LINK TO_EBS_PROD_APPS';
+-- 3.1 关闭旧 DBLink 会话，使下一执行单元重新解析刚创建的 PROD helper。
+ALTER SESSION CLOSE DATABASE LINK TO_EBS_PROD_APPS;
 
+DECLARE
+   L_ERRBUF     VARCHAR2(2000);
+   L_RETCODE    VARCHAR2(100);
+   L_CALL_ERROR VARCHAR2(4000);
+BEGIN
    BEGIN
       APPS.CUX_CODEX_PROCESS_REIMB_230@TO_EBS_PROD_APPS(
          P_ERRBUF  => L_ERRBUF,
