@@ -187,7 +187,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                         out    X_RETURN_MSG            -- 返回消息
    *    Return      :   无
    *    Description :   自治事务中按 RCV_TRANSACTION_ID 串行计算
-   *                    EBS 可开票数量 - NEW/COMPLETED 已占用数量；
+   *                    EBS 可开票数量 - NEW/有效 COMPLETED 已占用数量；
    *                    有可用数量时写入 NEW 预占记录。
    *    Update History
    *    Version    Date         Name             Description
@@ -599,7 +599,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
          RETURN;
       END IF;
 
-      -- 3. 先释放当前接收事务下超时 NEW 记录，再统计 NEW/COMPLETED 已占用数量。
+      -- 3. 先释放当前接收事务下超时 NEW 记录，再统计 NEW/有效 COMPLETED 已占用数量。
       CLEAN_STALE_PO_RCV_MATCH_QTY(P_RCV_TRANSACTION_ID => P_RCV_TRANSACTION_ID,
                                    X_RELEASE_COUNT      => L_RELEASE_COUNT);
 
@@ -608,8 +608,51 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
         FROM CUX_HEC_PO_RCV_MATCH_QTY Q
        WHERE Q.RCV_TRANSACTION_ID = P_RCV_TRANSACTION_ID
          AND Q.MATCHING_BASIS = 'QUANTITY'
-         AND Q.STATUS IN
-             (G_RCV_MATCH_STATUS_NEW, G_RCV_MATCH_STATUS_COMPLETED);
+         AND (Q.STATUS = G_RCV_MATCH_STATUS_NEW OR
+             (Q.STATUS = G_RCV_MATCH_STATUS_COMPLETED AND
+             (EXISTS
+              (SELECT 1
+                  FROM AP_INVOICES_ALL       AIA,
+                       AP_INVOICE_LINES_ALL  AIL
+                 WHERE AIL.INVOICE_ID = AIA.INVOICE_ID
+                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
+                   AND AIA.CANCELLED_DATE IS NULL
+                   AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y'
+                   AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y'
+                   AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
+                   AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
+                   AND (EXISTS
+                        (SELECT 1
+                           FROM CUX_REIMB_INVOICE_H H
+                          WHERE H.INVOICE_INTERFACE_ID =
+                                Q.INVOICE_INTERFACE_ID
+                            AND H.INVOICE_NUM = AIA.INVOICE_NUM) OR
+                        (NOT EXISTS
+                         (SELECT 1
+                            FROM CUX_REIMB_INVOICE_H H
+                           WHERE H.INVOICE_INTERFACE_ID =
+                                 Q.INVOICE_INTERFACE_ID) AND
+                         AIA.INVOICE_NUM = Q.INVOICE_NUM))) OR
+              NOT EXISTS
+              (SELECT 1
+                  FROM AP_INVOICES_ALL       AIA,
+                       AP_INVOICE_LINES_ALL  AIL
+                 WHERE AIL.INVOICE_ID = AIA.INVOICE_ID
+                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
+                   AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
+                   AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
+                   AND (EXISTS
+                        (SELECT 1
+                           FROM CUX_REIMB_INVOICE_H H
+                          WHERE H.INVOICE_INTERFACE_ID =
+                                Q.INVOICE_INTERFACE_ID
+                            AND H.INVOICE_NUM = AIA.INVOICE_NUM) OR
+                        (NOT EXISTS
+                         (SELECT 1
+                            FROM CUX_REIMB_INVOICE_H H
+                           WHERE H.INVOICE_INTERFACE_ID =
+                                 Q.INVOICE_INTERFACE_ID) AND
+                         AIA.INVOICE_NUM = Q.INVOICE_NUM))))));
 
       X_AVAILABLE_QTY := GREATEST(NVL(P_ERP_AVAILABLE_QTY, 0) -
                                   NVL(L_OCCUPIED_QTY, 0),

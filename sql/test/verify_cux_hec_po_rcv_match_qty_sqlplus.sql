@@ -13,7 +13,8 @@ PROMPT 1. 首次预占写入 NEW
 PROMPT 2. NEW 状态阻止重复预占
 PROMPT 3. ERROR 释放后可重新预占
 PROMPT 4. COMPLETED 状态继续占用数量
-PROMPT 5. 超过 2 小时 NEW 自动释放
+PROMPT 5. COMPLETED 关联 AP 发票已取消时释放数量
+PROMPT 6. 超过 2 小时 NEW 自动释放
 PROMPT ============================================================
 
 COLUMN STATUS FORMAT A12
@@ -23,8 +24,11 @@ COLUMN INVOICE_NUM FORMAT A30
 PROMPT
 PROMPT 1. 清理本脚本历史测试数据
 DELETE FROM CUX_HEC_PO_RCV_MATCH_QTY
- WHERE RCV_TRANSACTION_ID IN (-990001, -990002)
+ WHERE RCV_TRANSACTION_ID IN (-990001, -990002, 25762948)
     OR REQUEST_ID BETWEEN -990099 AND -990001;
+
+DELETE FROM CUX_REIMB_INVOICE_H
+ WHERE INVOICE_INTERFACE_ID = -990007;
 COMMIT;
 
 PROMPT
@@ -164,7 +168,96 @@ BEGIN
                '，AVAILABLE=' || L_AVAILABLE_QTY ||
                '，RESERVED=' || L_RESERVED_QTY);
 
-   -- 5. 超时 NEW：造一条 3 小时前 NEW，下一次预占应先自动改 ERROR，再成功预占。
+   -- 5. AP 取消释放：COMPLETED 若仅关联已取消 AP 发票行，下一次预占应可重新使用。
+   INSERT INTO CUX_REIMB_INVOICE_H
+      (INVOICE_INTERFACE_ID,
+       INVOICE_NUM,
+       INVOICE_TYPE_LOOKUP_CODE,
+       ORG_ID,
+       INVOICE_DATE,
+       GL_DATE,
+       ENTERED_AMOUNT,
+       ENTERED_CURRENCY_CODE,
+       DESCRIPTION,
+       PROXY_USER,
+       INT_STATUS,
+       SOURCE_ID,
+       CREATION_DATE,
+       LAST_UPDATE_DATE)
+   VALUES
+      (-990007,
+       'LJNMJ260501',
+       'STANDARD',
+       124,
+       SYSDATE,
+       SYSDATE,
+       100,
+       'CNY',
+       'VERIFY CANCELED AP RELEASE',
+       'CODEX_VERIFY',
+       'COMPLETE',
+       'VERIFY_CANCELED_AP_RELEASE',
+       SYSDATE,
+       SYSDATE);
+
+   INSERT INTO CUX_HEC_PO_RCV_MATCH_QTY
+      (MATCH_QTY_ID,
+       REQUEST_ID,
+       INVOICE_INTERFACE_ID,
+       INVOICE_LINE_ID,
+       INVOICE_NUM,
+       RCV_TRANSACTION_ID,
+       MATCHING_BASIS,
+       ERP_AVAILABLE_QTY,
+       OCCUPIED_QTY,
+       AVAILABLE_QTY,
+       RESERVED_QTY,
+       UNIT_PRICE,
+       RESERVED_AMOUNT,
+       STATUS,
+       CREATED_BY,
+       CREATION_DATE,
+       LAST_UPDATED_BY,
+       LAST_UPDATE_DATE,
+       LAST_UPDATE_LOGIN)
+   VALUES
+      (CUX_HEC_PO_RCV_MATCH_QTY_S.NEXTVAL,
+       -990007,
+       -990007,
+       -990071,
+       'VERIFY_CANCELED_AP_RELEASE',
+       25762948,
+       'QUANTITY',
+       100,
+       0,
+       100,
+       100,
+       1,
+       100,
+       'COMPLETED',
+       -1,
+       SYSDATE,
+       -1,
+       SYSDATE,
+       -1);
+   COMMIT;
+
+   RESERVE_QTY(P_REQUEST_ID => -990008,
+               P_INVOICE_ID => -990008,
+               P_LINE_ID    => -990081,
+               P_RCV_ID     => 25762948,
+               P_ERP_QTY    => 100,
+               P_EXPECT_QTY => 100,
+               X_MATCH_ID   => L_MATCH_QTY_ID,
+               X_AVAILABLE  => L_AVAILABLE_QTY,
+               X_RESERVED   => L_RESERVED_QTY);
+   ASSERT_TRUE(L_MATCH_QTY_ID IS NOT NULL AND L_AVAILABLE_QTY = 100 AND
+               L_RESERVED_QTY = 100,
+               '已取消 AP 发票关联的 COMPLETED 未释放，MATCH_ID=' ||
+               L_MATCH_QTY_ID || '，AVAILABLE=' || L_AVAILABLE_QTY ||
+               '，RESERVED=' || L_RESERVED_QTY);
+
+   -- 6. 超时 NEW：造一条 3 小时前 NEW，下一次预占应先自动改 ERROR，再成功预占。
    INSERT INTO CUX_HEC_PO_RCV_MATCH_QTY
       (MATCH_QTY_ID,
        REQUEST_ID,
