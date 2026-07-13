@@ -8296,7 +8296,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                      END IF;
                    EXCEPTION
                       WHEN OTHERS THEN
-                        L_MSG       := SUBSTR(SQLERRM, 1, 500);
+                        IF L_MSG IS NULL THEN
+                           L_MSG := SUBSTR(SQLERRM, 1, 500);
+                        END IF;
                         X_ERR_COUNT := X_ERR_COUNT + 1;
                         RAISE L_EXCEPTION;
                   END;
