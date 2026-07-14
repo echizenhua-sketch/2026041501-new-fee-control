@@ -25,7 +25,9 @@ if (-not (Test-Path -LiteralPath $releaseSql)) {
     $releaseText = Get-Content -LiteralPath $releaseSql -Raw
     Assert-Contains 'release script' $releaseText 'ALTER TABLE\s+EMSTOERP\.CUX_PAYMENT_SCHEDULES\s+ADD\s+SOURCE_CODE\s+VARCHAR2\(30\)'
     Assert-Contains 'release script' $releaseText "COMMENT ON COLUMN\s+EMSTOERP\.CUX_PAYMENT_SCHEDULES\.SOURCE_CODE\s+IS\s+'付款计划来源系统代码"
-    Assert-Contains 'release script' $releaseText "UPDATE\s+EMSTOERP\.CUX_PAYMENT_SCHEDULES\s+SET\s+SOURCE_CODE\s*=\s*'N_HEC'"
+    Assert-Contains 'release script' $releaseText "UPDATE\s+EMSTOERP\.CUX_PAYMENT_SCHEDULES\s+T\s+SET\s+T\.SOURCE_CODE\s*=\s*'N_HEC'"
+    Assert-Contains 'release script' $releaseText "T\.SOURCE_CODE\s+IS\s+NULL\s*\r?\n\s*AND\s+T\.SOURCE_ID\s+IS\s+NOT\s+NULL"
+    Assert-Contains 'release script' $releaseText "T\.SOURCE_CODE\s*=\s*'N_HEC'\s*\r?\n\s*AND\s+T\.SOURCE_ID\s+IS\s+NULL"
     Assert-Contains 'release script' $releaseText "DBMS_OUTPUT\.PUT_LINE\('SOURCE_CODE column added\.'\)"
     Assert-Contains 'release script' $releaseText 'EXIT;'
 }

@@ -30,15 +30,35 @@ END;
 /
 
 PROMPT ============================================================
-PROMPT Backfill NULL SOURCE_CODE as N_HEC for historical rows
+PROMPT Correct SOURCE_CODE values not belonging to N_HEC
 PROMPT ============================================================
 
 DECLARE
    L_ROW_COUNT NUMBER;
 BEGIN
-   UPDATE EMSTOERP.CUX_PAYMENT_SCHEDULES
-      SET SOURCE_CODE = 'N_HEC'
-    WHERE SOURCE_CODE IS NULL;
+   -- 1. SOURCE_ID 为空的历史付款计划不属于 N_HEC 来源，纠正旧脚本误回填数据。
+   UPDATE EMSTOERP.CUX_PAYMENT_SCHEDULES T
+      SET T.SOURCE_CODE = NULL
+    WHERE T.SOURCE_CODE = 'N_HEC'
+      AND T.SOURCE_ID IS NULL;
+
+   L_ROW_COUNT := SQL%ROWCOUNT;
+   DBMS_OUTPUT.PUT_LINE('SOURCE_CODE reset non N_HEC rows=' || L_ROW_COUNT);
+END;
+/
+
+PROMPT ============================================================
+PROMPT Backfill SOURCE_CODE as N_HEC only for SOURCE_ID rows
+PROMPT ============================================================
+
+DECLARE
+   L_ROW_COUNT NUMBER;
+BEGIN
+   -- 2. 只有 SOURCE_ID 不为空的付款计划才按新费控来源 N_HEC 处理。
+   UPDATE EMSTOERP.CUX_PAYMENT_SCHEDULES T
+      SET T.SOURCE_CODE = 'N_HEC'
+    WHERE T.SOURCE_CODE IS NULL
+      AND T.SOURCE_ID IS NOT NULL;
 
    L_ROW_COUNT := SQL%ROWCOUNT;
    DBMS_OUTPUT.PUT_LINE('SOURCE_CODE backfill rows=' || L_ROW_COUNT);
@@ -68,10 +88,12 @@ SELECT OWNER,
    AND COLUMN_NAME = 'SOURCE_CODE';
 
 SELECT SOURCE_CODE,
+       CASE WHEN SOURCE_ID IS NULL THEN 'SOURCE_ID_NULL' ELSE 'SOURCE_ID_NOT_NULL' END SOURCE_ID_FLAG,
        COUNT(1) ROW_COUNT
   FROM EMSTOERP.CUX_PAYMENT_SCHEDULES
- GROUP BY SOURCE_CODE
- ORDER BY SOURCE_CODE;
+ GROUP BY SOURCE_CODE,
+          CASE WHEN SOURCE_ID IS NULL THEN 'SOURCE_ID_NULL' ELSE 'SOURCE_ID_NOT_NULL' END
+ ORDER BY SOURCE_CODE, SOURCE_ID_FLAG;
 
 COMMIT;
 
