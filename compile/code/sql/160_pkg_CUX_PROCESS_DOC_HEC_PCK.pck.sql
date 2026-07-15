@@ -429,16 +429,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-17   echizen_hua       Creation
    ===============================================================*/
-      PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+         PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
                                               P_DOC_TYPE      IN VARCHAR2,
-                                              P_COMPANY_CODE  IN NUMBER DEFAULT NULL,
                                               X_RETURN_STATUS OUT NOCOPY VARCHAR2,
                                               X_MSG_DATA      OUT NOCOPY VARCHAR2) IS
    -- 1. 阶段二：付款计划存在性校验已迁移到独立包。
    BEGIN
       CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       => P_BIZ_NUM,
                                                                             P_DOC_TYPE      => P_DOC_TYPE,
-                                                                            P_COMPANY_CODE  => P_COMPANY_CODE,
                                                                             X_RETURN_STATUS => X_RETURN_STATUS,
                                                                             X_MSG_DATA      => X_MSG_DATA);
    END VALIDATE_PAYMENT_SCHEDULE_EXISTS;
