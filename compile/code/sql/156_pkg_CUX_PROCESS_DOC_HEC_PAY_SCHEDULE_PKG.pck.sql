@@ -1,0 +1,3195 @@
+CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
+   /*===============================================================
+             Copyright (C) Alpha Technology Co., Ltd.
+                            AllRights Reserved
+   *===============================================================
+   *    Program Name:   CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   HEC 付款计划业务流独立包。
+   *                    从 CUX_PROCESS_DOC_HEC_PCK 阶段二拆分，
+   *                    负责付款计划锁定、创建、更新与并发入口处理。
+   *
+   *    Update History
+   *    Version     Date          Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出付款计划流程。
+   *===============================================================*/
+
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
+                                       RETCODE      OUT NOCOPY VARCHAR2,
+                                       P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                       P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
+                                       P_USER        IN VARCHAR2 DEFAULT NULL,
+                                       P_ALLOW_FULL_RUN IN VARCHAR2 DEFAULT 'N',
+                                       P_MAX_ROWS    IN NUMBER DEFAULT NULL);
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF       OUT NOCOPY VARCHAR2,
+                                          RETCODE      OUT NOCOPY VARCHAR2,
+                                          P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                          P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
+                                          P_USER        IN VARCHAR2 DEFAULT NULL);
+   PROCEDURE PROCESS_REIMB_PAYMENT_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
+                                            X_RETURN_MSG    OUT VARCHAR2,
+                                            X_ERR_COUNT     OUT NUMBER,
+                                            P_COMPANY_CODE  IN NUMBER,
+                                            P_ORG_ID        IN NUMBER,
+                                            P_INVOICE_NUM   IN VARCHAR2,
+                                            P_USER          IN VARCHAR2 DEFAULT NULL,
+                                            P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL);
+   PROCEDURE CREATE_PAY_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
+                             X_RETURN_MSG    OUT VARCHAR2,
+                             X_ERR_COUNT     OUT NUMBER,
+                             P_ORG_ID        IN NUMBER,
+                             P_INVOICE_NUM   IN VARCHAR2,
+                             P_USER          IN VARCHAR2 DEFAULT NULL,
+                             P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
+                             P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL);
+   PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+                                              P_DOC_TYPE      IN VARCHAR2,
+                                              X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                              X_MSG_DATA      OUT NOCOPY VARCHAR2);
+   PROCEDURE LOG_PAY_SCHEDULE_DML(P_ACTION      IN VARCHAR2,
+                                  P_INVOICE_ID  IN NUMBER,
+                                  P_PAYMENT_NUM IN NUMBER DEFAULT NULL,
+                                  P_AMOUNT      IN NUMBER DEFAULT NULL,
+                                  P_CONTEXT     IN VARCHAR2 DEFAULT NULL);
+   PROCEDURE BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      IN VARCHAR2,
+                                            P_CONTEXT     IN VARCHAR2,
+                                            P_INVOICE_ID  IN NUMBER,
+                                            P_PAYMENT_NUM IN NUMBER DEFAULT NULL,
+                                            P_AMOUNT      IN NUMBER DEFAULT NULL,
+                                            P_SNAPSHOT_STAGE IN VARCHAR2 DEFAULT 'BEFORE');
+   PROCEDURE FREEZE_PAY_SCHEDULE_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                       X_MSG_DATA      OUT NOCOPY VARCHAR2,
+                                       X_LOCK_COUNT    OUT NOCOPY NUMBER,
+                                       P_COMPANY_CODE  IN NUMBER,
+                                       P_INVOICE_NUM   IN VARCHAR2,
+                                       P_USER          IN VARCHAR2,
+                                       P_MAX_ROWS      IN NUMBER DEFAULT NULL);
+   PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
+                                       P_RELEASE_MSG  IN VARCHAR2);
+
+END CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG;
+/
+CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
+   /*===============================================================
+             Copyright (C) Alpha Technology Co., Ltd.
+                            AllRights Reserved
+   *===============================================================
+   *    Program Name:   CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   HEC 付款计划业务流实现。
+   *===============================================================*/
+
+   -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
+   G_PKG_NAME   CONSTANT VARCHAR2(50) := 'CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG';
+   G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
+   G_DOC_SOURCE CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_DOC_SOURCE;
+   G_STATUS_NEW      CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_STATUS_NEW;
+   G_STATUS_COMPLETE CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_STATUS_COMPLETE;
+   G_STATUS_ERROR    CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_STATUS_ERROR;
+   G_PAY_STATUS_UNPROCESS        CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_UNPROCESS;
+   G_PAY_STATUS_SUCCESS          CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_SUCCESS;
+   G_PAY_STATUS_FAILED           CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_FAILED;
+   G_PAY_STATUS_LEGACY_UNPROCESS CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_LEGACY_UNPROCESS;
+   G_PAY_STATUS_LEGACY_SUCCESS   CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_LEGACY_SUCCESS;
+   G_PAY_STATUS_LEGACY_FAILED    CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_LEGACY_FAILED;
+
+   PROCEDURE LOG_PAY_SCHEDULE(P_MSG IN VARCHAR2) IS
+   BEGIN
+      -- 付款计划迁移逻辑保留原模块输出习惯，这里统一落到 HEC 工具包日志方法。
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => P_MSG, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      -- 日志失败不能反向影响付款计划主流程，保持原包日志吞异常语义。
+      WHEN OTHERS THEN
+         NULL;
+   END LOG_PAY_SCHEDULE;
+   FUNCTION GET_PAY_SCHED_LOCK_REQUEST_ID RETURN NUMBER IS
+      L_REQUEST_ID NUMBER;
+   BEGIN
+      -- 并发程序运行时统一使用包级请求 ID，确保锁定、处理、释放三段链路使用同一请求号。
+      IF NVL(G_REQUEST_ID, -1) >= 0 THEN
+         L_REQUEST_ID := G_REQUEST_ID;
+      -- 本地脚本或手工调试没有并发请求号时，使用负 SID 避免与真实请求号冲突。
+      ELSE
+         L_REQUEST_ID := -1 * TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'));
+      END IF;
+
+      -- 返回统一锁请求号，供 FREEZE/UPDATE/RELEASE 三段链路使用。
+      RETURN L_REQUEST_ID;
+   END GET_PAY_SCHED_LOCK_REQUEST_ID;
+   FUNCTION GET_REQUEST_ARGUMENT(P_PARAM_NAME IN VARCHAR2) RETURN VARCHAR2 IS
+         L_ARGUMENT_POSITION NUMBER;
+         L_VALUE             VARCHAR2(240);
+      -- GET_REQUEST_ARGUMENT 根据 SRS 参数名称读取并发请求实参，解决 CHR(0) 空参数传递问题。
+      BEGIN
+         SELECT ARGUMENT_POSITION
+           INTO L_ARGUMENT_POSITION
+           FROM (SELECT FDFCU.END_USER_COLUMN_NAME,
+                        ROW_NUMBER() OVER(ORDER BY FDFCU.COLUMN_SEQ_NUM,
+                                                  FDFCU.APPLICATION_COLUMN_NAME) ARGUMENT_POSITION
+                   FROM FND_CONCURRENT_PROGRAMS FCP,
+                        FND_DESCR_FLEX_COL_USAGE_VL FDFCU
+                  WHERE FDFCU.DESCRIPTIVE_FLEXFIELD_NAME = '$SRS$.' || FCP.CONCURRENT_PROGRAM_NAME
+                    AND FCP.CONCURRENT_PROGRAM_NAME = 'CUX_PROCESS_DOC_HEC_PAY'
+                    AND FDFCU.ENABLED_FLAG = 'Y')
+          WHERE END_USER_COLUMN_NAME = P_PARAM_NAME;
+
+         -- 动态读取 FND_CONCURRENT_REQUESTS.ARGUMENTn，n 来自 SRS 参数定义顺序。
+         EXECUTE IMMEDIATE 'SELECT ARGUMENT' || L_ARGUMENT_POSITION ||
+                           ' FROM FND_CONCURRENT_REQUESTS WHERE REQUEST_ID = :1'
+            INTO L_VALUE
+            USING FND_GLOBAL.CONC_REQUEST_ID;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '读取付款计划并发参数，REQUEST_ID=' ||
+                 FND_GLOBAL.CONC_REQUEST_ID || '，PARAM=' || P_PARAM_NAME ||
+                 '，ARGUMENT_COLUMN=ARGUMENT' || L_ARGUMENT_POSITION ||
+                 '，VALUE=' || NVL(L_VALUE, 'NULL'), P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+         -- 返回当前计算或处理结果，供上层流程继续判断。
+         RETURN L_VALUE;
+      EXCEPTION
+         WHEN OTHERS THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '读取付款计划并发参数失败，REQUEST_ID=' ||
+                    FND_GLOBAL.CONC_REQUEST_ID || '，PARAM=' || P_PARAM_NAME ||
+                    '，错误：' || SQLERRM, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+            -- 返回当前计算或处理结果，供上层流程继续判断。
+            RETURN NULL;
+      END GET_REQUEST_ARGUMENT;
+   FUNCTION GET_PAY_SCHED_CROSS_AMOUNT(P_INVOICE_NUMBER IN VARCHAR2,
+                             P_VENDOR_ID      IN NUMBER DEFAULT NULL,
+                             P_SHORT_CODE     IN NUMBER,
+                             P_UPDATE_FLAG    IN VARCHAR2,
+                             P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) RETURN NUMBER IS
+      L_CROSS_AMOUNT NUMBER;
+
+   -- GET_PAY_SCHED_CROSS_AMOUNT 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      SELECT NVL(SUM(CPS.PAYMENT_AMOUNT), 0)
+        INTO L_CROSS_AMOUNT
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE
+         AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
+         AND CPS.ORG_ID = P_SHORT_CODE
+         AND CPS.UPDATE_FLAG = P_UPDATE_FLAG
+         AND (P_LOCK_REQUEST_ID IS NULL OR
+             (CPS.OBJECT_VERSION_NUMBER = 2 AND
+             CPS.REQUEST_ID = P_LOCK_REQUEST_ID))
+         AND CPS.INT_STATUS NOT IN (G_PAY_STATUS_SUCCESS, G_PAY_STATUS_LEGACY_SUCCESS);
+      -- 返回当前计算或处理结果，供上层流程继续判断。
+      RETURN L_CROSS_AMOUNT;
+   END;
+   PROCEDURE UPDATE_PAY_SCHED_STATUS(X_RETURN_STATUS  OUT VARCHAR2,
+                                   X_RETURN_MSG     OUT VARCHAR2,
+                                   P_INVOICE_NUMBER IN VARCHAR2,
+                                   P_VENDOR_ID      IN NUMBER DEFAULT NULL,
+                                   P_SHORT_CODE     IN NUMBER,
+                                   P_UPDATE_FLAG    IN VARCHAR2,
+                                   P_STATUS_CODE    IN VARCHAR2,
+                                   P_ERROR_MSG      IN VARCHAR2 DEFAULT NULL,
+                                   P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+      L_ROW_COUNT NUMBER := 0;
+   -- UPDATE_PAY_SCHED_STATUS 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.ASSERT_HEC_STATUS(P_DOMAIN => 'PAY_SCHEDULE',
+                        P_STATUS => P_STATUS_CODE,
+                        P_MODULE => 'UPDATE_PAY_SCHED_STATUS');
+      LOG_PAY_SCHEDULE('回写付款计划中间表状态，INVOICE_NUMBER=' || P_INVOICE_NUMBER ||
+                       '，VENDOR_ID=' || NVL(TO_CHAR(P_VENDOR_ID), 'ALL') ||
+                       '，SHORT_CODE=' || P_SHORT_CODE ||
+                       '，UPDATE_FLAG=' || P_UPDATE_FLAG ||
+                       '，STATUS=' || P_STATUS_CODE ||
+                       '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'));
+
+      -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
+      UPDATE CUX_PAYMENT_SCHEDULES CPS
+         SET CPS.INT_STATUS = P_STATUS_CODE,
+             CPS.INT_MES    = P_ERROR_MSG,
+             CPS.LAST_UPDATE_DATE = SYSDATE
+       WHERE CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE
+         AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
+         AND CPS.ORG_ID = P_SHORT_CODE
+         AND CPS.UPDATE_FLAG = P_UPDATE_FLAG
+         AND (P_LOCK_REQUEST_ID IS NULL OR
+             (CPS.OBJECT_VERSION_NUMBER = 2 AND
+             CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+
+      L_ROW_COUNT := SQL%ROWCOUNT;
+
+      -- 执行当前业务步骤，后续根据返回结果继续处理。
+      LOG_PAY_SCHEDULE('付款计划中间表状态回写完成，影响行数=' || L_ROW_COUNT ||
+                       '，INVOICE_NUMBER=' || P_INVOICE_NUMBER);
+
+      IF L_ROW_COUNT = 0 THEN
+         LOG_PAY_SCHEDULE('付款计划中间表状态回写未命中记录，可能原因：记录非本请求锁定、已被释放或状态已变化；INVOICE_NUMBER=' ||
+                          P_INVOICE_NUMBER ||
+                          '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'));
+      END IF;
+   -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := 'E';
+         X_RETURN_MSG    := SUBSTR(SQLERRM, 1, 2000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款计划中间表状态回写异常：' || SQLCODE || SQLERRM ||
+                 '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'UPDATE_PAY_SCHED_STATUS', P_PACKAGE_NAME => G_PKG_NAME);
+   END;
+
+   PROCEDURE LOCK_AP_INVOICE_PAY_SCHEDULE(P_INVOICE_ID    IN NUMBER,
+                                          X_RETURN_STATUS OUT VARCHAR2,
+                                          X_MSG_DATA      OUT VARCHAR2) IS
+      L_INVOICE_ID NUMBER;
+   -- LOCK_AP_INVOICE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      X_MSG_DATA      := NULL;
+
+      SELECT AIA.INVOICE_ID
+        INTO L_INVOICE_ID
+        FROM AP_INVOICES_ALL AIA
+       WHERE AIA.INVOICE_ID = P_INVOICE_ID
+         AND AIA.CANCELLED_DATE IS NULL
+       FOR UPDATE NOWAIT;
+   -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+   EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := '发票不存在或已取消，不允许维护付款计划，INVOICE_ID=' || P_INVOICE_ID;
+      -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := CASE
+                               -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+                               WHEN SQLCODE = -54 THEN
+                                '锁定发票付款计划失败：发票正在被其他请求处理，请稍后重试，INVOICE_ID=' || P_INVOICE_ID || '，错误：' || SQLERRM
+                               ELSE
+                                '锁定发票付款计划失败，INVOICE_ID=' || P_INVOICE_ID || '，错误：' || SQLERRM
+                            END;
+   END LOCK_AP_INVOICE_PAY_SCHEDULE;
+   PROCEDURE VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    IN NUMBER,
+                                        P_PAYMENT_NUM   IN NUMBER DEFAULT NULL,
+                                        P_ACTION_CODE   IN VARCHAR2,
+                                        P_HANDLE_AMOUNT IN NUMBER DEFAULT NULL,
+                                        X_RETURN_STATUS OUT VARCHAR2,
+                                        X_MSG_DATA      OUT VARCHAR2) IS
+      L_COUNT          NUMBER;
+      L_PAID_COUNT     NUMBER := 0;
+      L_PUSHED_COUNT   NUMBER := 0;
+      L_AMOUNT_OK_COUNT NUMBER := 0;
+   -- VALIDATE_PAY_SCHEDULE_EDIT 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      X_MSG_DATA      := NULL;
+
+      SELECT COUNT(1)
+        INTO L_COUNT
+        FROM AP_INVOICES_ALL AIA
+       WHERE AIA.INVOICE_ID = P_INVOICE_ID
+         AND AIA.CANCELLED_DATE IS NULL;
+
+      -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+      IF L_COUNT = 0 THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := '发票不存在或已取消，不允许维护付款计划，INVOICE_ID=' || P_INVOICE_ID;
+         -- 返回当前计算或处理结果，供上层流程继续判断。
+         RETURN;
+      END IF;
+
+      /**
+       * @Description
+          v1.1 2026-05-10 19:30:00 合并付款计划已支付、已推资金和金额充足性校验，
+                                  减少循环拆分时 AP_PAYMENT_SCHEDULES_ALL 重复访问次数。
+       * @Author echizen_hua
+       * @Date 2026-05-10 19:30:00
+       **/
+      SELECT NVL(SUM(CASE
+                        WHEN NVL(APS.PAYMENT_STATUS_FLAG, 'N') = 'Y' THEN
+                         1
+                        ELSE
+                         0
+                     END), 0),
+             NVL(SUM(CASE
+                        WHEN NVL(APS.ATTRIBUTE1, 'N') <> 'N' THEN
+                         1
+                        ELSE
+                         0
+                     END), 0),
+             NVL(SUM(CASE
+                        -- 捕获当前处理节点异常，回滚未完成变更并回写错误信息。
+                        WHEN P_PAYMENT_NUM IS NOT NULL AND NVL(P_HANDLE_AMOUNT, 0) > 0 AND
+                             APS.PAYMENT_NUM = P_PAYMENT_NUM AND
+                             APS.AMOUNT_REMAINING >= P_HANDLE_AMOUNT THEN
+                         1
+                        ELSE
+                         0
+                     END), 0)
+        INTO L_PAID_COUNT,
+             L_PUSHED_COUNT,
+             L_AMOUNT_OK_COUNT
+        FROM AP_PAYMENT_SCHEDULES_ALL APS
+       WHERE APS.INVOICE_ID = P_INVOICE_ID
+         AND (P_PAYMENT_NUM IS NULL OR APS.PAYMENT_NUM = P_PAYMENT_NUM);
+
+      -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+      IF L_PAID_COUNT > 0 THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := '付款计划已支付，不允许维护，INVOICE_ID=' || P_INVOICE_ID ||
+                            '，PAYMENT_NUM=' || NVL(TO_CHAR(P_PAYMENT_NUM), 'ALL');
+         -- 返回当前计算或处理结果，供上层流程继续判断。
+         RETURN;
+      END IF;
+
+      IF L_PUSHED_COUNT > 0 THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := '付款计划已推送资金系统，不允许维护，INVOICE_ID=' || P_INVOICE_ID ||
+                            '，PAYMENT_NUM=' || NVL(TO_CHAR(P_PAYMENT_NUM), 'ALL');
+         RETURN;
+      END IF;
+
+      IF P_PAYMENT_NUM IS NOT NULL AND NVL(P_HANDLE_AMOUNT, 0) > 0 AND L_AMOUNT_OK_COUNT = 0 THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := '付款计划剩余金额不足，不允许拆分，INVOICE_ID=' || P_INVOICE_ID ||
+                            '，PAYMENT_NUM=' || P_PAYMENT_NUM ||
+                            '，HANDLE_AMOUNT=' || P_HANDLE_AMOUNT;
+      END IF;
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := '校验付款计划维护安全性失败，INVOICE_ID=' || P_INVOICE_ID ||
+                            '，ACTION=' || P_ACTION_CODE || '，错误：' || SQLERRM;
+   END VALIDATE_PAY_SCHEDULE_EDIT;
+   PROCEDURE VALIDATE_PAY_SCHEDULE_SUMMARY(P_INVOICE_ID    IN NUMBER,
+                                            X_RETURN_STATUS OUT VARCHAR2,
+                                            X_MSG_DATA      OUT VARCHAR2) IS
+      L_NEG_COUNT NUMBER;
+      L_INVOICE_TYPE_LOOKUP_CODE AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE%TYPE;
+   -- VALIDATE_PAY_SCHEDULE_SUMMARY 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      X_MSG_DATA      := NULL;
+
+      -- 1. 贷项发票标准付款计划允许为负数，普通发票仍继续执行负数防护。
+      SELECT MAX(AIA.INVOICE_TYPE_LOOKUP_CODE)
+        INTO L_INVOICE_TYPE_LOOKUP_CODE
+        FROM AP_INVOICES_ALL AIA
+       WHERE AIA.INVOICE_ID = P_INVOICE_ID;
+
+      IF L_INVOICE_TYPE_LOOKUP_CODE = 'CREDIT' THEN
+         LOG_PAY_SCHEDULE('贷项发票允许负数付款计划，INVOICE_ID=' || P_INVOICE_ID ||
+                          '，INVOICE_TYPE_LOOKUP_CODE=' ||
+                          L_INVOICE_TYPE_LOOKUP_CODE);
+         RETURN;
+      END IF;
+
+      -- 2. 非贷项发票不允许直接 DML 后产生负数付款计划。
+      SELECT COUNT(1)
+        INTO L_NEG_COUNT
+        FROM AP_PAYMENT_SCHEDULES_ALL APS
+       WHERE APS.INVOICE_ID = P_INVOICE_ID
+         AND (NVL(APS.GROSS_AMOUNT, 0) < 0 OR
+             NVL(APS.AMOUNT_REMAINING, 0) < 0 OR
+             NVL(APS.INV_CURR_GROSS_AMOUNT, 0) < 0);
+
+      -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+      IF L_NEG_COUNT > 0 THEN
+         X_RETURN_STATUS := 'E';
+         X_MSG_DATA      := '付款计划金额出现负数，不允许提交，INVOICE_ID=' || P_INVOICE_ID;
+      END IF;
+   -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := 'E';
+          X_MSG_DATA      := '校验付款计划汇总失败，INVOICE_ID=' || P_INVOICE_ID || '，错误：' || SQLERRM;
+   END VALIDATE_PAY_SCHEDULE_SUMMARY;
+   PROCEDURE LOG_PAY_SCHEDULE_DML(P_ACTION      IN VARCHAR2,
+                                  P_INVOICE_ID  IN NUMBER,
+                                  P_PAYMENT_NUM IN NUMBER DEFAULT NULL,
+                                  P_AMOUNT      IN NUMBER DEFAULT NULL,
+                                  P_CONTEXT     IN VARCHAR2 DEFAULT NULL) IS
+   -- LOG_PAY_SCHEDULE_DML 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      LOG_PAY_SCHEDULE('AP_PAYMENT_SCHEDULES_ALL DML，ACTION=' || P_ACTION ||
+                       '，INVOICE_ID=' || P_INVOICE_ID ||
+                       '，PAYMENT_NUM=' || NVL(TO_CHAR(P_PAYMENT_NUM), 'NULL') ||
+                       '，AMOUNT=' || NVL(TO_CHAR(P_AMOUNT), 'NULL') ||
+                       '，CONTEXT=' || NVL(P_CONTEXT, 'NULL'));
+   -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+   EXCEPTION
+      WHEN OTHERS THEN
+         NULL;
+   END LOG_PAY_SCHEDULE_DML;
+   PROCEDURE BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      IN VARCHAR2,
+                                            P_CONTEXT     IN VARCHAR2,
+                                            P_INVOICE_ID  IN NUMBER,
+                                            P_PAYMENT_NUM IN NUMBER DEFAULT NULL,
+                                            P_AMOUNT      IN NUMBER DEFAULT NULL,
+                                            P_SNAPSHOT_STAGE IN VARCHAR2 DEFAULT 'BEFORE') IS
+      L_ROW_COUNT  NUMBER := 0;
+      L_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+   -- BACKUP_PAY_SCHEDULE_BEFORE_DML 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      INSERT INTO CUX_AP_PAY_SCHED_BAK
+         (BACKUP_ID,
+          BACKUP_DATE,
+          REQUEST_ID,
+          ACTION_CODE,
+          CONTEXT_CODE,
+          SNAPSHOT_STAGE,
+          INVOICE_ID,
+          PAYMENT_NUM,
+          APS_ROWID,
+          DUE_DATE,
+          GROSS_AMOUNT,
+          AMOUNT_REMAINING,
+          INV_CURR_GROSS_AMOUNT,
+          PAYMENT_STATUS_FLAG,
+          HOLD_FLAG,
+          ATTRIBUTE1,
+          ATTRIBUTE2,
+          ATTRIBUTE3,
+          ATTRIBUTE4,
+          CHANGE_AMOUNT,
+          SNAPSHOT_DATA,
+          CREATED_BY,
+          CREATION_DATE,
+          LAST_UPDATED_BY,
+          LAST_UPDATE_DATE,
+          LAST_UPDATE_LOGIN)
+         -- 读取当前步骤需要的主数据或金额汇总，用于后续业务校验。
+         SELECT CUX_AP_PAY_SCHED_BAK_S.NEXTVAL,
+                SYSDATE,
+                L_REQUEST_ID,
+                SUBSTRB(P_ACTION, 1, 100),
+                SUBSTRB(P_CONTEXT, 1, 100),
+                SUBSTRB(NVL(P_SNAPSHOT_STAGE, 'BEFORE'), 1, 30),
+                APS.INVOICE_ID,
+                APS.PAYMENT_NUM,
+                APS.ROWID,
+                APS.DUE_DATE,
+                APS.GROSS_AMOUNT,
+                APS.AMOUNT_REMAINING,
+                APS.INV_CURR_GROSS_AMOUNT,
+                APS.PAYMENT_STATUS_FLAG,
+                APS.HOLD_FLAG,
+                APS.ATTRIBUTE1,
+                APS.ATTRIBUTE2,
+                APS.ATTRIBUTE3,
+                APS.ATTRIBUTE4,
+                P_AMOUNT,
+                SUBSTRB('DUE_DATE=' || TO_CHAR(APS.DUE_DATE, 'YYYY-MM-DD') ||
+                        ';GROSS_AMOUNT=' || APS.GROSS_AMOUNT ||
+                        ';AMOUNT_REMAINING=' || APS.AMOUNT_REMAINING ||
+                        ';INV_CURR_GROSS_AMOUNT=' || APS.INV_CURR_GROSS_AMOUNT ||
+                        ';PAYMENT_STATUS_FLAG=' || APS.PAYMENT_STATUS_FLAG ||
+                        ';HOLD_FLAG=' || APS.HOLD_FLAG ||
+                        ';ATTRIBUTE1=' || APS.ATTRIBUTE1 ||
+                        ';ATTRIBUTE2=' || APS.ATTRIBUTE2 ||
+                        ';ATTRIBUTE3=' || APS.ATTRIBUTE3 ||
+                        ';ATTRIBUTE4=' || APS.ATTRIBUTE4 ||
+                        ';CHANGE_AMOUNT=' || P_AMOUNT,
+                        1,
+                        4000),
+                FND_GLOBAL.USER_ID,
+                SYSDATE,
+                FND_GLOBAL.USER_ID,
+                SYSDATE,
+                FND_GLOBAL.LOGIN_ID
+           FROM AP_PAYMENT_SCHEDULES_ALL APS
+          WHERE APS.INVOICE_ID = P_INVOICE_ID
+            AND (P_PAYMENT_NUM IS NULL OR APS.PAYMENT_NUM = P_PAYMENT_NUM);
+
+      L_ROW_COUNT := SQL%ROWCOUNT;
+
+      -- 执行当前业务步骤，后续根据返回结果继续处理。
+      LOG_PAY_SCHEDULE('付款计划DML前快照完成，ACTION=' || P_ACTION ||
+                       '，STAGE=' || NVL(P_SNAPSHOT_STAGE, 'BEFORE') ||
+                       '，CONTEXT=' || P_CONTEXT ||
+                       '，INVOICE_ID=' || P_INVOICE_ID ||
+                       '，PAYMENT_NUM=' || NVL(TO_CHAR(P_PAYMENT_NUM), 'ALL') ||
+                       '，快照行数=' || L_ROW_COUNT);
+   -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+   EXCEPTION
+      WHEN OTHERS THEN
+         LOG_PAY_SCHEDULE('付款计划DML前快照失败，ACTION=' || P_ACTION ||
+                          '，STAGE=' || NVL(P_SNAPSHOT_STAGE, 'BEFORE') ||
+                          '，CONTEXT=' || P_CONTEXT ||
+                          '，INVOICE_ID=' || P_INVOICE_ID ||
+                          '，PAYMENT_NUM=' || NVL(TO_CHAR(P_PAYMENT_NUM), 'ALL') ||
+                          '，错误：' || SQLCODE || SQLERRM ||
+                          '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+         RAISE;
+   END BACKUP_PAY_SCHEDULE_BEFORE_DML;
+   PROCEDURE FREEZE_PAY_SCHEDULE_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                       X_MSG_DATA      OUT NOCOPY VARCHAR2,
+                                       X_LOCK_COUNT    OUT NOCOPY NUMBER,
+                                       P_COMPANY_CODE  IN NUMBER,
+                                       P_INVOICE_NUM   IN VARCHAR2,
+                                       P_USER          IN VARCHAR2,
+                                       P_MAX_ROWS      IN NUMBER DEFAULT NULL) IS
+       TYPE T_INTERFACE_ID_TBL IS TABLE OF CUX_PAYMENT_SCHEDULES.INTERFACE_ID%TYPE INDEX BY PLS_INTEGER;
+
+       L_INTERFACE_IDS   T_INTERFACE_ID_TBL;
+       L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+       L_LOCK_ARRAY_SIZE NUMBER := 200;
+       L_LOCK_LOOP_BOOL  BOOLEAN;
+       L_FETCH_LIMIT     NUMBER;
+       L_EFFECTIVE_MAX_ROWS NUMBER;
+       PRAGMA AUTONOMOUS_TRANSACTION;
+
+        CURSOR CUR_LOCK_PAY IS
+         SELECT CPS.INTERFACE_ID
+             FROM CUX_PAYMENT_SCHEDULES CPS
+            WHERE (P_COMPANY_CODE IS NULL OR
+                 /**
+                  * @Description
+                     v1.3 2026-05-09 12:55:00 CUX_PAYMENT_SCHEDULES.ORG_ID 与 P_COMPANY_CODE 均为 NUMBER，
+                                             改为数字等值条件，避免对中间表列做 TO_CHAR 影响索引选择。
+                  * @Author echizen_hua
+                  * @Date 2026-05-09 12:55:00
+                  **/
+                 CPS.ORG_ID = P_COMPANY_CODE)
+             -- 1.1 付款计划处理仅锁定 HEC 来源数据，避免处理其它来源接口行。
+             AND CPS.SOURCE_CODE = G_DOC_SOURCE
+             AND (CPS.ATTRIBUTE4 = P_USER OR P_USER IS NULL)
+             AND NVL(CPS.OBJECT_VERSION_NUMBER, 1) <> 2
+             -- V1.4 2026-05-10 echizen_hua: 付款计划锁定使用显式 OR 判断，替代 EXPENSE_DOC_NUM = NVL(P, EXPENSE_DOC_NUM)，并保留参数为空时只处理有单号数据的原语义。
+             AND ((((P_INVOICE_NUM IS NULL AND CPS.EXPENSE_DOC_NUM IS NOT NULL) OR CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM)
+                  AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                         G_PAY_STATUS_FAILED,
+                                         G_PAY_STATUS_LEGACY_UNPROCESS,
+                                         G_PAY_STATUS_LEGACY_FAILED)
+                  AND CPS.UPDATE_FLAG IN ('N', 'Y')
+                  AND CPS.EXPENSE_DOC_NUM IS NOT NULL)
+               OR (P_INVOICE_NUM IS NULL
+                  /**
+                   * @Description
+                      v1.2 2026-05-09 10:30:00 无发票号更新付款计划允许 FAILED 状态重跑；
+                                              与 CREATE/UPDATE 付款计划分支的错误重跑口径保持一致。
+                   * @Author echizen_hua
+                   * @Date 2026-05-09 10:30:00
+                   **/
+                  AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                         G_PAY_STATUS_FAILED,
+                                         G_PAY_STATUS_LEGACY_UNPROCESS,
+                                         G_PAY_STATUS_LEGACY_FAILED)
+                  AND CPS.UPDATE_FLAG = 'Y'
+                  AND CPS.EXPENSE_DOC_NUM IS NULL))
+           FOR UPDATE NOWAIT;
+    BEGIN
+       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+       X_MSG_DATA      := NULL;
+       X_LOCK_COUNT    := 0;
+
+      LOG_PAY_SCHEDULE('开始锁定 HEC 付款计划数据，P_COMPANY_CODE=' || P_COMPANY_CODE ||
+                       '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+                       '，P_USER=' || P_USER ||
+                       '，P_MAX_ROWS=' || NVL(TO_CHAR(P_MAX_ROWS), 'NULL') ||
+                       '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID);
+
+       /**
+        * @Description
+           v1.2 2026-05-09 12:45:00 付款计划锁定阶段增加 P_MAX_ROWS 批量上限；
+                                   默认 NULL 不限量，传入非正数时不锁定数据，避免误批量处理。
+        * @Author echizen_hua
+        * @Date 2026-05-09 12:45:00
+        **/
+       IF P_MAX_ROWS IS NOT NULL THEN
+          L_EFFECTIVE_MAX_ROWS := TRUNC(P_MAX_ROWS);
+       END IF;
+
+       IF P_MAX_ROWS IS NOT NULL AND L_EFFECTIVE_MAX_ROWS <= 0 THEN
+          LOG_PAY_SCHEDULE('付款计划 P_MAX_ROWS 非正数，本次不锁定数据，P_MAX_ROWS=' ||
+                           P_MAX_ROWS || '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID);
+          COMMIT;
+          RETURN;
+       END IF;
+
+       -- 1. 按原付款计划三段主逻辑的并集锁定数据：
+       --    UPDATE_FLAG=N 创建付款计划；UPDATE_FLAG=Y 且有发票号更新付款计划；
+       --    UPDATE_FLAG=Y 且无发票号按供应商余额拆分付款计划。
+       -- V1.1 2026-05-09 echizen_hua: 改为分批 FETCH + FORALL 锁定，
+       -- 避免一次性 BULK COLLECT 大量付款计划数据造成 PGA 压力。
+       OPEN CUR_LOCK_PAY;
+       LOOP
+          L_FETCH_LIMIT := L_LOCK_ARRAY_SIZE;
+          IF P_MAX_ROWS IS NOT NULL THEN
+             L_FETCH_LIMIT := LEAST(L_LOCK_ARRAY_SIZE,
+                                    GREATEST(L_EFFECTIVE_MAX_ROWS - X_LOCK_COUNT, 0));
+          END IF;
+
+          EXIT WHEN L_FETCH_LIMIT <= 0;
+
+          -- 分批读取并批量处理锁定数据，控制大批量请求的 PGA 和锁持有范围。
+          FETCH CUR_LOCK_PAY BULK COLLECT
+             INTO L_INTERFACE_IDS LIMIT L_FETCH_LIMIT;
+
+          IF L_INTERFACE_IDS.COUNT = 0 THEN
+             L_LOCK_LOOP_BOOL := TRUE;
+             EXIT;
+          END IF;
+
+          -- 2. 将抢到的记录标记为本请求处理中；后续游标只读取本请求 REQUEST_ID 锁定的数据。
+          FORALL I IN L_INTERFACE_IDS.FIRST .. L_INTERFACE_IDS.LAST
+             UPDATE CUX_PAYMENT_SCHEDULES CPS
+                SET CPS.OBJECT_VERSION_NUMBER = 2,
+                    CPS.REQUEST_ID            = L_LOCK_REQUEST_ID,
+                    CPS.INT_MES               = SUBSTRB('锁定处理中，请求ID=' || L_LOCK_REQUEST_ID,
+                                                        1,
+                                                        500),
+                    CPS.LAST_UPDATE_DATE      = SYSDATE
+              WHERE CPS.INTERFACE_ID = L_INTERFACE_IDS(I)
+               AND CPS.SOURCE_CODE = G_DOC_SOURCE;
+
+          X_LOCK_COUNT := X_LOCK_COUNT + SQL%ROWCOUNT;
+          L_LOCK_LOOP_BOOL := CUR_LOCK_PAY%NOTFOUND;
+          L_INTERFACE_IDS.DELETE;
+
+          EXIT WHEN L_LOCK_LOOP_BOOL OR
+                    (P_MAX_ROWS IS NOT NULL AND X_LOCK_COUNT >= L_EFFECTIVE_MAX_ROWS);
+       END LOOP;
+       -- 分批读取并批量处理锁定数据，控制大批量请求的 PGA 和锁持有范围。
+       CLOSE CUR_LOCK_PAY;
+
+       LOG_PAY_SCHEDULE('付款计划本次可锁定记录数=' || X_LOCK_COUNT ||
+                        '，P_MAX_ROWS=' || NVL(TO_CHAR(P_MAX_ROWS), 'NULL') ||
+                        '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID);
+
+       -- 提交当前自治事务或单据处理结果，固化状态回写和锁释放。
+       COMMIT;
+    EXCEPTION
+       WHEN OTHERS THEN
+          IF CUR_LOCK_PAY%ISOPEN THEN
+             CLOSE CUR_LOCK_PAY;
+          END IF;
+          -- 回滚当前单据未完成的 DML，防止部分写入造成数据不一致。
+          ROLLBACK;
+          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+          X_MSG_DATA      := CASE
+                                -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+                                WHEN SQLCODE = -54 THEN
+                                 '锁定 HEC 付款计划数据失败：数据正在被其他请求处理，请稍后重试，错误：' || SQLERRM
+                                ELSE
+                                 '锁定 HEC 付款计划数据失败：' || SQLCODE || SQLERRM
+                             END;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'FREEZE_PAY_SCHEDULE_DATA', P_PACKAGE_NAME => G_PKG_NAME);
+   END FREEZE_PAY_SCHEDULE_DATA;
+   PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
+                                       P_RELEASE_MSG  IN VARCHAR2) IS
+      L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+      PRAGMA AUTONOMOUS_TRANSACTION;
+   -- RELEASE_PAY_SCHEDULE_LOCK 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      LOG_PAY_SCHEDULE('释放 HEC 付款计划锁定，INTERFACE_ID=' ||
+                       NVL(TO_CHAR(P_INTERFACE_ID), 'ALL') ||
+                       '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID);
+
+      -- 只释放当前请求锁定的记录；已处理成 SUCCESS/FAILED 的业务结果不被解锁信息覆盖。
+      UPDATE CUX_PAYMENT_SCHEDULES CPS
+         SET CPS.OBJECT_VERSION_NUMBER = 1,
+             CPS.INT_MES = CASE
+                              WHEN CPS.INT_STATUS IN (G_PAY_STATUS_SUCCESS,
+                                                      G_PAY_STATUS_FAILED,
+                                                      G_PAY_STATUS_LEGACY_SUCCESS,
+                                                      G_PAY_STATUS_LEGACY_FAILED) THEN
+                               CPS.INT_MES
+                              ELSE
+                               SUBSTRB(P_RELEASE_MSG, 1, 500)
+                            END,
+             CPS.LAST_UPDATE_DATE = SYSDATE
+       WHERE (P_INTERFACE_ID IS NULL OR CPS.INTERFACE_ID = P_INTERFACE_ID)
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE
+         AND CPS.OBJECT_VERSION_NUMBER = 2
+         AND CPS.REQUEST_ID = L_LOCK_REQUEST_ID;
+
+      -- 提交当前自治事务或单据处理结果，固化状态回写和锁释放。
+      COMMIT;
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 回滚当前单据未完成的 DML，防止部分写入造成数据不一致。
+         ROLLBACK;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 付款计划锁失败：' || SQLCODE || SQLERRM ||
+                 '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'RELEASE_PAY_SCHEDULE_LOCK', P_PACKAGE_NAME => G_PKG_NAME);
+   END RELEASE_PAY_SCHEDULE_LOCK;
+   PROCEDURE CREATE_PAY_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
+                             X_RETURN_MSG    OUT VARCHAR2,
+                             X_ERR_COUNT     OUT NUMBER,
+                             P_ORG_ID        IN NUMBER,
+                             P_INVOICE_NUM   IN VARCHAR2,
+                             P_USER          IN VARCHAR2 DEFAULT NULL,
+                             P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
+                             P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL) IS
+
+      V_INTERFACE_ID NUMBER;
+      L_EFFECTIVE_PAY_SCHEDULE_NUM VARCHAR2(240) := NVL(P_PAY_SCHEDULE_NUM, P_INVOICE_NUM);
+      -- 创建付款计划头游标：一张 AP 发票对应一组 HEC 付款计划行，按发票号/供应商/公司编码聚合后处理。
+      CURSOR CUR_INS_SCHEDULE_HEADERS IS
+         SELECT DISTINCT CPS.EXPENSE_DOC_NUM,
+                         AIA.INVOICE_NUM     AP_INVOICE_NUM,
+                         CPS.VENDOR_ID,
+                         CPS.ORG_ID          SHORT_CODE,
+                         HOU.ORGANIZATION_ID ORG_ID,
+                         CPS.UPDATE_FLAG,
+                         AIA.INVOICE_AMOUNT  GROSS_AMOUNT
+         /*cps.gross_amount*/
+           FROM CUX_PAYMENT_SCHEDULES CPS,
+                HR_OPERATING_UNITS    HOU,
+                AP_INVOICES_ALL       AIA
+          WHERE 1 = 1
+            AND CPS.SOURCE_CODE = G_DOC_SOURCE
+            AND (CPS.ATTRIBUTE4 = P_USER OR P_USER IS NULL)
+            AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                   G_PAY_STATUS_FAILED,
+                                   G_PAY_STATUS_LEGACY_UNPROCESS,
+                                   G_PAY_STATUS_LEGACY_FAILED) --未处理
+            AND CPS.UPDATE_FLAG = 'N' --新增付款计划
+            -- V1.4 2026-05-10 echizen_hua: 可空发票号过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
+            AND ((L_EFFECTIVE_PAY_SCHEDULE_NUM IS NULL AND CPS.EXPENSE_DOC_NUM IS NOT NULL) OR
+                CPS.EXPENSE_DOC_NUM = L_EFFECTIVE_PAY_SCHEDULE_NUM)
+            AND CPS.ORG_ID = HOU.SHORT_CODE
+            AND AIA.INVOICE_NUM = NVL(P_INVOICE_NUM, CPS.EXPENSE_DOC_NUM)
+            AND AIA.VENDOR_ID = NVL(CPS.VENDOR_ID, AIA.VENDOR_ID)
+            AND AIA.ORG_ID = HOU.ORGANIZATION_ID
+            -- V1.4 2026-05-10 echizen_hua: 可空 OU 过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
+            AND ((P_ORG_ID IS NULL AND HOU.ORGANIZATION_ID IS NOT NULL) OR HOU.ORGANIZATION_ID = P_ORG_ID)
+            AND (P_LOCK_REQUEST_ID IS NULL OR
+                (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+
+      CURSOR CUR_INS_SCHEDULE_LINES(P_INVOICE_NUMBER IN VARCHAR2,
+                                    P_VENDOR_ID      IN NUMBER DEFAULT NULL,
+                                    P_SHORT_CODE     IN NUMBER,
+                                    P_UPDATE_FLAG    IN VARCHAR2) IS
+         SELECT CPS.INTERFACE_ID,
+                CPS.EXPENSE_DOC_NUM,
+                CPS.VENDOR_ID,
+                CPS.ORG_ID,
+                CPS.PLANNED_PAYMENT_ID,
+                CPS.SOURCE_ID,
+                CPS.CURRENCY_CODE,
+                CPS.DUE_DATE,
+                CPS.GROSS_AMOUNT,
+                CPS.PAYMENT_AMOUNT,
+                CPS.FROZEN_FLAG,
+                CPS.UPDATE_FLAG,
+                CPS.PAYMENT_PRIORITY,
+                CPS.INT_STATUS,
+                CPS.PAYMENT_METHOD,
+                CPS.ATTRIBUTE3 REQUEST_NO, --付款申请单号
+                CPS.DESCRIPTION
+           FROM CUX_PAYMENT_SCHEDULES CPS
+          WHERE 1 = 1
+            AND CPS.SOURCE_CODE = G_DOC_SOURCE
+            AND (CPS.ATTRIBUTE4 = P_USER OR P_USER IS NULL)
+            AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                   G_PAY_STATUS_FAILED,
+                                   G_PAY_STATUS_LEGACY_UNPROCESS,
+                                   G_PAY_STATUS_LEGACY_FAILED) --未处理
+            AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
+            AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
+            AND CPS.ORG_ID = P_SHORT_CODE
+            AND CPS.UPDATE_FLAG = P_UPDATE_FLAG
+            AND (P_LOCK_REQUEST_ID IS NULL OR
+                (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+      L_INVOICE_NUMBER            VARCHAR2(50);
+      L_VENDOR_ID                 NUMBER;
+      L_SHORT_CODE                NUMBER;
+      L_UPDATE_FLAG               VARCHAR2(1);
+      L_CROSS_AMOUNT              NUMBER;
+      L_INVOICE_ID                NUMBER;
+      L_INVOICE_REMAIN_AMOUNT     NUMBER;
+      L_BATCH_ID                  AP_PAYMENT_SCHEDULES_ALL.BATCH_ID%TYPE;
+      L_EXTERNAL_BANK_ACCOUNT_ID  AP_PAYMENT_SCHEDULES_ALL.EXTERNAL_BANK_ACCOUNT_ID%TYPE;
+      L_REMITTANCE_MESSAGE1       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE1%TYPE;
+      L_REMITTANCE_MESSAGE2       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE2%TYPE;
+      L_REMITTANCE_MESSAGE3       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE3%TYPE;
+      L_REMIT_TO_SUPPLIER_NAME    AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_NAME%TYPE;
+      L_REMIT_TO_SUPPLIER_ID      AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_ID%TYPE;
+      L_REMIT_TO_SUPPLIER_SITE    AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_SITE%TYPE;
+      L_REMIT_TO_SUPPLIER_SITE_ID AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_SITE_ID%TYPE;
+      L_RELATIONSHIP_ID           AP_PAYMENT_SCHEDULES_ALL.RELATIONSHIP_ID%TYPE;
+      L_PAYMENT_SCHD_REC          AP_PAYMENT_SCHEDULES_ALL%ROWTYPE;
+      L_PAYMENT_NUM               NUMBER;
+      L_PAYMENT_METHOD_NAME       VARCHAR2(50);
+      L_PAYED                     VARCHAR2(1);
+      L_MSG                       VARCHAR2(500);
+      L_DEBUG_MSG                 VARCHAR2(4000);
+      L_SAFE_STATUS               VARCHAR2(1);
+      L_SAFE_MSG                  VARCHAR2(4000);
+      L_EXCEPTION EXCEPTION;
+   -- CREATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      X_ERR_COUNT     := 0;
+      FOR REC_INS_SCHEDULE_HEADERS IN CUR_INS_SCHEDULE_HEADERS
+      LOOP
+         L_PAYED := 'N';
+         BEGIN
+            -- 1.1 每张发票创建付款计划使用固定分隔日志，方便并发请求输出中区分单据明细。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_INS_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划创建' ||
+                             REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '开始处理====================');
+            LOG_PAY_SCHEDULE('EXPENSE_DOC_NUM=' || REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '，VENDOR_ID=' || TO_CHAR(REC_INS_SCHEDULE_HEADERS.VENDOR_ID) ||
+                             '，COMPANY_CODE=' || TO_CHAR(REC_INS_SCHEDULE_HEADERS.SHORT_CODE) ||
+                             '，ORG_ID=' || TO_CHAR(REC_INS_SCHEDULE_HEADERS.ORG_ID));
+            LOG_PAY_SCHEDULE('发票号:' || REC_INS_SCHEDULE_HEADERS.AP_INVOICE_NUM ||
+                             '，付款计划接口单号:' || REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '进行创建付款计划');
+            L_INVOICE_NUMBER := REC_INS_SCHEDULE_HEADERS.AP_INVOICE_NUM;
+            L_VENDOR_ID      := REC_INS_SCHEDULE_HEADERS.VENDOR_ID;
+            L_SHORT_CODE     := REC_INS_SCHEDULE_HEADERS.SHORT_CODE;
+            L_UPDATE_FLAG    := REC_INS_SCHEDULE_HEADERS.UPDATE_FLAG;
+            -- CREATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
+            BEGIN
+               SELECT AIA.INVOICE_ID,
+                      AIA.BATCH_ID,
+                      AIA.EXTERNAL_BANK_ACCOUNT_ID,
+                      AIA.REMITTANCE_MESSAGE1,
+                      AIA.REMITTANCE_MESSAGE2,
+                      AIA.REMITTANCE_MESSAGE3,
+                      AIA.REMIT_TO_SUPPLIER_NAME,
+                      AIA.REMIT_TO_SUPPLIER_ID,
+                      AIA.REMIT_TO_SUPPLIER_SITE,
+                      AIA.REMIT_TO_SUPPLIER_SITE_ID,
+                      AIA.RELATIONSHIP_ID
+                 INTO L_INVOICE_ID,
+                      L_BATCH_ID,
+                      L_EXTERNAL_BANK_ACCOUNT_ID,
+                      L_REMITTANCE_MESSAGE1,
+                      L_REMITTANCE_MESSAGE2,
+                      L_REMITTANCE_MESSAGE3,
+                      L_REMIT_TO_SUPPLIER_NAME,
+                      L_REMIT_TO_SUPPLIER_ID,
+                      L_REMIT_TO_SUPPLIER_SITE,
+                      L_REMIT_TO_SUPPLIER_SITE_ID,
+                      L_RELATIONSHIP_ID
+                 FROM AP_INVOICES_ALL AIA
+                WHERE AIA.INVOICE_NUM = L_INVOICE_NUMBER
+                  AND AIA.ORG_ID = REC_INS_SCHEDULE_HEADERS.ORG_ID
+                  AND AIA.VENDOR_ID = NVL(L_VENDOR_ID, AIA.VENDOR_ID);
+            -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_MSG       := '查询AP发票信息失败，发票号=' || L_INVOICE_NUMBER || '，错误：' || SQLERRM;
+                  X_ERR_COUNT := X_ERR_COUNT + 1;
+                  LOG_PAY_SCHEDULE(L_MSG);
+                  RAISE L_EXCEPTION;
+            END;
+
+            LOCK_AP_INVOICE_PAY_SCHEDULE(P_INVOICE_ID    => L_INVOICE_ID,
+                                         X_RETURN_STATUS => L_SAFE_STATUS,
+                                         X_MSG_DATA      => L_SAFE_MSG);
+            -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+            IF L_SAFE_STATUS <> 'S' THEN
+               L_MSG       := L_SAFE_MSG;
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE L_EXCEPTION;
+            END IF;
+
+            -- 执行当前业务步骤，后续根据返回结果继续处理。
+            VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => L_INVOICE_ID,
+                                       P_ACTION_CODE   => 'CREATE',
+                                       X_RETURN_STATUS => L_SAFE_STATUS,
+                                       X_MSG_DATA      => L_SAFE_MSG);
+            IF L_SAFE_STATUS <> 'S' THEN
+               L_MSG       := L_SAFE_MSG;
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE L_EXCEPTION;
+            END IF;
+            IF X_RETURN_STATUS = 'S' THEN
+               -- 1. 付款计划创建前先校验 HEC 明细计划金额合计必须等于 AP 发票未支付金额。
+               L_CROSS_AMOUNT := GET_PAY_SCHED_CROSS_AMOUNT(P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
+                                                  P_VENDOR_ID      => L_VENDOR_ID,
+                                                  P_SHORT_CODE     => L_SHORT_CODE,
+                                                  P_UPDATE_FLAG    => L_UPDATE_FLAG,
+                                                  P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
+               SELECT AIA.INVOICE_AMOUNT - NVL(AIA.AMOUNT_PAID, 0)
+                 INTO L_INVOICE_REMAIN_AMOUNT
+                 FROM AP_INVOICES_ALL AIA
+                WHERE AIA.INVOICE_ID = L_INVOICE_ID;
+
+               -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+               IF L_INVOICE_REMAIN_AMOUNT <> L_CROSS_AMOUNT THEN
+                  X_ERR_COUNT := X_ERR_COUNT + 1;
+                  L_MSG       := '进行创建付款计划时发现明细行的总金额与发票未支付金额不一致';
+                  LOG_PAY_SCHEDULE('发票号:' || REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                      '进行创建付款计划时发现明细行的总金额与发票未支付金额不一致!');
+                  RAISE L_EXCEPTION;
+               END IF;
+               --已经部分支付的进行状态更新
+               -- 2. 保留已部分支付的默认付款计划历史金额；未支付的默认计划可整体删除后重建。
+               LOG_PAY_SCHEDULE_DML(P_ACTION     => 'UPDATE_PARTIAL_PAID_DEFAULT',
+                                    P_INVOICE_ID => L_INVOICE_ID,
+                                    P_CONTEXT    => 'CREATE_PAY_SCHEDULE');
+               BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION     => 'UPDATE_PARTIAL_PAID_DEFAULT',
+                                               P_CONTEXT    => 'CREATE_PAY_SCHEDULE',
+                                               P_INVOICE_ID => L_INVOICE_ID);
+               UPDATE AP_PAYMENT_SCHEDULES_ALL PS
+                  SET PS.AMOUNT_REMAINING    = 0,
+                      PS.PAYMENT_STATUS_FLAG = 'Y',
+                      PS.GROSS_AMOUNT        = PS.GROSS_AMOUNT - NVL(PS.AMOUNT_REMAINING, 0),
+                      -- V1.1 2026-05-07 echizen_hua: 原付款计划金额被冲减时同步维护发票币金额，
+                      -- 避免 INV_CURR_GROSS_AMOUNT 汇总与 GROSS_AMOUNT/AMOUNT_REMAINING 不一致。
+                      PS.INV_CURR_GROSS_AMOUNT = PS.INV_CURR_GROSS_AMOUNT -
+                                                 NVL(PS.AMOUNT_REMAINING, 0)
+                WHERE PS.INVOICE_ID = L_INVOICE_ID
+                  AND PS.GROSS_AMOUNT > NVL(PS.AMOUNT_REMAINING, 0); --已经有支付金额的
+               LOG_PAY_SCHEDULE('更新已部分支付默认付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                '，影响行数=' || SQL%ROWCOUNT);
+               IF SQL%FOUND THEN
+                  --存在部分支付,
+                  L_PAYED := 'Y';
+               END IF;
+
+               IF L_PAYED = 'N' THEN
+                  --不存在支付行，则将创建的默认付款计划给删除
+                  LOG_PAY_SCHEDULE_DML(P_ACTION     => 'DELETE_DEFAULT_FOR_CREATE',
+                                       P_INVOICE_ID => L_INVOICE_ID,
+                                       P_CONTEXT    => 'CREATE_PAY_SCHEDULE');
+                  BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION     => 'DELETE_DEFAULT_FOR_CREATE',
+                                                  P_CONTEXT    => 'CREATE_PAY_SCHEDULE',
+                                                  P_INVOICE_ID => L_INVOICE_ID);
+                  DELETE FROM AP_PAYMENT_SCHEDULES_ALL APS
+                   WHERE APS.INVOICE_ID = L_INVOICE_ID;
+                  LOG_PAY_SCHEDULE('删除默认付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                   '，影响行数=' || SQL%ROWCOUNT);
+               END IF;
+
+               --获取最大的pamyment_num
+               SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
+                 INTO L_PAYMENT_NUM
+                 FROM AP_PAYMENT_SCHEDULES_ALL APS
+                WHERE APS.INVOICE_ID = L_INVOICE_ID;
+
+               FOR REC_INS_SCHEDULE_LINES IN CUR_INS_SCHEDULE_LINES(P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
+                                                                    P_VENDOR_ID      => L_VENDOR_ID,
+                                                                    P_SHORT_CODE     => L_SHORT_CODE,
+                                                                    P_UPDATE_FLAG    => L_UPDATE_FLAG)
+               LOOP
+                  -- 3. 按 HEC 付款计划明细逐条插入 AP 付款计划，保留计划 ID 和付款申请号便于资金侧追溯。
+                  BEGIN
+                     --检查付款方式
+                     BEGIN
+                        L_DEBUG_MSG := '校验付款方式，INVOICE_ID=' || L_INVOICE_ID ||
+                                       '，INTERFACE_ID=' || REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                       '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                       '，PAYMENT_METHOD=' ||
+                                       NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
+                                       '，PAYMENT_AMOUNT=' ||
+                                       REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                       '，FROZEN_FLAG=' ||
+                                       NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
+                                       '，DUE_DATE=' ||
+                                       TO_CHAR(REC_INS_SCHEDULE_LINES.DUE_DATE,
+                                               'YYYY-MM-DD');
+                        LOG_PAY_SCHEDULE(L_DEBUG_MSG);
+                        SELECT PM.PAYMENT_METHOD_NAME
+                          INTO L_PAYMENT_METHOD_NAME
+                          FROM IBY_PAYMENT_METHODS_VL PM
+                         WHERE PM.INACTIVE_DATE IS NULL
+                           AND PM.PAYMENT_METHOD_CODE =
+                               NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK');
+                      EXCEPTION
+                         WHEN OTHERS THEN
+                            L_MSG       := '付款方式错误，INTERFACE_ID=' ||
+                                           REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                           '，PAYMENT_METHOD=' ||
+                                           NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
+                                               'CHECK') ||
+                                           '，SQLCODE=' || SQLCODE ||
+                                           '，SQLERRM=' || SUBSTR(SQLERRM, 1, 300) ||
+                                           '，Backtrace=' ||
+                                           DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
+                            LOG_PAY_SCHEDULE(L_MSG);
+                            X_ERR_COUNT := X_ERR_COUNT + 1;
+                            RAISE L_EXCEPTION;
+                      END;
+                      --进行创建
+                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_CREATE',
+                                          P_INVOICE_ID  => L_INVOICE_ID,
+                                          P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                          P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                          P_CONTEXT     => 'CREATE_PAY_SCHEDULE');
+                     L_DEBUG_MSG := '插入付款计划前准备快照，INVOICE_ID=' || L_INVOICE_ID ||
+                                    '，INTERFACE_ID=' ||
+                                    REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                    '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                    '，PAYMENT_AMOUNT=' ||
+                                    REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                    '，FROZEN_FLAG=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
+                                    '，PAYMENT_METHOD=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
+                                    '，REQUEST_NO=' ||
+                                    NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO, '<NULL>') ||
+                                    '，PLANNED_PAYMENT_ID=' ||
+                                    NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
+                                        '<NULL>');
+                     LOG_PAY_SCHEDULE(L_DEBUG_MSG);
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_CREATE',
+                                                    P_CONTEXT     => 'CREATE_PAY_SCHEDULE',
+                                                    P_INVOICE_ID  => L_INVOICE_ID,
+                                                    P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                    P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                     LOG_PAY_SCHEDULE('插入付款计划前快照成功，INVOICE_ID=' || L_INVOICE_ID ||
+                                      '，INTERFACE_ID=' ||
+                                      REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                      '，PAYMENT_NUM=' || L_PAYMENT_NUM);
+                      INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                        (INVOICE_ID,
+                         PAYMENT_NUM,
+                         DUE_DATE,
+                         DISCOUNT_DATE,
+                         SECOND_DISCOUNT_DATE,
+                         THIRD_DISCOUNT_DATE,
+                         LAST_UPDATE_DATE,
+                         LAST_UPDATED_BY,
+                         LAST_UPDATE_LOGIN,
+                         CREATION_DATE,
+                         CREATED_BY,
+                         PAYMENT_CROSS_RATE,
+                         GROSS_AMOUNT,
+                         INV_CURR_GROSS_AMOUNT,
+                         DISCOUNT_AMOUNT_AVAILABLE,
+                         SECOND_DISC_AMT_AVAILABLE,
+                         THIRD_DISC_AMT_AVAILABLE,
+                         AMOUNT_REMAINING,
+                         DISCOUNT_AMOUNT_REMAINING,
+                         PAYMENT_PRIORITY,
+                         HOLD_FLAG,
+                         PAYMENT_STATUS_FLAG,
+                         BATCH_ID,
+                         PAYMENT_METHOD_CODE,
+                         EXTERNAL_BANK_ACCOUNT_ID,
+                         ORG_ID,
+                         REMITTANCE_MESSAGE1,
+                         REMITTANCE_MESSAGE2,
+                         REMITTANCE_MESSAGE3,
+                         REMIT_TO_SUPPLIER_NAME,
+                         REMIT_TO_SUPPLIER_ID,
+                         REMIT_TO_SUPPLIER_SITE,
+                         REMIT_TO_SUPPLIER_SITE_ID,
+                         RELATIONSHIP_ID,
+                         ATTRIBUTE2,
+                         ATTRIBUTE3)
+                     VALUES
+                        (L_INVOICE_ID,
+                         L_PAYMENT_NUM, --取当前发票计划的最大值
+                         REC_INS_SCHEDULE_LINES.DUE_DATE,
+                         NULL,
+                         NULL,
+                         NULL,
+                         SYSDATE,
+                         FND_GLOBAL.USER_ID,
+                         FND_GLOBAL.LOGIN_ID,
+                         SYSDATE,
+                         FND_GLOBAL.USER_ID,
+                         1,
+                         REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                         REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                         NULL,
+                         NULL,
+                         NULL,
+                         REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                         0,
+                         NVL(REC_INS_SCHEDULE_LINES.PAYMENT_PRIORITY, 99),
+                         NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N'),
+                         'N',
+                         L_BATCH_ID,
+                         NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK'),
+                         L_EXTERNAL_BANK_ACCOUNT_ID,
+                         REC_INS_SCHEDULE_HEADERS.ORG_ID,
+                         L_REMITTANCE_MESSAGE1,
+                         L_REMITTANCE_MESSAGE2,
+                         L_REMITTANCE_MESSAGE3,
+                         L_REMIT_TO_SUPPLIER_NAME,
+                         L_REMIT_TO_SUPPLIER_ID,
+                         L_REMIT_TO_SUPPLIER_SITE,
+                         L_REMIT_TO_SUPPLIER_SITE_ID,
+                          L_RELATIONSHIP_ID,
+                          REC_INS_SCHEDULE_LINES.SOURCE_ID,
+                          REC_INS_SCHEDULE_LINES.REQUEST_NO);
+                      LOG_PAY_SCHEDULE('插入付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                       '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                       '，影响行数=' || SQL%ROWCOUNT);
+                      -- V1.2 2026-05-09 echizen_hua: INSERT 成功后补记结构化快照，
+                      -- 闭合新增付款计划行的 REQUEST_ID/ACTION_CODE 回滚链路。
+                      BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_CREATE',
+                                                     P_CONTEXT        => 'CREATE_PAY_SCHEDULE',
+                                                     P_INVOICE_ID     => L_INVOICE_ID,
+                                                     P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                     P_AMOUNT         => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                     P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+
+                       L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
+                  EXCEPTION
+                     WHEN OTHERS THEN
+                        L_MSG        := SUBSTR('创建付款计划插入阶段异常，INVOICE_ID=' ||
+                                               L_INVOICE_ID ||
+                                               '，INTERFACE_ID=' ||
+                                               REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                               '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                               '，PAYMENT_AMOUNT=' ||
+                                               REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                               '，FROZEN_FLAG=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG,
+                                                   'N') ||
+                                               '，PAYMENT_METHOD=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
+                                                   'CHECK') ||
+                                               '，REQUEST_NO=' ||
+                                               NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO,
+                                                   '<NULL>') ||
+                                               '，PLANNED_PAYMENT_ID=' ||
+                                               NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
+                                                   '<NULL>') ||
+                                               '，SQLCODE=' || SQLCODE ||
+                                               '，SQLERRM=' ||
+                                               SUBSTR(SQLERRM, 1, 500) ||
+                                               '，Backtrace=' ||
+                                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                               1,
+                                               500);
+                        LOG_PAY_SCHEDULE(L_MSG);
+                        X_RETURN_MSG := X_RETURN_MSG || SQLERRM || SQLCODE;
+                        X_ERR_COUNT  := X_ERR_COUNT + 1;
+                        RAISE L_EXCEPTION;
+                  END;
+               END LOOP;
+            END IF;
+
+            -- 执行当前业务步骤，后续根据返回结果继续处理。
+            VALIDATE_PAY_SCHEDULE_SUMMARY(P_INVOICE_ID    => L_INVOICE_ID,
+                                          X_RETURN_STATUS => L_SAFE_STATUS,
+                                          X_MSG_DATA      => L_SAFE_MSG);
+            IF L_SAFE_STATUS <> 'S' THEN
+               L_MSG       := L_SAFE_MSG;
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE L_EXCEPTION;
+            END IF;
+
+            -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
+            UPDATE_PAY_SCHED_STATUS(X_RETURN_STATUS  => X_RETURN_STATUS,
+                                  X_RETURN_MSG     => X_RETURN_MSG,
+                                  P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
+                                  P_VENDOR_ID      => L_VENDOR_ID,
+                                  P_SHORT_CODE     => L_SHORT_CODE,
+                                  P_UPDATE_FLAG    => L_UPDATE_FLAG,
+                                  P_STATUS_CODE    => G_PAY_STATUS_SUCCESS,
+                                  P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
+            -- 提交当前处理结果，固化状态回写、快照或锁释放。
+            COMMIT;
+            -- 1.8 每张发票创建付款计划结束时输出同款分隔日志，保留返回状态便于快速定位失败单据。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_INS_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划创建' ||
+                             REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '处理结束====================');
+            LOG_PAY_SCHEDULE('处理结果：STATUS=S');
+         EXCEPTION
+            WHEN L_EXCEPTION THEN
+               ROLLBACK; --回滚数据
+               UPDATE_PAY_SCHED_STATUS(X_RETURN_STATUS  => X_RETURN_STATUS,
+                                     X_RETURN_MSG     => X_RETURN_MSG,
+                                     P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
+                                     P_VENDOR_ID      => L_VENDOR_ID,
+                                     P_SHORT_CODE     => L_SHORT_CODE,
+                                     P_UPDATE_FLAG    => L_UPDATE_FLAG,
+                                     P_STATUS_CODE    => G_PAY_STATUS_FAILED,
+                                     P_ERROR_MSG      => L_MSG,
+                                     P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
+               COMMIT;
+               -- 1.9 创建付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_INS_SCHEDULE_HEADERS%ROWCOUNT) ||
+                                '张付款计划创建' ||
+                                REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
+         END;
+      END LOOP;
+      -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+      IF X_ERR_COUNT > 0 THEN
+         X_RETURN_STATUS := 'E';
+      END IF;
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := 'E';
+         -- V1.1 2026-05-10 echizen_hua: 补充顶层异常日志，避免入口只返回 E 丢失 SQLCODE 和 Backtrace。
+            X_RETURN_MSG    := SUBSTRB('CREATE_PAY_SCHEDULE异常：' || SQLCODE || SQLERRM ||
+                                    '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                    1,
+                                    2000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_RETURN_MSG,
+                                               P_MODULE => 'CREATE_PAY_SCHEDULE',
+                                               P_PACKAGE_NAME => G_PKG_NAME);
+   END CREATE_PAY_SCHEDULE;
+   PROCEDURE UPDATE_PAY_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
+                             X_RETURN_MSG    OUT VARCHAR2,
+                             X_ERR_COUNT     OUT NUMBER,
+                             P_ORG_ID        IN NUMBER,
+                             P_INVOICE_NUM   IN VARCHAR2,
+                             P_USER          IN VARCHAR2 DEFAULT NULL,
+                             P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+
+      V_INTERFACE_ID NUMBER;
+      -- 更新付款计划头游标：按发票号/供应商/公司编码聚合 UPDATE_FLAG='Y' 的有单号调整数据。
+      CURSOR CUR_UPD_SCHEDULE_HEADERS IS
+         SELECT DISTINCT CPS.EXPENSE_DOC_NUM,
+                         CPS.VENDOR_ID,
+                         CPS.ORG_ID          SHORT_CODE,
+                         HOU.ORGANIZATION_ID ORG_ID,
+                         CPS.UPDATE_FLAG
+           FROM CUX_PAYMENT_SCHEDULES CPS,
+                HR_OPERATING_UNITS    HOU
+          WHERE 1 = 1
+            AND CPS.SOURCE_CODE = G_DOC_SOURCE
+            AND (CPS.ATTRIBUTE4 = P_USER OR P_USER IS NULL)
+            AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                   G_PAY_STATUS_FAILED,
+                                   G_PAY_STATUS_LEGACY_UNPROCESS,
+                                   G_PAY_STATUS_LEGACY_FAILED) --未处理
+            AND CPS.UPDATE_FLAG = 'Y' --新增付款计划
+            -- V1.4 2026-05-10 echizen_hua: 可空发票号过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
+            AND ((P_INVOICE_NUM IS NULL AND CPS.EXPENSE_DOC_NUM IS NOT NULL) OR CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM)
+            AND CPS.ORG_ID = HOU.SHORT_CODE
+            -- V1.4 2026-05-10 echizen_hua: 可空 OU 过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
+            AND ((P_ORG_ID IS NULL AND HOU.ORGANIZATION_ID IS NOT NULL) OR HOU.ORGANIZATION_ID = P_ORG_ID)
+            AND (P_LOCK_REQUEST_ID IS NULL OR
+                (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                CPS.REQUEST_ID = P_LOCK_REQUEST_ID))
+            AND EXISTS (SELECT 1
+                   FROM AP_INVOICES_ALL AIA
+                  WHERE AIA.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
+                    AND AIA.VENDOR_ID = NVL(CPS.VENDOR_ID, AIA.VENDOR_ID)
+                    AND AIA.ORG_ID = HOU.ORGANIZATION_ID);
+
+      CURSOR CUR_UPD_SCHEDULE_LINES(P_INVOICE_NUMBER IN VARCHAR2,
+                                    P_VENDOR_ID      IN NUMBER DEFAULT NULL,
+                                    P_SHORT_CODE     IN NUMBER,
+                                    P_UPDATE_FLAG    IN VARCHAR2) IS
+         -- 读取当前步骤需要的主数据或金额汇总，用于后续业务校验。
+         SELECT CPS.INTERFACE_ID,
+                CPS.EXPENSE_DOC_NUM,
+                CPS.VENDOR_ID,
+                CPS.ORG_ID,
+                CPS.PLANNED_PAYMENT_ID,
+                CPS.SOURCE_ID,
+                CPS.CURRENCY_CODE,
+                CPS.DUE_DATE,
+                CPS.GROSS_AMOUNT,
+                CPS.PAYMENT_AMOUNT,
+                CPS.FROZEN_FLAG,
+                CPS.UPDATE_FLAG,
+                CPS.PAYMENT_PRIORITY,
+                CPS.INT_STATUS,
+                CPS.PAYMENT_METHOD,
+                CPS.ATTRIBUTE3 REQUEST_NO, --付款申请单号
+                CPS.DESCRIPTION
+           FROM CUX_PAYMENT_SCHEDULES CPS
+          WHERE 1 = 1
+            AND CPS.SOURCE_CODE = G_DOC_SOURCE
+            AND (CPS.ATTRIBUTE4 = P_USER OR P_USER IS NULL)
+            AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                   G_PAY_STATUS_FAILED,
+                                   G_PAY_STATUS_LEGACY_UNPROCESS,
+                                   G_PAY_STATUS_LEGACY_FAILED) --未处理
+            AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
+            AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
+            AND CPS.ORG_ID = P_SHORT_CODE
+            AND CPS.UPDATE_FLAG = P_UPDATE_FLAG
+            AND (P_LOCK_REQUEST_ID IS NULL OR
+                (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+
+      L_INVOICE_NUMBER            VARCHAR2(50);
+      L_VENDOR_ID                 NUMBER;
+      L_SHORT_CODE                NUMBER;
+      L_UPDATE_FLAG               VARCHAR2(1);
+      L_CROSS_AMOUNT              NUMBER;
+      L_INVOICE_ID                NUMBER;
+      L_BATCH_ID                  AP_PAYMENT_SCHEDULES_ALL.BATCH_ID%TYPE;
+      L_EXTERNAL_BANK_ACCOUNT_ID  AP_PAYMENT_SCHEDULES_ALL.EXTERNAL_BANK_ACCOUNT_ID%TYPE;
+      L_REMITTANCE_MESSAGE1       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE1%TYPE;
+      L_REMITTANCE_MESSAGE2       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE2%TYPE;
+      L_REMITTANCE_MESSAGE3       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE3%TYPE;
+      L_REMIT_TO_SUPPLIER_NAME    AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_NAME%TYPE;
+      L_REMIT_TO_SUPPLIER_ID      AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_ID%TYPE;
+      L_REMIT_TO_SUPPLIER_SITE    AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_SITE%TYPE;
+      L_REMIT_TO_SUPPLIER_SITE_ID AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_SITE_ID%TYPE;
+      L_RELATIONSHIP_ID           AP_PAYMENT_SCHEDULES_ALL.RELATIONSHIP_ID%TYPE;
+      L_PAYMENT_SCHD_REC          AP_PAYMENT_SCHEDULES_ALL%ROWTYPE;
+      L_PAYMENT_NUM               NUMBER;
+      L_DUMMY                     NUMBER;
+      L_MSG                       VARCHAR2(500);
+      L_SAFE_STATUS               VARCHAR2(1);
+      L_SAFE_MSG                  VARCHAR2(4000);
+      L_FROZEN_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
+      L_SPECIAL_PAY_LINE_HANDLED  BOOLEAN;
+      L_EXCEPTION EXCEPTION;
+   -- UPDATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      X_ERR_COUNT     := 0;
+      FOR REC_UPD_SCHEDULE_HEADERS IN CUR_UPD_SCHEDULE_HEADERS
+      LOOP
+
+         BEGIN
+            -- 1.1 每张发票更新付款计划使用固定分隔日志，方便并发请求输出中区分单据明细。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_UPD_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划更新' ||
+                             REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '开始处理====================');
+            LOG_PAY_SCHEDULE('EXPENSE_DOC_NUM=' || REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '，VENDOR_ID=' || TO_CHAR(REC_UPD_SCHEDULE_HEADERS.VENDOR_ID) ||
+                             '，COMPANY_CODE=' || TO_CHAR(REC_UPD_SCHEDULE_HEADERS.SHORT_CODE) ||
+                             '，ORG_ID=' || TO_CHAR(REC_UPD_SCHEDULE_HEADERS.ORG_ID));
+            LOG_PAY_SCHEDULE('发票号:' || REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM || '进行更新付款计划');
+            L_INVOICE_NUMBER := REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM;
+            L_VENDOR_ID      := REC_UPD_SCHEDULE_HEADERS.VENDOR_ID;
+            L_SHORT_CODE     := REC_UPD_SCHEDULE_HEADERS.SHORT_CODE;
+            L_UPDATE_FLAG    := REC_UPD_SCHEDULE_HEADERS.UPDATE_FLAG;
+            -- UPDATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
+            BEGIN
+               SELECT AIA.INVOICE_ID,
+                      AIA.BATCH_ID,
+                      AIA.EXTERNAL_BANK_ACCOUNT_ID,
+                      AIA.REMITTANCE_MESSAGE1,
+                      AIA.REMITTANCE_MESSAGE2,
+                      AIA.REMITTANCE_MESSAGE3,
+                      AIA.REMIT_TO_SUPPLIER_NAME,
+                      AIA.REMIT_TO_SUPPLIER_ID,
+                      AIA.REMIT_TO_SUPPLIER_SITE,
+                      AIA.REMIT_TO_SUPPLIER_SITE_ID,
+                      AIA.RELATIONSHIP_ID
+                 INTO L_INVOICE_ID,
+                      L_BATCH_ID,
+                      L_EXTERNAL_BANK_ACCOUNT_ID,
+                      L_REMITTANCE_MESSAGE1,
+                      L_REMITTANCE_MESSAGE2,
+                      L_REMITTANCE_MESSAGE3,
+                      L_REMIT_TO_SUPPLIER_NAME,
+                      L_REMIT_TO_SUPPLIER_ID,
+                      L_REMIT_TO_SUPPLIER_SITE,
+                      L_REMIT_TO_SUPPLIER_SITE_ID,
+                      L_RELATIONSHIP_ID
+                 FROM AP_INVOICES_ALL AIA
+                WHERE AIA.INVOICE_NUM = L_INVOICE_NUMBER
+                  AND AIA.ORG_ID = REC_UPD_SCHEDULE_HEADERS.ORG_ID
+                  AND AIA.VENDOR_ID = NVL(L_VENDOR_ID, AIA.VENDOR_ID);
+            -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_MSG       := '查询AP发票信息失败，发票号=' || L_INVOICE_NUMBER || '，错误：' || SQLERRM;
+                  X_ERR_COUNT := X_ERR_COUNT + 1;
+                  LOG_PAY_SCHEDULE(L_MSG);
+                  RAISE L_EXCEPTION;
+            END;
+
+            LOCK_AP_INVOICE_PAY_SCHEDULE(P_INVOICE_ID    => L_INVOICE_ID,
+                                         X_RETURN_STATUS => L_SAFE_STATUS,
+                                         X_MSG_DATA      => L_SAFE_MSG);
+            -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+            IF L_SAFE_STATUS <> 'S' THEN
+               L_MSG       := L_SAFE_MSG;
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE L_EXCEPTION;
+            END IF;
+            IF X_RETURN_STATUS = 'S' THEN
+               FOR REC_UPD_SCHEDULE_LINES IN CUR_UPD_SCHEDULE_LINES(P_INVOICE_NUMBER => L_INVOICE_NUMBER,
+                                                                    P_VENDOR_ID      => L_VENDOR_ID,
+                                                                    P_SHORT_CODE     => L_SHORT_CODE,
+                                                                    P_UPDATE_FLAG    => L_UPDATE_FLAG)
+               LOOP
+                  BEGIN
+                     L_SPECIAL_PAY_LINE_HANDLED := FALSE;
+
+                     -- 1.0 UPDATE_FLAG=Y 且 FROZEN_FLAG=N、付款申请号不为空时，
+                     --     当前接口行表示付款行；需从同发票原冻结行扣减金额，再生成新的付款行。
+                     IF NVL(REC_UPD_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'N' AND
+                        REC_UPD_SCHEDULE_LINES.REQUEST_NO IS NOT NULL THEN
+                        BEGIN
+                           SELECT PAYMENT_NUM
+                             INTO L_FROZEN_PAYMENT_NUM
+                             FROM (SELECT APS.PAYMENT_NUM
+                                     FROM AP_PAYMENT_SCHEDULES_ALL APS
+                                    WHERE APS.INVOICE_ID = L_INVOICE_ID
+                                      AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
+                                      AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                                      AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
+                                      AND APS.AMOUNT_REMAINING >=
+                                          REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                                      AND APS.AMOUNT_REMAINING > 0
+                                    ORDER BY APS.PAYMENT_NUM)
+                            WHERE ROWNUM = 1;
+                        EXCEPTION
+                           WHEN NO_DATA_FOUND THEN
+                              L_MSG       := '未找到可扣减的冻结付款计划行，发票号=' ||
+                                             L_INVOICE_NUMBER ||
+                                             '，付款申请号=' ||
+                                             REC_UPD_SCHEDULE_LINES.REQUEST_NO;
+                              X_ERR_COUNT := X_ERR_COUNT + 1;
+                              LOG_PAY_SCHEDULE(L_MSG);
+                              RAISE L_EXCEPTION;
+                        END;
+
+                        VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => L_INVOICE_ID,
+                                                   P_PAYMENT_NUM   => L_FROZEN_PAYMENT_NUM,
+                                                   P_ACTION_CODE   => 'SPLIT_FROZEN_PAY_LINE',
+                                                   P_HANDLE_AMOUNT => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                   X_RETURN_STATUS => L_SAFE_STATUS,
+                                                   X_MSG_DATA      => L_SAFE_MSG);
+                        IF L_SAFE_STATUS <> 'S' THEN
+                           L_MSG       := L_SAFE_MSG;
+                           X_ERR_COUNT := X_ERR_COUNT + 1;
+                           RAISE L_EXCEPTION;
+                        END IF;
+
+                        LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                             P_INVOICE_ID  => L_INVOICE_ID,
+                                             P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
+                                             P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                             P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID  => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
+                                                       P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+
+                        -- 1.1 保留 0 金额冻结行：即使本次扣减后余额为 0，也不删除原冻结付款计划行。
+                        UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                           SET APS.GROSS_AMOUNT          = APS.GROSS_AMOUNT -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.INV_CURR_GROSS_AMOUNT = APS.INV_CURR_GROSS_AMOUNT -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.AMOUNT_REMAINING      = APS.AMOUNT_REMAINING -
+                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               APS.HOLD_FLAG             = 'Y'
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID
+                           AND APS.PAYMENT_NUM = L_FROZEN_PAYMENT_NUM;
+
+                        LOG_PAY_SCHEDULE('扣减原冻结付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，PAYMENT_NUM=' || L_FROZEN_PAYMENT_NUM ||
+                                         '，扣减金额=' ||
+                                         REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+
+                        SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
+                          INTO L_PAYMENT_NUM
+                          FROM AP_PAYMENT_SCHEDULES_ALL APS
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID;
+
+                        LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_FROZEN_PAY_LINE',
+                                             P_INVOICE_ID  => L_INVOICE_ID,
+                                             P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                             P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                             P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_FROZEN_PAY_LINE',
+                                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID  => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                       P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+
+                        INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                           (INVOICE_ID,
+                            PAYMENT_NUM,
+                            DUE_DATE,
+                            DISCOUNT_DATE,
+                            SECOND_DISCOUNT_DATE,
+                            THIRD_DISCOUNT_DATE,
+                            LAST_UPDATE_DATE,
+                            LAST_UPDATED_BY,
+                            LAST_UPDATE_LOGIN,
+                            CREATION_DATE,
+                            CREATED_BY,
+                            PAYMENT_CROSS_RATE,
+                            GROSS_AMOUNT,
+                            INV_CURR_GROSS_AMOUNT,
+                            DISCOUNT_AMOUNT_AVAILABLE,
+                            SECOND_DISC_AMT_AVAILABLE,
+                            THIRD_DISC_AMT_AVAILABLE,
+                            AMOUNT_REMAINING,
+                            DISCOUNT_AMOUNT_REMAINING,
+                            PAYMENT_PRIORITY,
+                            HOLD_FLAG,
+                            PAYMENT_STATUS_FLAG,
+                            BATCH_ID,
+                            PAYMENT_METHOD_CODE,
+                            EXTERNAL_BANK_ACCOUNT_ID,
+                            ORG_ID,
+                            REMITTANCE_MESSAGE1,
+                            REMITTANCE_MESSAGE2,
+                            REMITTANCE_MESSAGE3,
+                            REMIT_TO_SUPPLIER_NAME,
+                            REMIT_TO_SUPPLIER_ID,
+                            REMIT_TO_SUPPLIER_SITE,
+                            REMIT_TO_SUPPLIER_SITE_ID,
+                            RELATIONSHIP_ID,
+                            ATTRIBUTE2,
+                            ATTRIBUTE3,
+                            ATTRIBUTE4)
+                        VALUES
+                           (L_INVOICE_ID,
+                            L_PAYMENT_NUM,
+                            REC_UPD_SCHEDULE_LINES.DUE_DATE,
+                            NULL,
+                            NULL,
+                            NULL,
+                            SYSDATE,
+                            FND_GLOBAL.USER_ID,
+                            FND_GLOBAL.LOGIN_ID,
+                            SYSDATE,
+                            FND_GLOBAL.USER_ID,
+                            1,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            NULL,
+                            NULL,
+                            NULL,
+                            REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                            0,
+                            NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_PRIORITY, 99),
+                            'N',
+                            'N',
+                            L_BATCH_ID,
+                            NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK'),
+                            L_EXTERNAL_BANK_ACCOUNT_ID,
+                            REC_UPD_SCHEDULE_HEADERS.ORG_ID,
+                            L_REMITTANCE_MESSAGE1,
+                            L_REMITTANCE_MESSAGE2,
+                            L_REMITTANCE_MESSAGE3,
+                            L_REMIT_TO_SUPPLIER_NAME,
+                            L_REMIT_TO_SUPPLIER_ID,
+                            L_REMIT_TO_SUPPLIER_SITE,
+                            L_REMIT_TO_SUPPLIER_SITE_ID,
+                            L_RELATIONSHIP_ID,
+                            REC_UPD_SCHEDULE_LINES.SOURCE_ID,
+                            REC_UPD_SCHEDULE_LINES.REQUEST_NO,
+                            REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
+
+                        LOG_PAY_SCHEDULE('插入冻结转付款行完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_FROZEN_PAY_LINE',
+                                                       P_CONTEXT        => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID     => L_INVOICE_ID,
+                                                       P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                       P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                       P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+
+                        L_SPECIAL_PAY_LINE_HANDLED := TRUE;
+                     END IF;
+
+                     IF NOT L_SPECIAL_PAY_LINE_HANDLED THEN
+
+                     --1.首先检查需要更新的付款计划行是否有创建
+                     SELECT COUNT(1)
+                       INTO L_DUMMY
+                       FROM AP_PAYMENT_SCHEDULES_ALL APS
+                      WHERE APS.INVOICE_ID = L_INVOICE_ID
+                        AND APS.ATTRIBUTE2 = REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                        AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未推送到资金--add by sery 20161114
+                        AND APS.AMOUNT_REMAINING >= REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                        AND APS.AMOUNT_REMAINING <> 0;
+
+                     IF L_DUMMY = 0 THEN
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
+                        L_MSG       := '需要更新的付款计划行尚未创建付款计划,或者可支付金额为0';
+                        LOG_PAY_SCHEDULE('需要更新的付款计划行尚未创建付款计划,或者可支付金额为0');
+                        RAISE L_EXCEPTION;
+                     END IF;
+
+                     SELECT COUNT(1)
+                       INTO L_DUMMY
+                       FROM AP_PAYMENT_SCHEDULES_ALL APS
+                      WHERE APS.INVOICE_ID = L_INVOICE_ID
+                        AND APS.ATTRIBUTE2 = REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                        AND APS.AMOUNT_REMAINING = REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                        AND APS.PAYMENT_STATUS_FLAG <> 'Y'
+                        AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                        AND APS.DUE_DATE <> REC_UPD_SCHEDULE_LINES.DUE_DATE;
+
+                      -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+                      IF L_DUMMY > 0 THEN
+                         --更新due_date
+                        LOG_PAY_SCHEDULE_DML(P_ACTION     => 'UPDATE_DUE_DATE',
+                                             P_INVOICE_ID => L_INVOICE_ID,
+                                             P_AMOUNT     => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                             P_CONTEXT    => 'UPDATE_PAY_SCHEDULE');
+                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION     => 'UPDATE_DUE_DATE',
+                                                       P_CONTEXT    => 'UPDATE_PAY_SCHEDULE',
+                                                       P_INVOICE_ID => L_INVOICE_ID,
+                                                       P_AMOUNT     => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                         UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                            SET APS.DUE_DATE = REC_UPD_SCHEDULE_LINES.DUE_DATE
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID
+                           AND APS.ATTRIBUTE2 = REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                           AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                            AND APS.AMOUNT_REMAINING = REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                            AND APS.PAYMENT_STATUS_FLAG <> 'Y';
+                        LOG_PAY_SCHEDULE('更新付款计划到期日完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，PLANNED_PAYMENT_ID=' ||
+                                         REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+
+                         L_DUMMY := 0;
+                      END IF;
+
+                     -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+                     IF L_DUMMY = 0 THEN
+                        --拆分付款计划
+                        FOR DATA IN (SELECT *
+                                       FROM (SELECT APS.*
+                                               FROM AP_PAYMENT_SCHEDULES_ALL APS
+                                              WHERE APS.INVOICE_ID = L_INVOICE_ID
+                                                AND APS.ATTRIBUTE2 =
+                                                    REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                                                AND APS.AMOUNT_REMAINING >=
+                                                    REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT --MODIFIED BY ECHIZEN_HUA 20161219 增加金额相等的情况
+                                                AND APS.AMOUNT_REMAINING > 0
+                                                AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                                                AND APS.PAYMENT_STATUS_FLAG <> 'Y'
+                                              ORDER BY APS.PAYMENT_NUM)
+                                      WHERE ROWNUM = 1)
+                        LOOP
+                           VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => DATA.INVOICE_ID,
+                                                      P_PAYMENT_NUM   => DATA.PAYMENT_NUM,
+                                                      P_ACTION_CODE   => 'SPLIT',
+                                                      P_HANDLE_AMOUNT => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                      X_RETURN_STATUS => L_SAFE_STATUS,
+                                                      X_MSG_DATA      => L_SAFE_MSG);
+                           -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+                           IF L_SAFE_STATUS <> 'S' THEN
+                              L_MSG       := L_SAFE_MSG;
+                               X_ERR_COUNT := X_ERR_COUNT + 1;
+                               RAISE L_EXCEPTION;
+                            END IF;
+                            --更新原有的gross_amount和amount_remaining.
+                           LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_SPLIT_SOURCE',
+                                                P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                                P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                           BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_SPLIT_SOURCE',
+                                                          P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                          P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                          P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                                          P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                             UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                               SET APS.GROSS_AMOUNT     = APS.GROSS_AMOUNT -
+                                                         REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                  -- V1.1 2026-05-07 echizen_hua: 拆分原计划行时同步维护发票币金额。
+                                  APS.INV_CURR_GROSS_AMOUNT = APS.INV_CURR_GROSS_AMOUNT -
+                                                              REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                  APS.AMOUNT_REMAINING = APS.AMOUNT_REMAINING -
+                                                         REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                  APS.HOLD_FLAG        = 'Y'
+                             WHERE APS.INVOICE_ID = DATA.INVOICE_ID
+                               AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
+                           LOG_PAY_SCHEDULE('拆分原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
+                                            '，PAYMENT_NUM=' || DATA.PAYMENT_NUM ||
+                                            '，影响行数=' || SQL%ROWCOUNT);
+
+                            --插入新的记录
+                           SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
+                             INTO L_PAYMENT_NUM
+                             FROM AP_PAYMENT_SCHEDULES_ALL APS
+                            WHERE APS.INVOICE_ID = DATA.INVOICE_ID;
+
+                           LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_SPLIT_TARGET',
+                                                P_INVOICE_ID  => L_INVOICE_ID,
+                                                P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                           BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_SPLIT_TARGET',
+                                                          P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                          P_INVOICE_ID  => L_INVOICE_ID,
+                                                          P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                          P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                             INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                              (INVOICE_ID,
+                               PAYMENT_NUM,
+                               DUE_DATE,
+                               DISCOUNT_DATE,
+                               SECOND_DISCOUNT_DATE,
+                               THIRD_DISCOUNT_DATE,
+                               LAST_UPDATE_DATE,
+                               LAST_UPDATED_BY,
+                               LAST_UPDATE_LOGIN,
+                               CREATION_DATE,
+                               CREATED_BY,
+                               PAYMENT_CROSS_RATE,
+                               GROSS_AMOUNT,
+                               INV_CURR_GROSS_AMOUNT,
+                               DISCOUNT_AMOUNT_AVAILABLE,
+                               SECOND_DISC_AMT_AVAILABLE,
+                               THIRD_DISC_AMT_AVAILABLE,
+                               AMOUNT_REMAINING,
+                               DISCOUNT_AMOUNT_REMAINING,
+                               PAYMENT_PRIORITY,
+                               HOLD_FLAG,
+                               PAYMENT_STATUS_FLAG,
+                               BATCH_ID,
+                               PAYMENT_METHOD_CODE,
+                               EXTERNAL_BANK_ACCOUNT_ID,
+                               ORG_ID,
+                               REMITTANCE_MESSAGE1,
+                               REMITTANCE_MESSAGE2,
+                               REMITTANCE_MESSAGE3,
+                               REMIT_TO_SUPPLIER_NAME,
+                               REMIT_TO_SUPPLIER_ID,
+                               REMIT_TO_SUPPLIER_SITE,
+                               REMIT_TO_SUPPLIER_SITE_ID,
+                               RELATIONSHIP_ID,
+                               ATTRIBUTE2,
+                               ATTRIBUTE3,
+                               ATTRIBUTE4)
+                           VALUES
+                              (L_INVOICE_ID,
+                               L_PAYMENT_NUM, --取当前发票计划的最大值
+                               REC_UPD_SCHEDULE_LINES.DUE_DATE,
+                               NULL,
+                               NULL,
+                               NULL,
+                               SYSDATE,
+                               FND_GLOBAL.USER_ID,
+                               FND_GLOBAL.LOGIN_ID,
+                               SYSDATE,
+                               FND_GLOBAL.USER_ID,
+                               1,
+                               REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               NULL,
+                               NULL,
+                               NULL,
+                               REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                               0,
+                               NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_PRIORITY, 99),
+                               'N',
+                               'N',
+                               L_BATCH_ID,
+                               NVL(REC_UPD_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK'),
+                               L_EXTERNAL_BANK_ACCOUNT_ID,
+                               REC_UPD_SCHEDULE_HEADERS.ORG_ID,
+                               L_REMITTANCE_MESSAGE1,
+                               L_REMITTANCE_MESSAGE2,
+                               L_REMITTANCE_MESSAGE3,
+                               L_REMIT_TO_SUPPLIER_NAME,
+                               L_REMIT_TO_SUPPLIER_ID,
+                               L_REMIT_TO_SUPPLIER_SITE,
+                               L_REMIT_TO_SUPPLIER_SITE_ID,
+                                L_RELATIONSHIP_ID,
+                                REC_UPD_SCHEDULE_LINES.SOURCE_ID,
+                                REC_UPD_SCHEDULE_LINES.REQUEST_NO,
+                                REC_UPD_SCHEDULE_LINES.INTERFACE_ID);
+                            LOG_PAY_SCHEDULE('插入拆分付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                             '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                             '，影响行数=' || SQL%ROWCOUNT);
+                            -- V1.2 2026-05-09 echizen_hua: INSERT 成功后补记结构化快照，
+                            -- 闭合拆分目标付款计划行的 REQUEST_ID/ACTION_CODE 回滚链路。
+                            BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_SPLIT_TARGET',
+                                                           P_CONTEXT        => 'UPDATE_PAY_SCHEDULE',
+                                                           P_INVOICE_ID     => L_INVOICE_ID,
+                                                           P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                           P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                           P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+                           END LOOP;
+                      END IF;
+                     END IF;
+                   EXCEPTION
+                      WHEN OTHERS THEN
+                        IF L_MSG IS NULL THEN
+                           L_MSG := SUBSTR(SQLERRM, 1, 500);
+                        END IF;
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
+                        RAISE L_EXCEPTION;
+                  END;
+               END LOOP;
+            END IF;
+            -- 执行当前业务步骤，后续根据返回结果继续处理。
+            VALIDATE_PAY_SCHEDULE_SUMMARY(P_INVOICE_ID    => L_INVOICE_ID,
+                                          X_RETURN_STATUS => L_SAFE_STATUS,
+                                          X_MSG_DATA      => L_SAFE_MSG);
+            IF L_SAFE_STATUS <> 'S' THEN
+               L_MSG       := L_SAFE_MSG;
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE L_EXCEPTION;
+            END IF;
+            -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
+            UPDATE_PAY_SCHED_STATUS(X_RETURN_STATUS  => X_RETURN_STATUS,
+                                  X_RETURN_MSG     => X_RETURN_MSG,
+                                  P_INVOICE_NUMBER => L_INVOICE_NUMBER,
+                                  P_VENDOR_ID      => L_VENDOR_ID,
+                                  P_SHORT_CODE     => L_SHORT_CODE,
+                                  P_UPDATE_FLAG    => L_UPDATE_FLAG,
+                                  P_STATUS_CODE    => G_PAY_STATUS_SUCCESS,
+                                  P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
+            -- 提交当前处理结果，固化状态回写、快照或锁释放。
+            COMMIT;
+            -- 1.8 每张发票更新付款计划结束时输出同款分隔日志，保留返回状态便于快速定位失败单据。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_UPD_SCHEDULE_HEADERS%ROWCOUNT) ||
+                             '张付款计划更新' ||
+                             REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                             '处理结束====================');
+            LOG_PAY_SCHEDULE('处理结果：STATUS=S');
+         EXCEPTION
+            WHEN L_EXCEPTION THEN
+               ROLLBACK;
+               UPDATE_PAY_SCHED_STATUS(X_RETURN_STATUS  => X_RETURN_STATUS,
+                                     X_RETURN_MSG     => X_RETURN_MSG,
+                                     P_INVOICE_NUMBER => L_INVOICE_NUMBER,
+                                     P_VENDOR_ID      => L_VENDOR_ID,
+                                     P_SHORT_CODE     => L_SHORT_CODE,
+                                     P_UPDATE_FLAG    => L_UPDATE_FLAG,
+                                     P_STATUS_CODE    => G_PAY_STATUS_FAILED,
+                                     P_ERROR_MSG      => L_MSG,
+                                     P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
+               COMMIT;
+               -- 1.9 更新付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_UPD_SCHEDULE_HEADERS%ROWCOUNT) ||
+                                '张付款计划更新' ||
+                                REC_UPD_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
+         END;
+
+      END LOOP;
+      -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+      IF X_ERR_COUNT > 0 THEN
+         X_RETURN_STATUS := 'E';
+      END IF;
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := 'E';
+         -- V1.1 2026-05-10 echizen_hua: 补充顶层异常日志，避免入口只返回 E 丢失 SQLCODE 和 Backtrace。
+            X_RETURN_MSG    := SUBSTRB('UPDATE_PAY_SCHEDULE异常：' || SQLCODE || SQLERRM ||
+                                    '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                    1,
+                                    2000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_RETURN_MSG,
+                                               P_MODULE => 'UPDATE_PAY_SCHEDULE',
+                                               P_PACKAGE_NAME => G_PKG_NAME);
+   END UPDATE_PAY_SCHEDULE;
+   PROCEDURE UPDATE_PAY_SCHEDULE2(X_RETURN_STATUS OUT VARCHAR2,
+                               X_RETURN_MSG    OUT VARCHAR2,
+                               X_ERR_COUNT     OUT NUMBER,
+                               P_ORG_ID        IN NUMBER,
+                               P_USER          IN VARCHAR2 DEFAULT NULL,
+                               P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+      L_AVAIL_AMOUNT  NUMBER;
+      L_REMAIN_AMOUNT NUMBER; --剩余可处理金额
+      L_HANDLE_AMOUNT NUMBER; --本次处理金额
+      L_MSG           VARCHAR2(500);
+      L_SAFE_STATUS   VARCHAR2(1);
+      L_SAFE_MSG      VARCHAR2(4000);
+      L_EXCEPTION EXCEPTION;
+      L_INVOICE_ID                NUMBER;
+      L_BATCH_ID                  AP_PAYMENT_SCHEDULES_ALL.BATCH_ID%TYPE;
+      L_EXTERNAL_BANK_ACCOUNT_ID  AP_PAYMENT_SCHEDULES_ALL.EXTERNAL_BANK_ACCOUNT_ID%TYPE;
+      L_REMITTANCE_MESSAGE1       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE1%TYPE;
+      L_REMITTANCE_MESSAGE2       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE2%TYPE;
+      L_REMITTANCE_MESSAGE3       AP_PAYMENT_SCHEDULES_ALL.REMITTANCE_MESSAGE3%TYPE;
+      L_REMIT_TO_SUPPLIER_NAME    AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_NAME%TYPE;
+      L_REMIT_TO_SUPPLIER_ID      AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_ID%TYPE;
+      L_REMIT_TO_SUPPLIER_SITE    AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_SITE%TYPE;
+      L_REMIT_TO_SUPPLIER_SITE_ID AP_PAYMENT_SCHEDULES_ALL.REMIT_TO_SUPPLIER_SITE_ID%TYPE;
+      L_RELATIONSHIP_ID           AP_PAYMENT_SCHEDULES_ALL.RELATIONSHIP_ID%TYPE;
+      L_PAYMENT_SCHD_REC          AP_PAYMENT_SCHEDULES_ALL%ROWTYPE;
+      L_PAYMENT_NUM               NUMBER;
+      L_DUMMY                     NUMBER;
+      L_BATCH_INTERFACE_COUNT     NUMBER := 0;
+      L_BATCH_INVOICE_COUNT       NUMBER := 0;
+      L_BATCH_INSERT_COUNT        NUMBER := 0;
+      L_BATCH_UPDATE_COUNT        NUMBER := 0;
+      L_BATCH_DELETE_COUNT        NUMBER := 0;
+      -- 候选付款计划游标：只选取同供应商/地点/币种、已验证、未推资金、未支付且暂挂的可拆分计划。
+      CURSOR CUR_INVOICE_DATA(P_ORG_ID         IN NUMBER,
+                              P_VENDOR_ID      IN NUMBER,
+                              P_VENDOR_SITE_ID IN NUMBER,
+                              P_CURRENCY_CODE  IN VARCHAR2) IS
+         SELECT APS.INVOICE_ID,
+                APS.ORG_ID,
+                APS.PAYMENT_NUM,
+                APS.GROSS_AMOUNT,
+                APS.AMOUNT_REMAINING,
+                AIA.BATCH_ID,
+                AIA.INVOICE_NUM,
+                AIA.EXTERNAL_BANK_ACCOUNT_ID,
+                AIA.REMITTANCE_MESSAGE1,
+                AIA.REMITTANCE_MESSAGE2,
+                AIA.REMITTANCE_MESSAGE3,
+                AIA.REMIT_TO_SUPPLIER_NAME,
+                AIA.REMIT_TO_SUPPLIER_ID,
+                AIA.REMIT_TO_SUPPLIER_SITE,
+                AIA.REMIT_TO_SUPPLIER_SITE_ID,
+                AIA.RELATIONSHIP_ID
+           FROM AP_INVOICES_ALL          AIA,
+                AP_PAYMENT_SCHEDULES_ALL APS
+          WHERE AIA.ORG_ID = P_ORG_ID
+            AND AIA.INVOICE_CURRENCY_CODE = P_CURRENCY_CODE
+            AND AIA.INVOICE_ID = APS.INVOICE_ID
+            AND APS.AMOUNT_REMAINING > 0
+            AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --add by sery 20170426 融信通的不进行拆分
+            AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --add by sery 20161125 未推送资金系统
+            AND NVL(APS.HOLD_FLAG, 'N') = 'Y' --add by sery 20161125 取已暂挂
+            AND APS.PAYMENT_STATUS_FLAG <> 'Y'
+            AND AP_INVOICES_PKG.GET_APPROVAL_STATUS(AIA.INVOICE_ID,
+                                                    AIA.INVOICE_AMOUNT,
+                                                    AIA.PAYMENT_STATUS_FLAG,
+                                                    AIA.INVOICE_TYPE_LOOKUP_CODE) IN ('APPROVED') --已验证
+            AND AIA.VENDOR_ID = P_VENDOR_ID
+            AND AIA.VENDOR_SITE_ID = P_VENDOR_SITE_ID
+          ORDER BY AIA.INVOICE_ID,
+                   AIA.INVOICE_DATE,
+                   APS.PAYMENT_NUM;
+   -- UPDATE_PAY_SCHEDULE2 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      X_RETURN_MSG    := NULL;
+      X_ERR_COUNT := 0;
+      LOG_PAY_SCHEDULE('UPDATE_PAY_SCHEDULE2批次开始，P_ORG_ID=' || NVL(TO_CHAR(P_ORG_ID), 'ALL') ||
+                       '，P_USER=' || NVL(P_USER, 'ALL') ||
+                       '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'));
+      FOR UPD_DATA IN (SELECT CPS.VENDOR_ID,
+                              CPS.INTERFACE_ID,
+                              CPS.VENDOR_SITE_ID,
+                              CPS.ORG_ID             SHORT_CODE,
+                              CPS.DUE_DATE,
+                              CPS.ATTRIBUTE3         REQUEST_NO,
+                              CPS.ATTRIBUTE5         GATHER_ACCOUNT_NAME, --收款方
+                              CPS.ATTRIBUTE6         GATHER_ACCOUNT, --银行账户
+                              CPS.ATTRIBUTE7         GATHER_BANK, --银行名称ID
+                              CPS.ATTRIBUTE8         GATHER_BRANK_NAME, --分行名称ID
+                              CPS.ATTRIBUTE9         PROP_FLAG, --付款公私标识
+                              cps.attribute11,--MOD BY IS_CHENMANQIONG 20190225 TB WT-229
+                              CPS.PAYMENT_AMOUNT,
+                              CPS.CURRENCY_CODE,
+                              CPS.PAYMENT_PRIORITY,
+                              CPS.PAYMENT_METHOD,
+                              CPS.PLANNED_PAYMENT_ID,
+                              CPS.SOURCE_ID,
+                              HOU.ORGANIZATION_ID    ORG_ID,
+                              CPS.UPDATE_FLAG
+                         FROM CUX_PAYMENT_SCHEDULES CPS,
+                              HR_OPERATING_UNITS    HOU
+                        WHERE 1 = 1
+                          AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                          AND (CPS.ATTRIBUTE4 = P_USER OR P_USER IS NULL)
+                          /**
+                           * @Description
+                              v1.2 2026-05-09 10:30:00 无发票号更新付款计划支持 FAILED 状态自动重跑；
+                                                      保留原有供应商余额校验、拆分和状态回写逻辑不变。
+                           * @Author echizen_hua
+                           * @Date 2026-05-09 10:30:00
+                           **/
+                          AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                         G_PAY_STATUS_FAILED,
+                                         G_PAY_STATUS_LEGACY_UNPROCESS,
+                                         G_PAY_STATUS_LEGACY_FAILED) --未处理/失败重跑
+                          AND CPS.UPDATE_FLAG = 'Y' --更新付款计划
+                           AND CPS.EXPENSE_DOC_NUM IS NULL
+                           AND CPS.ORG_ID = HOU.SHORT_CODE
+                           -- V1.4 2026-05-10 echizen_hua: 可空 OU 过滤改为显式 OR 判断，替代 COL = NVL(P, COL) 以改善索引选择，并保留参数为空时排除列为空记录的原语义。
+                           AND ((P_ORG_ID IS NULL AND HOU.ORGANIZATION_ID IS NOT NULL) OR HOU.ORGANIZATION_ID = P_ORG_ID)
+                           AND (P_LOCK_REQUEST_ID IS NULL OR
+                               (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                               CPS.REQUEST_ID = P_LOCK_REQUEST_ID)))
+      LOOP
+         BEGIN
+            L_BATCH_INTERFACE_COUNT := L_BATCH_INTERFACE_COUNT + 1;
+            -- 1.1 每条无单号付款计划接口行使用固定分隔日志，方便并发请求输出中区分单据明细。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                             '条无单号付款计划' ||
+                             TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                             '开始处理====================');
+            LOG_PAY_SCHEDULE('INTERFACE_ID=' || TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                             '，VENDOR_ID=' || TO_CHAR(UPD_DATA.VENDOR_ID) ||
+                             '，VENDOR_SITE_ID=' || TO_CHAR(UPD_DATA.VENDOR_SITE_ID) ||
+                             '，PAYMENT_AMOUNT=' || TO_CHAR(UPD_DATA.PAYMENT_AMOUNT) ||
+                             '，ORG_ID=' || TO_CHAR(UPD_DATA.ORG_ID));
+            LOG_PAY_SCHEDULE('UPDATE_PAY_SCHEDULE2处理接口行，INTERFACE_ID=' || UPD_DATA.INTERFACE_ID ||
+                              '，VENDOR_ID=' || UPD_DATA.VENDOR_ID ||
+                              '，VENDOR_SITE_ID=' || UPD_DATA.VENDOR_SITE_ID ||
+                             '，PAYMENT_AMOUNT=' || UPD_DATA.PAYMENT_AMOUNT);
+            -- 1. 先按供应商维度汇总可支付余额，避免进入逐发票拆分后才发现总余额不足。
+            --检查供应商剩余可付金额是否满足推送过来的支付金额
+            SELECT NVL(SUM(APS.AMOUNT_REMAINING), 0)
+              INTO L_AVAIL_AMOUNT
+              FROM AP_INVOICES_ALL          AIA,
+                   AP_PAYMENT_SCHEDULES_ALL APS
+             WHERE AIA.ORG_ID = UPD_DATA.ORG_ID
+               AND AIA.INVOICE_ID = APS.INVOICE_ID
+               AND APS.AMOUNT_REMAINING > 0
+               AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --add by sery 20170426 融信通的不进行拆分
+               AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --add by sery 20161125 未推送资金系统
+               AND NVL(APS.HOLD_FLAG, 'N') = 'Y' --add by sery 20161125 取已暂挂
+               AND APS.PAYMENT_STATUS_FLAG <> 'Y'
+               AND AIA.INVOICE_CURRENCY_CODE = UPD_DATA.CURRENCY_CODE
+               AND AP_INVOICES_PKG.GET_APPROVAL_STATUS(AIA.INVOICE_ID,
+                                                       AIA.INVOICE_AMOUNT,
+                                                       AIA.PAYMENT_STATUS_FLAG,
+                                                       AIA.INVOICE_TYPE_LOOKUP_CODE) IN
+                   ('APPROVED') --已验证
+               AND AIA.VENDOR_ID = UPD_DATA.VENDOR_ID
+               AND AIA.VENDOR_SITE_ID = UPD_DATA.VENDOR_SITE_ID;
+            -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+            IF L_AVAIL_AMOUNT < UPD_DATA.PAYMENT_AMOUNT THEN
+               L_MSG       := '供应商可支付余额不足!';
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               LOG_PAY_SCHEDULE('供应商可支付余额不足');
+               RAISE L_EXCEPTION;
+            END IF;
+
+            -- 2. 逐张消耗候选 AP 发票可支付余额，直到满足本条 HEC 无单号付款计划金额。
+            --对付款计划进行拆分
+            L_REMAIN_AMOUNT := UPD_DATA.PAYMENT_AMOUNT;
+            FOR DATA IN CUR_INVOICE_DATA(P_ORG_ID         => UPD_DATA.ORG_ID,
+                                         P_VENDOR_ID      => UPD_DATA.VENDOR_ID,
+                                         P_VENDOR_SITE_ID => UPD_DATA.VENDOR_SITE_ID,
+                                         P_CURRENCY_CODE  => UPD_DATA.CURRENCY_CODE)
+            LOOP
+               L_BATCH_INVOICE_COUNT := L_BATCH_INVOICE_COUNT + 1;
+               IF L_REMAIN_AMOUNT <= 0 THEN
+                  --可支付金额为0时退出循环
+                  EXIT;
+               END IF;
+               LOG_PAY_SCHEDULE('拆分发票:' || DATA.INVOICE_NUM || '的付款计划');
+               LOCK_AP_INVOICE_PAY_SCHEDULE(P_INVOICE_ID    => DATA.INVOICE_ID,
+                                            X_RETURN_STATUS => L_SAFE_STATUS,
+                                            X_MSG_DATA      => L_SAFE_MSG);
+               IF L_SAFE_STATUS <> 'S' THEN
+                  L_MSG       := L_SAFE_MSG;
+                  X_ERR_COUNT := X_ERR_COUNT + 1;
+                  RAISE L_EXCEPTION;
+               END IF;
+
+               L_HANDLE_AMOUNT := ROUND(LEAST(DATA.AMOUNT_REMAINING, L_REMAIN_AMOUNT), 2); /*LEAST(DATA.AMOUNT_REMAINING, L_REMAIN_AMOUNT);*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+               VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => DATA.INVOICE_ID,
+                                          P_PAYMENT_NUM   => DATA.PAYMENT_NUM,
+                                          P_ACTION_CODE   => 'SPLIT_NO_INVOICE',
+                                          P_HANDLE_AMOUNT => L_HANDLE_AMOUNT,
+                                          X_RETURN_STATUS => L_SAFE_STATUS,
+                                          X_MSG_DATA      => L_SAFE_MSG);
+               IF L_SAFE_STATUS <> 'S' THEN
+                  L_MSG       := L_SAFE_MSG;
+                  X_ERR_COUNT := X_ERR_COUNT + 1;
+                  RAISE L_EXCEPTION;
+               END IF;
+               --如果余额大于当前行的可支付金额的处理
+               IF L_REMAIN_AMOUNT >= DATA.AMOUNT_REMAINING THEN
+                  IF DATA.GROSS_AMOUNT = DATA.AMOUNT_REMAINING THEN
+                     --未支付的,将原有的付款计划删除,插入新的付款计划行;有部分支付的将已支付的更新后,再插入新的付款计划行
+                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'DELETE_NO_INVOICE_SOURCE_FULL',
+                                          P_INVOICE_ID  => DATA.INVOICE_ID,
+                                          P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                          P_AMOUNT      => L_HANDLE_AMOUNT,
+                                          P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2');
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'DELETE_NO_INVOICE_SOURCE_FULL',
+                                                    P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2',
+                                                    P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                    P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                                    P_AMOUNT      => L_HANDLE_AMOUNT);
+                      -- 删除可被当前处理替换的旧付款计划数据，避免新旧计划重复生效。
+                      DELETE FROM AP_PAYMENT_SCHEDULES_ALL APS
+                      WHERE APS.INVOICE_ID = DATA.INVOICE_ID
+                        AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
+                     LOG_PAY_SCHEDULE('无单号拆分删除原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
+                                      '，PAYMENT_NUM=' || DATA.PAYMENT_NUM ||
+                                      '，影响行数=' || SQL%ROWCOUNT);
+                  L_BATCH_DELETE_COUNT := L_BATCH_DELETE_COUNT + SQL%ROWCOUNT;
+                  ELSE
+                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_NO_INVOICE_SOURCE_PART',
+                                          P_INVOICE_ID  => DATA.INVOICE_ID,
+                                          P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                          P_AMOUNT      => L_HANDLE_AMOUNT,
+                                          P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2');
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_NO_INVOICE_SOURCE_PART',
+                                                    P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2',
+                                                    P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                    P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                                    P_AMOUNT      => L_HANDLE_AMOUNT);
+                      UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                        SET APS.GROSS_AMOUNT        = ROUND(APS.GROSS_AMOUNT - L_HANDLE_AMOUNT, 2), /*APS.GROSS_AMOUNT - L_HANDLE_AMOUNT,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+                            -- V1.1 2026-05-07 echizen_hua: 无单号拆分原计划行时同步维护发票币金额。
+                            APS.INV_CURR_GROSS_AMOUNT = ROUND(APS.INV_CURR_GROSS_AMOUNT -
+                                                               L_HANDLE_AMOUNT,
+                                                               2),
+                            APS.AMOUNT_REMAINING    = ROUND(APS.AMOUNT_REMAINING - L_HANDLE_AMOUNT,
+                                                            2), /*APS.AMOUNT_REMAINING - L_HANDLE_AMOUNT,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+                            APS.PAYMENT_STATUS_FLAG = 'Y'
+                       WHERE APS.INVOICE_ID = DATA.INVOICE_ID
+                         AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
+                     LOG_PAY_SCHEDULE('无单号拆分更新原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
+                                      '，PAYMENT_NUM=' || DATA.PAYMENT_NUM ||
+                                      '，影响行数=' || SQL%ROWCOUNT);
+                  L_BATCH_UPDATE_COUNT := L_BATCH_UPDATE_COUNT + SQL%ROWCOUNT;
+                  END IF;
+                  --插入新的记录
+                  SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
+                    INTO L_PAYMENT_NUM
+                    FROM AP_PAYMENT_SCHEDULES_ALL APS
+                   WHERE APS.INVOICE_ID = DATA.INVOICE_ID;
+
+                  LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_NO_INVOICE_TARGET',
+                                       P_INVOICE_ID  => DATA.INVOICE_ID,
+                                       P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                       P_AMOUNT      => L_HANDLE_AMOUNT,
+                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2');
+                  BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_NO_INVOICE_TARGET',
+                                                 P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2',
+                                                 P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                 P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                 P_AMOUNT      => L_HANDLE_AMOUNT);
+                  INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                     (INVOICE_ID,
+                      PAYMENT_NUM,
+                      DUE_DATE,
+                      DISCOUNT_DATE,
+                      SECOND_DISCOUNT_DATE,
+                      THIRD_DISCOUNT_DATE,
+                      LAST_UPDATE_DATE,
+                      LAST_UPDATED_BY,
+                      LAST_UPDATE_LOGIN,
+                      CREATION_DATE,
+                      CREATED_BY,
+                      PAYMENT_CROSS_RATE,
+                      GROSS_AMOUNT,
+                      INV_CURR_GROSS_AMOUNT,
+                      DISCOUNT_AMOUNT_AVAILABLE,
+                      SECOND_DISC_AMT_AVAILABLE,
+                      THIRD_DISC_AMT_AVAILABLE,
+                      AMOUNT_REMAINING,
+                      DISCOUNT_AMOUNT_REMAINING,
+                      PAYMENT_PRIORITY,
+                      HOLD_FLAG,
+                      PAYMENT_STATUS_FLAG,
+                      BATCH_ID,
+                      PAYMENT_METHOD_CODE,
+                      EXTERNAL_BANK_ACCOUNT_ID,
+                      ORG_ID,
+                      REMITTANCE_MESSAGE1,
+                      REMITTANCE_MESSAGE2,
+                      REMITTANCE_MESSAGE3,
+                      REMIT_TO_SUPPLIER_NAME,
+                      REMIT_TO_SUPPLIER_ID,
+                      REMIT_TO_SUPPLIER_SITE,
+                      REMIT_TO_SUPPLIER_SITE_ID,
+                      RELATIONSHIP_ID,
+                      ATTRIBUTE2,
+                      ATTRIBUTE3,
+                      ATTRIBUTE4)
+                  VALUES
+                     (DATA.INVOICE_ID,
+                      L_PAYMENT_NUM, --取当前发票计划的最大值
+                      UPD_DATA.DUE_DATE,
+                      NULL,
+                      NULL,
+                      NULL,
+                      SYSDATE,
+                      FND_GLOBAL.USER_ID,
+                      FND_GLOBAL.LOGIN_ID,
+                      SYSDATE,
+                      FND_GLOBAL.USER_ID,
+                      1,
+                      L_HANDLE_AMOUNT,
+                      L_HANDLE_AMOUNT,
+                      NULL,
+                      NULL,
+                      NULL,
+                      L_HANDLE_AMOUNT,
+                      0,
+                      NVL(UPD_DATA.PAYMENT_PRIORITY, 99),
+                      'N',
+                      'N',
+                      DATA.BATCH_ID,
+                      NVL(UPD_DATA.PAYMENT_METHOD, 'CHECK'),
+                      DATA.EXTERNAL_BANK_ACCOUNT_ID,
+                      DATA.ORG_ID,
+                      DATA.REMITTANCE_MESSAGE1,
+                      DATA.REMITTANCE_MESSAGE2,
+                      DATA.REMITTANCE_MESSAGE3,
+                      DATA.REMIT_TO_SUPPLIER_NAME,
+                      DATA.REMIT_TO_SUPPLIER_ID,
+                      DATA.REMIT_TO_SUPPLIER_SITE,
+                      DATA.REMIT_TO_SUPPLIER_SITE_ID,
+                       DATA.RELATIONSHIP_ID,
+                       UPD_DATA.SOURCE_ID,
+                       UPD_DATA.REQUEST_NO,
+                       UPD_DATA.INTERFACE_ID);
+                  LOG_PAY_SCHEDULE('无单号拆分插入付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
+                                   '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                   '，影响行数=' || SQL%ROWCOUNT);
+                  L_BATCH_INSERT_COUNT := L_BATCH_INSERT_COUNT + SQL%ROWCOUNT;
+                  -- V1.2 2026-05-09 echizen_hua: INSERT 成功后补记结构化快照，
+                  -- 闭合无单号拆分目标付款计划行的 REQUEST_ID/ACTION_CODE 回滚链路。
+                  BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_NO_INVOICE_TARGET',
+                                                 P_CONTEXT        => 'UPDATE_PAY_SCHEDULE2',
+                                                 P_INVOICE_ID     => DATA.INVOICE_ID,
+                                                 P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                 P_AMOUNT         => L_HANDLE_AMOUNT,
+                                                 P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+                  L_REMAIN_AMOUNT := L_REMAIN_AMOUNT - L_HANDLE_AMOUNT;
+               -- 3. 当前候选付款计划足够覆盖剩余待处理金额时，拆出处理金额并保留剩余金额为暂挂计划。
+               ELSE
+                  IF DATA.GROSS_AMOUNT = DATA.AMOUNT_REMAINING THEN
+                     --未支付的,将原有的付款计划删除,插入新的付款计划行;有部分支付的将已支付的更新后,再插入新的付款计划行
+                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'DELETE_NO_INVOICE_SOURCE_REMAIN',
+                                          P_INVOICE_ID  => DATA.INVOICE_ID,
+                                          P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                          P_AMOUNT      => DATA.AMOUNT_REMAINING,
+                                          P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2');
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'DELETE_NO_INVOICE_SOURCE_REMAIN',
+                                                    P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2',
+                                                    P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                    P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                                    P_AMOUNT      => DATA.AMOUNT_REMAINING);
+                      -- 删除可被当前处理替换的旧付款计划数据，避免新旧计划重复生效。
+                      DELETE FROM AP_PAYMENT_SCHEDULES_ALL APS
+                      WHERE APS.INVOICE_ID = DATA.INVOICE_ID
+                        AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
+                     LOG_PAY_SCHEDULE('无单号余额拆分删除原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
+                                      '，PAYMENT_NUM=' || DATA.PAYMENT_NUM ||
+                                      '，影响行数=' || SQL%ROWCOUNT);
+                  L_BATCH_DELETE_COUNT := L_BATCH_DELETE_COUNT + SQL%ROWCOUNT;
+                  ELSE
+                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_NO_INVOICE_SOURCE_REMAIN',
+                                          P_INVOICE_ID  => DATA.INVOICE_ID,
+                                          P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                          P_AMOUNT      => DATA.AMOUNT_REMAINING,
+                                          P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2');
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_NO_INVOICE_SOURCE_REMAIN',
+                                                    P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2',
+                                                    P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                    P_PAYMENT_NUM => DATA.PAYMENT_NUM,
+                                                    P_AMOUNT      => DATA.AMOUNT_REMAINING);
+                      UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                        SET APS.GROSS_AMOUNT        = ROUND(APS.GROSS_AMOUNT - DATA.AMOUNT_REMAINING,
+                                                            2), /*APS.GROSS_AMOUNT - DATA.AMOUNT_REMAINING,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+                            -- V1.1 2026-05-07 echizen_hua: 原计划行按已处理余额冲减时同步维护发票币金额。
+                            APS.INV_CURR_GROSS_AMOUNT = ROUND(APS.INV_CURR_GROSS_AMOUNT -
+                                                               DATA.AMOUNT_REMAINING,
+                                                               2),
+                            APS.AMOUNT_REMAINING    = ROUND(APS.AMOUNT_REMAINING -
+                                                            DATA.AMOUNT_REMAINING,
+                                                            2), /*APS.AMOUNT_REMAINING - DATA.AMOUNT_REMAINING,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+                            APS.PAYMENT_STATUS_FLAG = 'Y'
+                       WHERE APS.INVOICE_ID = DATA.INVOICE_ID
+                         AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
+                     LOG_PAY_SCHEDULE('无单号余额拆分更新原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
+                                      '，PAYMENT_NUM=' || DATA.PAYMENT_NUM ||
+                                      '，影响行数=' || SQL%ROWCOUNT);
+                  L_BATCH_UPDATE_COUNT := L_BATCH_UPDATE_COUNT + SQL%ROWCOUNT;
+                  END IF;
+                  --插入新的记录
+                  SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
+                    INTO L_PAYMENT_NUM
+                    FROM AP_PAYMENT_SCHEDULES_ALL APS
+                   WHERE APS.INVOICE_ID = DATA.INVOICE_ID;
+
+                  LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_NO_INVOICE_TARGET_HANDLE',
+                                       P_INVOICE_ID  => DATA.INVOICE_ID,
+                                       P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                       P_AMOUNT      => L_HANDLE_AMOUNT,
+                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2');
+                  BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_NO_INVOICE_TARGET_HANDLE',
+                                                 P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2',
+                                                 P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                 P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                 P_AMOUNT      => L_HANDLE_AMOUNT);
+                  INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                     (INVOICE_ID,
+                      PAYMENT_NUM,
+                      DUE_DATE,
+                      DISCOUNT_DATE,
+                      SECOND_DISCOUNT_DATE,
+                      THIRD_DISCOUNT_DATE,
+                      LAST_UPDATE_DATE,
+                      LAST_UPDATED_BY,
+                      LAST_UPDATE_LOGIN,
+                      CREATION_DATE,
+                      CREATED_BY,
+                      PAYMENT_CROSS_RATE,
+                      GROSS_AMOUNT,
+                      INV_CURR_GROSS_AMOUNT,
+                      DISCOUNT_AMOUNT_AVAILABLE,
+                      SECOND_DISC_AMT_AVAILABLE,
+                      THIRD_DISC_AMT_AVAILABLE,
+                      AMOUNT_REMAINING,
+                      DISCOUNT_AMOUNT_REMAINING,
+                      PAYMENT_PRIORITY,
+                      HOLD_FLAG,
+                      PAYMENT_STATUS_FLAG,
+                      BATCH_ID,
+                      PAYMENT_METHOD_CODE,
+                      EXTERNAL_BANK_ACCOUNT_ID,
+                      ORG_ID,
+                      REMITTANCE_MESSAGE1,
+                      REMITTANCE_MESSAGE2,
+                      REMITTANCE_MESSAGE3,
+                      REMIT_TO_SUPPLIER_NAME,
+                      REMIT_TO_SUPPLIER_ID,
+                      REMIT_TO_SUPPLIER_SITE,
+                      REMIT_TO_SUPPLIER_SITE_ID,
+                      RELATIONSHIP_ID,
+                      ATTRIBUTE2,
+                      ATTRIBUTE3,
+                      ATTRIBUTE4)
+                  VALUES
+                     (DATA.INVOICE_ID,
+                      L_PAYMENT_NUM, --取当前发票计划的最大值
+                      UPD_DATA.DUE_DATE,
+                      NULL,
+                      NULL,
+                      NULL,
+                      SYSDATE,
+                      FND_GLOBAL.USER_ID,
+                      FND_GLOBAL.LOGIN_ID,
+                      SYSDATE,
+                      FND_GLOBAL.USER_ID,
+                      1,
+                      L_HANDLE_AMOUNT,
+                      L_HANDLE_AMOUNT,
+                      NULL,
+                      NULL,
+                      NULL,
+                      L_HANDLE_AMOUNT,
+                      0,
+                      NVL(UPD_DATA.PAYMENT_PRIORITY, 99),
+                      'N',
+                      'N',
+                      DATA.BATCH_ID,
+                      NVL(UPD_DATA.PAYMENT_METHOD, 'CHECK'),
+                      DATA.EXTERNAL_BANK_ACCOUNT_ID,
+                      DATA.ORG_ID,
+                      DATA.REMITTANCE_MESSAGE1,
+                      DATA.REMITTANCE_MESSAGE2,
+                      DATA.REMITTANCE_MESSAGE3,
+                      DATA.REMIT_TO_SUPPLIER_NAME,
+                      DATA.REMIT_TO_SUPPLIER_ID,
+                      DATA.REMIT_TO_SUPPLIER_SITE,
+                      DATA.REMIT_TO_SUPPLIER_SITE_ID,
+                       DATA.RELATIONSHIP_ID,
+                       UPD_DATA.SOURCE_ID,
+                       UPD_DATA.REQUEST_NO,
+                       UPD_DATA.INTERFACE_ID);
+                  LOG_PAY_SCHEDULE('无单号余额拆分插入处理金额付款计划完成，INVOICE_ID=' ||
+                                   DATA.INVOICE_ID ||
+                                   '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                   '，影响行数=' || SQL%ROWCOUNT);
+                  L_BATCH_INSERT_COUNT := L_BATCH_INSERT_COUNT + SQL%ROWCOUNT;
+                  -- V1.2 2026-05-09 echizen_hua: INSERT 成功后补记结构化快照，
+                  -- 闭合无单号余额处理付款计划行的 REQUEST_ID/ACTION_CODE 回滚链路。
+                  BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_NO_INVOICE_TARGET_HANDLE',
+                                                 P_CONTEXT        => 'UPDATE_PAY_SCHEDULE2',
+                                                 P_INVOICE_ID     => DATA.INVOICE_ID,
+                                                 P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                 P_AMOUNT         => L_HANDLE_AMOUNT,
+                                                 P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+                  --将余额进行插入
+                  LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_NO_INVOICE_TARGET_REMAIN',
+                                       P_INVOICE_ID  => DATA.INVOICE_ID,
+                                       P_PAYMENT_NUM => L_PAYMENT_NUM + 1,
+                                       P_AMOUNT      => ROUND(DATA.AMOUNT_REMAINING -
+                                                             L_HANDLE_AMOUNT,
+                                                             2),
+                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2');
+                  BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_NO_INVOICE_TARGET_REMAIN',
+                                                 P_CONTEXT     => 'UPDATE_PAY_SCHEDULE2',
+                                                 P_INVOICE_ID  => DATA.INVOICE_ID,
+                                                 P_PAYMENT_NUM => L_PAYMENT_NUM + 1,
+                                                 P_AMOUNT      => ROUND(DATA.AMOUNT_REMAINING -
+                                                                       L_HANDLE_AMOUNT,
+                                                                       2));
+                  INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                     (INVOICE_ID,
+                      PAYMENT_NUM,
+                      DUE_DATE,
+                      DISCOUNT_DATE,
+                      SECOND_DISCOUNT_DATE,
+                      THIRD_DISCOUNT_DATE,
+                      LAST_UPDATE_DATE,
+                      LAST_UPDATED_BY,
+                      LAST_UPDATE_LOGIN,
+                      CREATION_DATE,
+                      CREATED_BY,
+                      PAYMENT_CROSS_RATE,
+                      GROSS_AMOUNT,
+                      INV_CURR_GROSS_AMOUNT,
+                      DISCOUNT_AMOUNT_AVAILABLE,
+                      SECOND_DISC_AMT_AVAILABLE,
+                      THIRD_DISC_AMT_AVAILABLE,
+                      AMOUNT_REMAINING,
+                      DISCOUNT_AMOUNT_REMAINING,
+                      PAYMENT_PRIORITY,
+                      HOLD_FLAG,
+                      PAYMENT_STATUS_FLAG,
+                      BATCH_ID,
+                      PAYMENT_METHOD_CODE,
+                      EXTERNAL_BANK_ACCOUNT_ID,
+                      ORG_ID,
+                      REMITTANCE_MESSAGE1,
+                      REMITTANCE_MESSAGE2,
+                      REMITTANCE_MESSAGE3,
+                      REMIT_TO_SUPPLIER_NAME,
+                      REMIT_TO_SUPPLIER_ID,
+                      REMIT_TO_SUPPLIER_SITE,
+                      REMIT_TO_SUPPLIER_SITE_ID,
+                      RELATIONSHIP_ID,
+                      ATTRIBUTE2,
+                      ATTRIBUTE3,
+                      ATTRIBUTE4)
+                  VALUES
+                     (DATA.INVOICE_ID,
+                      L_PAYMENT_NUM + 1,
+                      UPD_DATA.DUE_DATE,
+                      NULL,
+                      NULL,
+                      NULL,
+                      SYSDATE,
+                      FND_GLOBAL.USER_ID,
+                      FND_GLOBAL.LOGIN_ID,
+                      SYSDATE,
+                      FND_GLOBAL.USER_ID,
+                      1,
+                      ROUND(DATA.AMOUNT_REMAINING - L_HANDLE_AMOUNT, 2), /*DATA.AMOUNT_REMAINING - L_HANDLE_AMOUNT,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+                      ROUND(DATA.AMOUNT_REMAINING - L_HANDLE_AMOUNT, 2), /*DATA.AMOUNT_REMAINING - L_HANDLE_AMOUNT,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+                      NULL,
+                      NULL,
+                      NULL,
+                      ROUND(DATA.AMOUNT_REMAINING - L_HANDLE_AMOUNT, 2), /*DATA.AMOUNT_REMAINING - L_HANDLE_AMOUNT,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
+                      0,
+                      NVL(UPD_DATA.PAYMENT_PRIORITY, 99),
+                      'Y', --暂挂
+                      'N',
+                      DATA.BATCH_ID,
+                      NVL(UPD_DATA.PAYMENT_METHOD, 'CHECK'),
+                      DATA.EXTERNAL_BANK_ACCOUNT_ID,
+                      DATA.ORG_ID,
+                      DATA.REMITTANCE_MESSAGE1,
+                      DATA.REMITTANCE_MESSAGE2,
+                      DATA.REMITTANCE_MESSAGE3,
+                      DATA.REMIT_TO_SUPPLIER_NAME,
+                      DATA.REMIT_TO_SUPPLIER_ID,
+                      DATA.REMIT_TO_SUPPLIER_SITE,
+                      DATA.REMIT_TO_SUPPLIER_SITE_ID,
+                       DATA.RELATIONSHIP_ID,
+                       UPD_DATA.SOURCE_ID,
+                       UPD_DATA.REQUEST_NO,
+                       UPD_DATA.INTERFACE_ID);
+                  LOG_PAY_SCHEDULE('无单号余额拆分插入剩余金额付款计划完成，INVOICE_ID=' ||
+                                   DATA.INVOICE_ID ||
+                                   '，PAYMENT_NUM=' || (L_PAYMENT_NUM + 1) ||
+                                   '，影响行数=' || SQL%ROWCOUNT);
+                  L_BATCH_INSERT_COUNT := L_BATCH_INSERT_COUNT + SQL%ROWCOUNT;
+                  -- V1.2 2026-05-09 echizen_hua: INSERT 成功后补记结构化快照，
+                  -- 闭合无单号余额剩余付款计划行的 REQUEST_ID/ACTION_CODE 回滚链路。
+                  BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_NO_INVOICE_TARGET_REMAIN',
+                                                 P_CONTEXT        => 'UPDATE_PAY_SCHEDULE2',
+                                                 P_INVOICE_ID     => DATA.INVOICE_ID,
+                                                 P_PAYMENT_NUM    => L_PAYMENT_NUM + 1,
+                                                 P_AMOUNT         => ROUND(DATA.AMOUNT_REMAINING -
+                                                                           L_HANDLE_AMOUNT,
+                                                                           2),
+                                                 P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+
+                  L_REMAIN_AMOUNT := L_REMAIN_AMOUNT - L_HANDLE_AMOUNT;
+               END IF;
+            --MOD BY IS_CHENMANQIONG 20190225 TB WT-229 START
+            -- 4. 历史融信通特殊单号需要同步收款银行字段到发票头，保持原接口兼容。
+            IF UPD_DATA.REQUEST_NO LIKE 'X%' THEN
+              UPDATE AP_INVOICES_ALL T
+                 SET t.attribute1 = UPD_DATA.attribute11,
+                     T.ATTRIBUTE2 = UPD_DATA.GATHER_BANK,
+                     T.ATTRIBUTE3 = UPD_DATA.GATHER_BRANK_NAME,
+                     T.ATTRIBUTE4 = UPD_DATA.GATHER_ACCOUNT
+               WHERE T.INVOICE_ID = DATA.INVOICE_ID;
+             END IF;
+            --MOD BY IS_CHENMANQIONG 20190225 TB WT-229 END
+
+            VALIDATE_PAY_SCHEDULE_SUMMARY(P_INVOICE_ID    => DATA.INVOICE_ID,
+                                          X_RETURN_STATUS => L_SAFE_STATUS,
+                                          X_MSG_DATA      => L_SAFE_MSG);
+            IF L_SAFE_STATUS <> 'S' THEN
+               L_MSG       := L_SAFE_MSG;
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE L_EXCEPTION;
+            END IF;
+            END LOOP;
+            -- 回写处理状态或调整标准表数据，并保留请求号与更新时间用于追溯。
+            UPDATE CUX_PAYMENT_SCHEDULES CPS
+               SET CPS.INT_STATUS       = G_PAY_STATUS_SUCCESS,
+                   CPS.INT_MES          = NULL,
+                   CPS.LAST_UPDATE_DATE = SYSDATE
+             WHERE 1 = 1
+               AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
+               AND CPS.SOURCE_CODE = G_DOC_SOURCE
+               AND (P_LOCK_REQUEST_ID IS NULL OR
+                   (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                   CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+            -- 提交当前处理结果，固化状态回写、快照或锁释放。
+            COMMIT;
+            -- 1.9 每条无单号付款计划接口行结束时输出同款分隔日志，保留返回状态便于快速定位失败记录。
+            LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                             '条无单号付款计划' ||
+                             TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                             '处理结束====================');
+            LOG_PAY_SCHEDULE('处理结果：STATUS=S');
+         EXCEPTION
+            WHEN L_EXCEPTION THEN
+               ROLLBACK;
+               X_RETURN_STATUS := 'E';
+               X_RETURN_MSG    := SUBSTRB('UPDATE_PAY_SCHEDULE2接口行失败，INTERFACE_ID=' ||
+                                          UPD_DATA.INTERFACE_ID || '，错误：' || L_MSG,
+                                          1,
+                                          2000);
+               UPDATE CUX_PAYMENT_SCHEDULES CPS
+                  SET CPS.INT_STATUS = G_PAY_STATUS_FAILED,
+                      CPS.INT_MES          = SUBSTRB(L_MSG, 1, 500),
+                      CPS.LAST_UPDATE_DATE = SYSDATE
+                 WHERE 1 = 1
+                   AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
+                   AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                   AND (P_LOCK_REQUEST_ID IS NULL OR
+                      (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                      CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+               COMMIT;
+               -- 1.10 无单号付款计划异常分支同样输出结束分隔日志，避免并发日志块不闭合。
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                                '条无单号付款计划' ||
+                                TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
+            WHEN OTHERS THEN
+               ROLLBACK;
+               L_MSG           := SUBSTRB('无单号付款计划处理异常，INTERFACE_ID=' ||
+                                         UPD_DATA.INTERFACE_ID ||
+                                         '，SQLCODE=' || SQLCODE ||
+                                         '，SQLERRM=' || SUBSTR(SQLERRM, 1, 300),
+                                         1,
+                                         500);
+               X_ERR_COUNT     := X_ERR_COUNT + 1;
+               X_RETURN_STATUS := 'E';
+               X_RETURN_MSG    := SUBSTRB(L_MSG || '，Backtrace=' ||
+                                          DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                          1,
+                                          2000);
+               UPDATE CUX_PAYMENT_SCHEDULES CPS
+                  SET CPS.INT_STATUS       = G_PAY_STATUS_FAILED,
+                      CPS.INT_MES          = L_MSG,
+                      CPS.LAST_UPDATE_DATE = SYSDATE
+                WHERE 1 = 1
+                  AND CPS.INTERFACE_ID = UPD_DATA.INTERFACE_ID
+                  AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                  AND (P_LOCK_REQUEST_ID IS NULL OR
+                      (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                      CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+               COMMIT;
+               LOG_PAY_SCHEDULE('=============第' || TO_CHAR(L_BATCH_INTERFACE_COUNT) ||
+                                '条无单号付款计划' ||
+                                TO_CHAR(UPD_DATA.INTERFACE_ID) ||
+                                '处理结束====================');
+               LOG_PAY_SCHEDULE('处理结果：STATUS=E，ERROR=' || L_MSG);
+         END;
+      END LOOP;
+      -- 执行当前业务步骤，后续根据返回结果继续处理。
+      LOG_PAY_SCHEDULE('UPDATE_PAY_SCHEDULE2批次完成，接口行数=' || L_BATCH_INTERFACE_COUNT ||
+                       '，候选发票行数=' || L_BATCH_INVOICE_COUNT ||
+                       '，插入行数=' || L_BATCH_INSERT_COUNT ||
+                       '，更新行数=' || L_BATCH_UPDATE_COUNT ||
+                       '，删除行数=' || L_BATCH_DELETE_COUNT ||
+                       '，错误数=' || X_ERR_COUNT);
+   END UPDATE_PAY_SCHEDULE2;
+   PROCEDURE PROCESS_REIMB_PAYMENT_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
+                                            X_RETURN_MSG    OUT VARCHAR2,
+                                            X_ERR_COUNT     OUT NUMBER,
+                                            P_COMPANY_CODE  IN NUMBER,
+                                            P_ORG_ID        IN NUMBER,
+                                            P_INVOICE_NUM   IN VARCHAR2,
+                                            P_USER          IN VARCHAR2 DEFAULT NULL,
+                                            P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL) IS
+      L_LOCK_STATUS     VARCHAR2(1);
+      L_LOCK_MSG        VARCHAR2(4000);
+      L_LOCK_COUNT      NUMBER := 0;
+      L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+      L_PAY_SCHEDULE_NUM VARCHAR2(240) := NVL(P_PAY_SCHEDULE_NUM, P_INVOICE_NUM);
+   -- PROCESS_REIMB_PAYMENT_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      X_RETURN_STATUS := 'S';
+      X_RETURN_MSG    := NULL;
+      X_ERR_COUNT     := 0;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票后置创建付款计划开始，P_COMPANY_CODE=' || P_COMPANY_CODE ||
+              '，P_ORG_ID=' || P_ORG_ID ||
+              '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+              '，P_PAY_SCHEDULE_NUM=' || L_PAY_SCHEDULE_NUM ||
+              '，P_USER=' || P_USER ||
+              '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 1. 先锁定当前发票对应的付款计划中间表行，避免独立付款计划请求同时处理同一张发票。
+      --    预付款发票场景下，AP 发票号可能来自 EMS_CHECK_NUM，付款计划接口单号来自 CHECK_REQUEST_NUMBER。
+      FREEZE_PAY_SCHEDULE_DATA(X_RETURN_STATUS => L_LOCK_STATUS,
+                               X_MSG_DATA      => L_LOCK_MSG,
+                               X_LOCK_COUNT    => L_LOCK_COUNT,
+                               P_COMPANY_CODE  => P_COMPANY_CODE,
+                               P_INVOICE_NUM   => L_PAY_SCHEDULE_NUM,
+                               P_USER          => P_USER);
+
+      IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+         X_RETURN_STATUS := 'E';
+         X_RETURN_MSG    := L_LOCK_MSG;
+         -- 执行当前业务步骤，后续根据返回结果继续处理。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票后置付款计划锁定失败：' || X_RETURN_MSG, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      IF NVL(L_LOCK_COUNT, 0) = 0 THEN
+         -- 执行当前业务步骤，后续根据返回结果继续处理。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '当前应付发票没有需要创建的付款计划数据，P_INVOICE_NUM=' || P_INVOICE_NUM, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 2. 保持原应付发票成功路径语义：只创建当前发票 UPDATE_FLAG='N' 的付款计划，不扩大到更新/无单号拆分。
+      CREATE_PAY_SCHEDULE(X_RETURN_STATUS   => X_RETURN_STATUS,
+                          X_RETURN_MSG      => X_RETURN_MSG,
+                          X_ERR_COUNT       => X_ERR_COUNT,
+                          P_ORG_ID          => P_ORG_ID,
+                          P_INVOICE_NUM     => P_INVOICE_NUM,
+                          P_USER            => P_USER,
+                          P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID,
+                          P_PAY_SCHEDULE_NUM => L_PAY_SCHEDULE_NUM);
+
+      -- 3. 正常出口释放当前请求锁；SUCCESS/FAILED 的业务结果由 CREATE_PAY_SCHEDULE 已经回写，不在解锁时覆盖。
+      RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
+                                P_RELEASE_MSG  => '应付发票后置付款计划创建结束，释放本请求锁定');
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票后置创建付款计划结束，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+              '，P_PAY_SCHEDULE_NUM=' || L_PAY_SCHEDULE_NUM ||
+              '，X_RETURN_STATUS=' || X_RETURN_STATUS ||
+              '，X_ERR_COUNT=' || X_ERR_COUNT ||
+              '，X_RETURN_MSG=' || X_RETURN_MSG, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := 'E';
+         X_RETURN_MSG    := CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_REIMB_PAYMENT_SCHEDULE',
+                                                P_BIZ_KEY    => 'INVOICE_NUM=' || P_INVOICE_NUM,
+                                                P_REQUEST_ID => L_LOCK_REQUEST_ID,
+                                                P_EXTRA_MSG  => '应付发票后置创建付款计划异常');
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_RETURN_MSG, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+         -- 4. 异常出口也释放本请求锁，防止付款计划中间表长期保留 OBJECT_VERSION_NUMBER=2。
+         RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
+                                   P_RELEASE_MSG  => X_RETURN_MSG);
+   END PROCESS_REIMB_PAYMENT_SCHEDULE;
+   PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+                                              P_DOC_TYPE      IN VARCHAR2,
+                                              X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                              X_MSG_DATA      OUT NOCOPY VARCHAR2) IS
+      L_PAY_SCHEDULE_COUNT NUMBER := 0;
+   BEGIN
+      -- 1. 初始化返回值并记录校验入口，便于从并发日志追踪阻断原因。
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_MSG_DATA      := NULL;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '校验付款计划是否已传入，DOC_TYPE=' ||
+              P_DOC_TYPE || '，BIZ_NUM=' || NVL(P_BIZ_NUM, 'NULL') ||
+              '，UPDATE_FLAG=N', P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 2. 单据号为空时无法与付款计划建立关联，直接阻断标准发票生成。
+      IF P_BIZ_NUM IS NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := '单据号为空，无法校验付款计划，不允许生成标准发票。';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 3. 按业务单据号校验是否已收到待处理付款计划，UPDATE_FLAG='N' 表示本轮可创建付款计划。
+      SELECT COUNT(1)
+        INTO L_PAY_SCHEDULE_COUNT
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.EXPENSE_DOC_NUM = P_BIZ_NUM
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE
+         AND CPS.UPDATE_FLAG = 'N';
+
+      -- 4. 未收到付款计划时阻断发票生成，避免标准发票先生成后付款计划缺失或重复请求。
+      IF L_PAY_SCHEDULE_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := '付款计划未传入，不允许生成标准发票，单据号=' ||
+                            P_BIZ_NUM || '，UPDATE_FLAG=N';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 5. 校验通过，仅记录匹配数量，不修改付款计划状态。
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款计划校验通过，DOC_TYPE=' ||
+              P_DOC_TYPE || '，BIZ_NUM=' || P_BIZ_NUM ||
+              '，匹配数量=' || L_PAY_SCHEDULE_COUNT,
+              P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 6. 校验 SQL 异常按业务错误返回，避免异常绕过头表状态回写。
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_MSG_DATA      := SUBSTRB('校验付款计划异常，单据号=' || NVL(P_BIZ_NUM, 'NULL') ||
+                                    '，错误：' || SQLCODE || SQLERRM, 1, 1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' ||
+                 DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                 P_MODULE => 'VALIDATE_PAYMENT_SCHEDULE_EXISTS', P_PACKAGE_NAME => G_PKG_NAME);
+   END VALIDATE_PAYMENT_SCHEDULE_EXISTS;
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
+                                       RETCODE      OUT NOCOPY VARCHAR2,
+                                       P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                       P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
+                                       P_USER        IN VARCHAR2 DEFAULT NULL,
+                                       P_ALLOW_FULL_RUN IN VARCHAR2 DEFAULT 'N',
+                                       P_MAX_ROWS    IN NUMBER DEFAULT NULL) IS
+      V_RETURN_STATUS VARCHAR2(100);
+      V_RETURN_MSG    VARCHAR2(4000);
+      V_ERR_COUNT     NUMBER;
+      L_RUNNING_CNT   NUMBER;
+      L_ERROR_CNT     NUMBER := 0;
+      L_ORG_ID        NUMBER;
+      L_INIT_STATUS   VARCHAR2(1);
+      L_INIT_MSG      VARCHAR2(4000);
+      L_LOCK_STATUS   VARCHAR2(1);
+      L_LOCK_MSG      VARCHAR2(4000);
+      L_LOCK_COUNT    NUMBER := 0;
+      L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+      L_SUCCESS_CNT   NUMBER := 0;
+      L_FINAL_ERROR_CNT NUMBER := 0;
+      L_PENDING_CNT   NUMBER := 0;
+      L_COMPANY_CODE_PARAM VARCHAR2(240);
+      L_COMPANY_CODE   NUMBER;
+   -- PROCESS_PAYMENT_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
+   BEGIN
+      RETCODE := '0';
+      ERRBUF  := NULL;
+
+      -- 1.0 公司编码参数兼容并发请求传入 ALL 的场景，ALL 按全公司处理。
+      L_COMPANY_CODE_PARAM := TRIM(REPLACE(P_COMPANY_CODE, CHR(0), ''));
+      IF L_COMPANY_CODE_PARAM IS NULL OR UPPER(L_COMPANY_CODE_PARAM) = 'ALL' THEN
+         L_COMPANY_CODE := NULL;
+      ELSE
+         BEGIN
+            L_COMPANY_CODE := TO_NUMBER(L_COMPANY_CODE_PARAM);
+         EXCEPTION
+            WHEN VALUE_ERROR THEN
+               RETCODE := '2';
+               ERRBUF  := '付款计划处理公司编码必须是数字或 ALL，当前值=' || P_COMPANY_CODE;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+               RETURN;
+         END;
+      END IF;
+
+       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理 HEC 付款计划，P_COMPANY_CODE=' || NVL(TO_CHAR(L_COMPANY_CODE), '全部') ||
+                '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+                '，P_USER=' || P_USER ||
+                '，P_ALLOW_FULL_RUN=' || P_ALLOW_FULL_RUN ||
+                '，P_MAX_ROWS=' || NVL(TO_CHAR(P_MAX_ROWS), 'NULL'), P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+
+       /**
+        * @Description
+           v1.1 2026-05-09 00:00:00 付款计划主入口增加全量执行显式开关；
+                                   默认拒绝三参数全空的直接调用，避免绕过并发入口保护后误全量处理。
+           v1.2 2026-05-09 12:45:00 增加 P_MAX_ROWS 可选批量上限；默认不限制，
+                                   用于上线初期按批处理付款计划，降低单次请求影响面。
+        * @Author echizen_hua
+        * @Date 2026-05-09 12:45:00
+        **/
+       IF L_COMPANY_CODE IS NULL AND P_INVOICE_NUM IS NULL AND P_USER IS NULL AND
+          NVL(P_ALLOW_FULL_RUN, 'N') <> 'Y' THEN
+          RETCODE := '2';
+          ERRBUF  := '付款计划处理参数为空，默认禁止全量执行；如确需全量处理，请显式传入 P_ALLOW_FULL_RUN=Y。';
+          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+          RETURN;
+       END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.RELEASE_STALE_INTERFACE_LOCKS;
+
+      -- 1. 并发保护：同一组请求参数不允许重复运行，避免多个请求同时拆分同一批付款计划。
+      SELECT COUNT(1)
+        INTO L_RUNNING_CNT
+        FROM FND_CONCURRENT_REQUESTS FCR
+       WHERE FCR.PHASE_CODE IN ('R')
+         AND FCR.CONCURRENT_PROGRAM_ID = FND_GLOBAL.CONC_PROGRAM_ID
+         AND FCR.REQUEST_ID <> FND_GLOBAL.CONC_REQUEST_ID
+         AND NVL(CASE
+                   WHEN FCR.ARGUMENT1 IS NULL OR
+                        TRIM(REPLACE(FCR.ARGUMENT1, CHR(0), '')) IS NULL OR
+                        UPPER(TRIM(REPLACE(FCR.ARGUMENT1, CHR(0), ''))) = 'ALL' THEN
+                    NULL
+                   ELSE
+                    TRIM(REPLACE(FCR.ARGUMENT1, CHR(0), ''))
+                 END,
+                 '#NULL#') = NVL(TO_CHAR(L_COMPANY_CODE), '#NULL#')
+         AND NVL(FCR.ARGUMENT2, '#NULL#') = NVL(TO_CHAR(P_INVOICE_NUM), '#NULL#')
+         AND NVL(FCR.ARGUMENT3, '#NULL#') = NVL(TO_CHAR(P_USER), '#NULL#');
+
+      IF L_RUNNING_CNT > 0 THEN
+         RETCODE := '2';
+         ERRBUF  := '同一个付款计划处理请求不能并发!';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 2. 新入口按公司编码 SHORT_CODE 过滤；为空时保持原 MAIN 的全 OU 处理能力。
+      IF L_COMPANY_CODE IS NOT NULL THEN
+         SELECT HOU.ORGANIZATION_ID
+           INTO L_ORG_ID
+           FROM HR_OPERATING_UNITS HOU
+          -- V1.4 2026-05-10 echizen_hua: 公司编码关联仅转换 HR_OPERATING_UNITS.SHORT_CODE，避免对中间表 ORG_ID 列做函数；上线前已验证 SHORT_CODE 无非数字和前导零。
+          WHERE CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END = L_COMPANY_CODE;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.INIT_AP_RESP_CONTEXT(P_ORG_ID        => L_ORG_ID,
+                              X_RETURN_STATUS => L_INIT_STATUS,
+                              X_MSG_DATA      => L_INIT_MSG);
+
+         IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            RETCODE := '2';
+            ERRBUF  := '付款计划职责初始化失败，COMPANY_CODE=' || L_COMPANY_CODE ||
+                       '，ORG_ID=' || L_ORG_ID || '，错误：' || L_INIT_MSG;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+         END IF;
+      ELSE
+         L_ORG_ID := NULL;
+      END IF;
+
+      -- 3. 锁定本次请求范围内的付款计划中间表数据。
+      --    后续三个处理阶段只读取当前 REQUEST_ID 锁定的记录，避免范围请求与单张请求重复拆分。
+      FREEZE_PAY_SCHEDULE_DATA(X_RETURN_STATUS => L_LOCK_STATUS,
+                               X_MSG_DATA      => L_LOCK_MSG,
+                               X_LOCK_COUNT    => L_LOCK_COUNT,
+                               P_COMPANY_CODE  => L_COMPANY_CODE,
+                               P_INVOICE_NUM   => P_INVOICE_NUM,
+                               P_USER          => P_USER,
+                               P_MAX_ROWS      => P_MAX_ROWS);
+
+      IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+         RETCODE := '2';
+         ERRBUF  := L_LOCK_MSG;
+         RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
+                                   P_RELEASE_MSG  => 'HEC 付款计划锁定失败，释放本请求锁定');
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         -- 返回当前计算或处理结果，供上层流程继续判断。
+         RETURN;
+      END IF;
+
+      IF NVL(L_LOCK_COUNT, 0) = 0 THEN
+         RETCODE := '0';
+         ERRBUF  := 'HEC 付款计划没有可处理数据，P_COMPANY_CODE=' || NVL(TO_CHAR(L_COMPANY_CODE), '全部') ||
+                    '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+                    '，P_USER=' || P_USER;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 4. 创建付款计划：迁移原 CREATE_SCHEDULE，处理 UPDATE_FLAG='N' 的未处理/失败数据。
+      LOG_PAY_SCHEDULE('--------------插入付款计划开始-------------');
+      BEGIN
+         CREATE_PAY_SCHEDULE(X_RETURN_STATUS => V_RETURN_STATUS,
+                             X_RETURN_MSG    => V_RETURN_MSG,
+                             X_ERR_COUNT     => V_ERR_COUNT,
+                             P_ORG_ID        => L_ORG_ID,
+                             P_INVOICE_NUM   => P_INVOICE_NUM,
+                             P_USER          => P_USER,
+                             P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
+         IF NVL(V_ERR_COUNT, 0) > 0 THEN
+            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
+         ELSIF V_RETURN_STATUS = 'E' THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            ERRBUF      := V_RETURN_MSG;
+            LOG_PAY_SCHEDULE(V_RETURN_MSG);
+         END IF;
+      -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            ERRBUF      := CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_PAYMENT_SCHEDULE.CREATE_PAY_SCHEDULE',
+                                                P_BIZ_KEY    => 'INVOICE_NUM=' || NVL(P_INVOICE_NUM, 'ALL'),
+                                                P_REQUEST_ID => L_LOCK_REQUEST_ID,
+                                                P_EXTRA_MSG  => '创建付款计划异常');
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+      END;
+      LOG_PAY_SCHEDULE('--------------插入付款计划结束-------------');
+
+      -- 5. 更新付款计划：迁移原 UPDATE_SCHEDULE，处理有发票号的 UPDATE_FLAG='Y' 数据。
+      LOG_PAY_SCHEDULE('--------------更新付款计划开始-------------');
+      BEGIN
+         UPDATE_PAY_SCHEDULE(X_RETURN_STATUS => V_RETURN_STATUS,
+                             X_RETURN_MSG    => V_RETURN_MSG,
+                             X_ERR_COUNT     => V_ERR_COUNT,
+                             P_ORG_ID        => L_ORG_ID,
+                             P_INVOICE_NUM   => P_INVOICE_NUM,
+                             P_USER          => P_USER,
+                             P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
+         IF NVL(V_ERR_COUNT, 0) > 0 THEN
+            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
+         ELSIF V_RETURN_STATUS = 'E' THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            ERRBUF      := V_RETURN_MSG;
+            LOG_PAY_SCHEDULE(V_RETURN_MSG);
+         END IF;
+      -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            ERRBUF      := CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_PAYMENT_SCHEDULE.UPDATE_PAY_SCHEDULE',
+                                                P_BIZ_KEY    => 'INVOICE_NUM=' || NVL(P_INVOICE_NUM, 'ALL'),
+                                                P_REQUEST_ID => L_LOCK_REQUEST_ID,
+                                                P_EXTRA_MSG  => '更新付款计划异常');
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+      END;
+      LOG_PAY_SCHEDULE('--------------更新付款计划结束-------------');
+
+      -- 6. 无单据号更新付款计划：迁移原 UPDATE_SCHEDULE2，按供应商可支付余额拆分付款计划。
+      LOG_PAY_SCHEDULE('--------------更新付款计划开始(无单据号)-------------');
+      BEGIN
+         UPDATE_PAY_SCHEDULE2(X_RETURN_STATUS => V_RETURN_STATUS,
+                              X_RETURN_MSG    => V_RETURN_MSG,
+                              X_ERR_COUNT     => V_ERR_COUNT,
+                              P_ORG_ID        => L_ORG_ID,
+                              P_USER          => P_USER,
+                              P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
+         IF NVL(V_ERR_COUNT, 0) > 0 THEN
+            L_ERROR_CNT := L_ERROR_CNT + V_ERR_COUNT;
+         ELSIF V_RETURN_STATUS = 'E' THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            ERRBUF      := V_RETURN_MSG;
+            LOG_PAY_SCHEDULE(V_RETURN_MSG);
+         END IF;
+      -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+      EXCEPTION
+         WHEN OTHERS THEN
+            L_ERROR_CNT := L_ERROR_CNT + 1;
+            ERRBUF      := CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_PAYMENT_SCHEDULE.UPDATE_PAY_SCHEDULE2',
+                                                P_BIZ_KEY    => 'COMPANY_CODE=' || NVL(TO_CHAR(L_COMPANY_CODE), 'ALL') ||
+                                                                ',USER=' || NVL(P_USER, 'ALL'),
+                                                P_REQUEST_ID => L_LOCK_REQUEST_ID,
+                                                P_EXTRA_MSG  => '无单据号更新付款计划异常');
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+      END;
+      LOG_PAY_SCHEDULE('--------------更新付款计划结束(无单据号)-------------');
+
+      -- 7.1 三段逻辑结束后仍未生成最终状态的锁定行，统一转 ERROR，避免并发请求显示成功但明细停留在处理中。
+      UPDATE CUX_PAYMENT_SCHEDULES CPS
+         SET CPS.INT_STATUS       = G_PAY_STATUS_FAILED,
+             CPS.INT_MES          = SUBSTRB('付款计划处理结束时仍未生成结果，可能原因：发票/OU/供应商等条件未命中处理游标，请检查接口数据',
+                                            1,
+                                            500),
+             CPS.LAST_UPDATE_DATE = SYSDATE
+       WHERE CPS.OBJECT_VERSION_NUMBER = 2
+         AND CPS.REQUEST_ID = L_LOCK_REQUEST_ID
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE
+         AND CPS.INT_STATUS NOT IN (G_PAY_STATUS_SUCCESS,
+                                    G_PAY_STATUS_FAILED,
+                                    G_PAY_STATUS_LEGACY_SUCCESS,
+                                    G_PAY_STATUS_LEGACY_FAILED);
+
+      L_PENDING_CNT := SQL%ROWCOUNT;
+      IF L_PENDING_CNT > 0 THEN
+         LOG_PAY_SCHEDULE('付款计划处理完成后存在未生成结果的锁定行，已回写失败，数量=' ||
+                          TO_CHAR(L_PENDING_CNT) ||
+                          '，LOCK_REQUEST_ID=' || TO_CHAR(L_LOCK_REQUEST_ID));
+         COMMIT;
+      END IF;
+
+      -- 7.2 按本请求锁定行的最终状态统计结果，避免按发票分组处理时错误数与接口行数不一致。
+      SELECT NVL(SUM(CASE
+                        WHEN CPS.INT_STATUS IN (G_PAY_STATUS_SUCCESS,
+                                                G_PAY_STATUS_LEGACY_SUCCESS) THEN
+                         1
+                        ELSE
+                         0
+                     END),
+                 0),
+             NVL(SUM(CASE
+                        WHEN CPS.INT_STATUS IN (G_PAY_STATUS_FAILED,
+                                                G_PAY_STATUS_LEGACY_FAILED) THEN
+                         1
+                        ELSE
+                         0
+                     END),
+                 0)
+        INTO L_SUCCESS_CNT,
+             L_FINAL_ERROR_CNT
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.OBJECT_VERSION_NUMBER = 2
+         AND CPS.REQUEST_ID = L_LOCK_REQUEST_ID
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE;
+
+      -- 7.3 汇总三段处理结果。按并发请求规范区分全部成功、部分失败和全部失败，明细错误已回写 CUX_PAYMENT_SCHEDULES。
+      IF L_FINAL_ERROR_CNT > 0 AND L_SUCCESS_CNT > 0 THEN
+         RETCODE := '1';
+         ERRBUF  := 'HEC 付款计划处理完成，部分记录失败，成功=' ||
+                    TO_CHAR(L_SUCCESS_CNT) ||
+                    '，失败=' || TO_CHAR(L_FINAL_ERROR_CNT);
+      ELSIF L_FINAL_ERROR_CNT > 0 THEN
+         RETCODE := '2';
+         ERRBUF  := 'HEC 付款计划处理完成，全部记录失败，成功=0，失败=' ||
+                    TO_CHAR(L_FINAL_ERROR_CNT);
+      ELSE
+         RETCODE := '0';
+         ERRBUF  := 'HEC 付款计划处理完成，成功=' || TO_CHAR(L_SUCCESS_CNT) || '，失败=0';
+      END IF;
+
+      RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
+                                P_RELEASE_MSG  => 'HEC 付款计划流程结束，释放本请求锁定');
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+      WHEN OTHERS THEN
+         RETCODE := '2';
+         ERRBUF  := CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_PAYMENT_SCHEDULE',
+                                         P_BIZ_KEY    => 'INVOICE_NUM=' || NVL(P_INVOICE_NUM, 'ALL'),
+                                         P_REQUEST_ID => L_LOCK_REQUEST_ID,
+                                         P_EXTRA_MSG  => 'HEC 付款计划处理异常');
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+         -- 8. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
+         BEGIN
+            RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
+                                      P_RELEASE_MSG  => ERRBUF);
+         EXCEPTION
+            WHEN OTHERS THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '异常退出时释放 HEC 付款计划锁失败：' || SQLCODE || SQLERRM, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+   END PROCESS_PAYMENT_SCHEDULE;
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF       OUT NOCOPY VARCHAR2,
+                                         RETCODE      OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
+                                         P_USER        IN VARCHAR2 DEFAULT NULL) IS
+      L_COMPANY_CODE_PARAM VARCHAR2(240) := P_COMPANY_CODE;
+      L_INVOICE_NUM_PARAM  VARCHAR2(240) := P_INVOICE_NUM;
+      L_USER_PARAM         VARCHAR2(240) := P_USER;
+      L_COMPANY_CODE       NUMBER;
+      L_INVOICE_NUM        VARCHAR2(100);
+      L_USER               VARCHAR2(100);
+      L_ARGUMENT_TEXT      VARCHAR2(2000);
+
+      FUNCTION GET_REQUEST_ARGUMENT(P_PARAM_NAME IN VARCHAR2) RETURN VARCHAR2 IS
+         L_ARGUMENT_POSITION NUMBER;
+         L_VALUE             VARCHAR2(240);
+      -- GET_REQUEST_ARGUMENT 根据 SRS 参数名称读取并发请求实参，解决 CHR(0) 空参数传递问题。
+      BEGIN
+         SELECT ARGUMENT_POSITION
+           INTO L_ARGUMENT_POSITION
+           FROM (SELECT FDFCU.END_USER_COLUMN_NAME,
+                        ROW_NUMBER() OVER(ORDER BY FDFCU.COLUMN_SEQ_NUM,
+                                                  FDFCU.APPLICATION_COLUMN_NAME) ARGUMENT_POSITION
+                   FROM FND_CONCURRENT_PROGRAMS FCP,
+                        FND_DESCR_FLEX_COL_USAGE_VL FDFCU
+                  WHERE FDFCU.DESCRIPTIVE_FLEXFIELD_NAME = '$SRS$.' || FCP.CONCURRENT_PROGRAM_NAME
+                    AND FCP.CONCURRENT_PROGRAM_NAME = 'CUX_PROCESS_DOC_HEC_PAY'
+                    AND FDFCU.ENABLED_FLAG = 'Y')
+          WHERE END_USER_COLUMN_NAME = P_PARAM_NAME;
+
+         -- 动态读取 FND_CONCURRENT_REQUESTS.ARGUMENTn，n 来自 SRS 参数定义顺序。
+         EXECUTE IMMEDIATE 'SELECT ARGUMENT' || L_ARGUMENT_POSITION ||
+                           ' FROM FND_CONCURRENT_REQUESTS WHERE REQUEST_ID = :1'
+            INTO L_VALUE
+            USING FND_GLOBAL.CONC_REQUEST_ID;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '读取付款计划并发参数，REQUEST_ID=' ||
+                 FND_GLOBAL.CONC_REQUEST_ID || '，PARAM=' || P_PARAM_NAME ||
+                 '，ARGUMENT_COLUMN=ARGUMENT' || L_ARGUMENT_POSITION ||
+                 '，VALUE=' || NVL(L_VALUE, 'NULL'), P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+         -- 返回当前计算或处理结果，供上层流程继续判断。
+         RETURN L_VALUE;
+      EXCEPTION
+         WHEN OTHERS THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '读取付款计划并发参数失败，REQUEST_ID=' ||
+                    FND_GLOBAL.CONC_REQUEST_ID || '，PARAM=' || P_PARAM_NAME ||
+                    '，错误：' || SQLERRM, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+            -- 返回当前计算或处理结果，供上层流程继续判断。
+            RETURN NULL;
+      END GET_REQUEST_ARGUMENT;
+   BEGIN
+      IF NVL(FND_GLOBAL.CONC_REQUEST_ID, -1) > 0 THEN
+         BEGIN
+            SELECT FCR.ARGUMENT_TEXT
+              INTO L_ARGUMENT_TEXT
+              FROM FND_CONCURRENT_REQUESTS FCR
+             WHERE FCR.REQUEST_ID = FND_GLOBAL.CONC_REQUEST_ID;
+
+            L_COMPANY_CODE_PARAM := GET_REQUEST_ARGUMENT('P_COMPANY_CODE');
+            L_INVOICE_NUM_PARAM  := GET_REQUEST_ARGUMENT('P_INVOICE_NUM');
+            L_USER_PARAM         := GET_REQUEST_ARGUMENT('P_USER');
+         -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+         EXCEPTION
+            WHEN OTHERS THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '回读付款计划并发请求参数失败，REQUEST_ID=' ||
+                       FND_GLOBAL.CONC_REQUEST_ID || '，错误：' || SQLERRM, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+      END IF;
+
+      BEGIN
+         L_COMPANY_CODE := CASE
+                              -- 1.0 公司编码参数兼容并发请求传入 ALL 的场景，ALL 按全公司处理。
+                              WHEN L_COMPANY_CODE_PARAM IS NULL OR
+                                   TRIM(REPLACE(L_COMPANY_CODE_PARAM, CHR(0), '')) IS NULL OR
+                                   UPPER(TRIM(REPLACE(L_COMPANY_CODE_PARAM, CHR(0), ''))) = 'ALL' THEN
+                               NULL
+                              ELSE
+                               TO_NUMBER(TRIM(REPLACE(L_COMPANY_CODE_PARAM, CHR(0), '')))
+                           END;
+      EXCEPTION
+         WHEN VALUE_ERROR THEN
+            RETCODE := '2';
+            ERRBUF  := '付款计划并发入口公司编码必须是数字或 ALL，当前值=' || L_COMPANY_CODE_PARAM;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+      END;
+      L_INVOICE_NUM  := CASE
+                           -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+                           WHEN L_INVOICE_NUM_PARAM IS NULL OR TRIM(REPLACE(L_INVOICE_NUM_PARAM, CHR(0), '')) IS NULL THEN
+                            NULL
+                           ELSE
+                            TRIM(REPLACE(L_INVOICE_NUM_PARAM, CHR(0), ''))
+                        END;
+      L_USER         := CASE
+                           -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+                           WHEN L_USER_PARAM IS NULL OR TRIM(REPLACE(L_USER_PARAM, CHR(0), '')) IS NULL THEN
+                            NULL
+                           ELSE
+                            TRIM(REPLACE(L_USER_PARAM, CHR(0), ''))
+                        END;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款计划并发入口参数规范化完成，REQUEST_ID=' || FND_GLOBAL.CONC_REQUEST_ID ||
+              '，P_COMPANY_CODE=' || NVL(TO_CHAR(L_COMPANY_CODE), 'NULL') ||
+              '，P_INVOICE_NUM=' || NVL(L_INVOICE_NUM, 'NULL') ||
+              '，P_USER=' || NVL(L_USER, 'NULL') ||
+              '，ARGUMENT_TEXT=' || NVL(L_ARGUMENT_TEXT, 'NULL'), P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+
+      IF NVL(FND_GLOBAL.CONC_REQUEST_ID, -1) > 0 AND
+         L_COMPANY_CODE IS NULL AND
+         L_INVOICE_NUM IS NULL AND
+         L_USER IS NULL THEN
+         RETCODE := '2';
+         ERRBUF  := '付款计划并发请求参数为空，已阻止全量执行。';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      PROCESS_PAYMENT_SCHEDULE(ERRBUF         => ERRBUF,
+                               RETCODE        => RETCODE,
+                               P_COMPANY_CODE => TO_CHAR(L_COMPANY_CODE),
+                               P_INVOICE_NUM  => L_INVOICE_NUM,
+                               P_USER         => L_USER);
+   -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+   EXCEPTION
+      WHEN OTHERS THEN
+         RETCODE := '2';
+         ERRBUF  := 'HEC 付款计划并发入口异常：' || SQLCODE || SQLERRM;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE_CP', P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+   END PROCESS_PAYMENT_SCHEDULE_CP;
+
+END CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG;
+/
