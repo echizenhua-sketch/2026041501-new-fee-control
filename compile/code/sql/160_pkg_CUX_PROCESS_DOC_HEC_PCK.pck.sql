@@ -5143,55 +5143,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                           P_PAY_SCHEDULE_NUM => P_PAY_SCHEDULE_NUM);
    END PROCESS_REIMB_PAYMENT_SCHEDULE;
 
-   -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
-   EXCEPTION
-      WHEN OTHERS THEN
-         X_RETURN_STATUS := 'E';
-         X_RETURN_MSG    := SUBSTR(SQLERRM, 1, 2000);
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款计划中间表状态回写异常：' || SQLCODE || SQLERRM ||
-                 '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'UPDATE_PAY_SCHED_STATUS', P_PACKAGE_NAME => G_PKG_NAME);
-   END;
-   /*===============================================================
-   * @Description 锁定 AP 发票主记录，作为付款计划直接 DML 前的发票级并发闸门。
-   * @param P_INVOICE_ID AP 发票 ID
-   * @return X_RETURN_STATUS/X_MSG_DATA 锁定结果与错误信息
-   * @Author echizen_hua
-   * @Date 2026-05-07
-   ===============================================================*/
    
 
-   /*===============================================================
-   * @Description 校验付款计划是否允许维护，拦截已支付、已推资金和拆分金额不足场景。
-   * @param P_INVOICE_ID AP 发票 ID
-   * @param P_PAYMENT_NUM 付款计划序号
-   * @param P_ACTION_CODE 操作类型
-   * @param P_HANDLE_AMOUNT 本次处理金额
-   * @return X_RETURN_STATUS/X_MSG_DATA 校验结果与错误信息
-   * @Author echizen_hua
-   * @Date 2026-05-07
-   ===============================================================*/
-   
-
-   /*===============================================================
-   * @Description 校验付款计划金额汇总结果，防止直接 DML 后产生负数付款计划。
-   * @param P_INVOICE_ID AP 发票 ID
-   * @return X_RETURN_STATUS/X_MSG_DATA 校验结果与错误信息
-   * @Author echizen_hua
-   * @Date 2026-05-07
-   ===============================================================*/
-   
-
-   /*===============================================================
-   * @Description 付款计划标准表直接 DML 日志，保留业务动作关键数据，便于上线排障定位。
-   * @param P_ACTION 操作类型
-   * @param P_INVOICE_ID AP 发票 ID
-   * @param P_PAYMENT_NUM 付款计划号
-   * @param P_AMOUNT 本次处理金额
-   * @param P_CONTEXT 业务上下文
-   * @Author echizen_hua
-   * @Date 2026-05-09 00:00:00
-   ===============================================================*/
-      PROCEDURE LOG_PAY_SCHEDULE_DML(P_ACTION      IN VARCHAR2,
+PROCEDURE LOG_PAY_SCHEDULE_DML(P_ACTION      IN VARCHAR2,
                                   P_INVOICE_ID  IN NUMBER,
                                   P_PAYMENT_NUM IN NUMBER DEFAULT NULL,
                                   P_AMOUNT      IN NUMBER DEFAULT NULL,
