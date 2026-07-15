@@ -332,6 +332,54 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                       X_ERROR_MSG => X_ERROR_MSG);
    END GET_USER_ID;
 
+
+   PROCEDURE FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                      X_MSG_DATA      OUT NOCOPY VARCHAR2,
+                                      X_LOCK_COUNT    OUT NOCOPY NUMBER,
+                                      P_COMPANY_CODE  IN NUMBER,
+                                      P_APPLY_NUM     IN VARCHAR2,
+                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
+
+   PROCEDURE RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID IN NUMBER,
+                                       P_RELEASE_MSG  IN VARCHAR2);
+
+   PROCEDURE LOG_PAY_SCHEDULE_DML(P_ACTION      IN VARCHAR2,
+                                  P_INVOICE_ID  IN NUMBER,
+                                  P_PAYMENT_NUM IN NUMBER DEFAULT NULL,
+                                  P_AMOUNT      IN NUMBER DEFAULT NULL,
+                                  P_CONTEXT     IN VARCHAR2 DEFAULT NULL);
+
+   PROCEDURE BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      IN VARCHAR2,
+                                            P_CONTEXT     IN VARCHAR2,
+                                            P_INVOICE_ID  IN NUMBER,
+                                            P_PAYMENT_NUM IN NUMBER DEFAULT NULL,
+                                            P_AMOUNT      IN NUMBER DEFAULT NULL,
+                                            P_SNAPSHOT_STAGE IN VARCHAR2 DEFAULT 'BEFORE');
+
+   PROCEDURE CREATE_PAY_SCHEDULE(X_RETURN_STATUS   OUT VARCHAR2,
+                                 X_RETURN_MSG      OUT VARCHAR2,
+                                 X_ERR_COUNT       OUT NUMBER,
+                                 P_ORG_ID          IN NUMBER,
+                                 P_INVOICE_NUM     IN VARCHAR2,
+                                 P_USER            IN VARCHAR2 DEFAULT NULL,
+                                 P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
+                                 P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL);
+
+   PROCEDURE PROCESS_REIMB_PAYMENT_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
+                                            X_RETURN_MSG    OUT VARCHAR2,
+                                            X_ERR_COUNT     OUT NUMBER,
+                                            P_COMPANY_CODE  IN NUMBER,
+                                            P_ORG_ID        IN NUMBER,
+                                            P_INVOICE_NUM   IN VARCHAR2,
+                                            P_USER          IN VARCHAR2 DEFAULT NULL,
+                                            P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL);
+
+   PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
+                                              P_DOC_TYPE      IN VARCHAR2,
+                                              X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                              X_MSG_DATA      OUT NOCOPY VARCHAR2);
+
+
    /*============================================================================
    Function  :  GET_ERROR_MSG
    Purpose   :  获取 AP 开放接口导入失败原因，包含头表和行表拒绝原因
