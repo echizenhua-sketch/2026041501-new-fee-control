@@ -6,7 +6,7 @@ WHENEVER SQLERROR EXIT SQL.SQLCODE;
 
 PROMPT ============================================================
 PROMPT HEC 单据处理陈旧锁释放预览脚本
-PROMPT 说明：本脚本只查询，不释放锁；实际释放仍由包内 RELEASE_STALE_INTERFACE_LOCKS 控制。
+PROMPT 说明：本脚本只查询，不释放锁；实际释放请调用 CUX_PROCESS_DOC_HEC_UTIL_PKG.RELEASE_STALE_INTERFACE_LOCKS。
 PROMPT ============================================================
 
 DEFINE P_TIMEOUT_MINUTES = '120'
@@ -36,8 +36,8 @@ SELECT M.DOC_TYPE,
           M.DOC_NUM;
 
 PROMPT ============================================================
-PROMPT 如确认以上锁为陈旧锁，可调用包内 RELEASE_STALE_INTERFACE_LOCKS。
-PROMPT 示例：BEGIN APPS.CUX_PROCESS_DOC_HEC_PCK.RELEASE_STALE_INTERFACE_LOCKS(120); END;
+PROMPT 如确认以上锁为陈旧锁，可调用 UTIL 包 RELEASE_STALE_INTERFACE_LOCKS。
+PROMPT 示例：BEGIN APPS.CUX_PROCESS_DOC_HEC_UTIL_PKG.RELEASE_STALE_INTERFACE_LOCKS(120); END;
 PROMPT ============================================================
 
 EXIT;
