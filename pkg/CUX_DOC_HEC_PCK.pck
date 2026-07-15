@@ -2118,6 +2118,7 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
      V1.2      2026-07-08   echizen_hua       预付款支行编码回填增加去重
+     V1.3      2026-07-15   liguanhua        预付款按 ATTRIBUTE3/ATTRIBUTE4 反查银行
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                           X_HEADER_REC IN OUT CUX_CHECKS_REQUEST_H%ROWTYPE) IS
@@ -2263,58 +2264,84 @@ END CUX_DOC_HEC_PCK;
                        'PARSE_PREPAY_INVOICE_HEADER');
          END;
       END IF;
-      -- 1.4 当预付款只传 ATTRIBUTE 银行信息时，按账号、银行名称、支行名称反查 PARTY_ID，支持后续 AP 头按 ID 写 ATTRIBUTE2。
+      -- 1.4 预付款优先按头 ATTRIBUTE4(银行账号)+ATTRIBUTE3(支行名称) 反查银行/支行 PARTY_ID。
+      --     兼容：账号也可来自 OPP_ACCOUNT_CODE；若账号表暂无该账号，则仅按支行名称从 CE_BANK_BRANCHES_V 反查。
       IF (X_HEADER_REC.ERP_BANK_PARTY_ID IS NULL OR X_HEADER_REC.ERP_BRANCH_PARTY_ID IS NULL)
          AND NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) IS NOT NULL THEN
-         LOG_MSG('ERP_BANK_PARTY_ID/ERP_BRANCH_PARTY_ID 为空，开始按预付款银行账号和名称回填，BANK_ACCOUNT=' ||
+         LOG_MSG('ERP_BANK_PARTY_ID/ERP_BRANCH_PARTY_ID 为空，开始按 ATTRIBUTE3/ATTRIBUTE4 反查银行信息，BANK_ACCOUNT=' ||
                  NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
-                 ', BANK_NAME=' || X_HEADER_REC.ATTRIBUTE2 ||
                  ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3,
                  'PARSE_PREPAY_INVOICE_HEADER');
          BEGIN
-            SELECT DISTINCT CBB.BANK_PARTY_ID, CBB.BRANCH_PARTY_ID
-              INTO X_HEADER_REC.ERP_BANK_PARTY_ID, X_HEADER_REC.ERP_BRANCH_PARTY_ID
-              FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
-              LEFT JOIN APPS.IBY_EXTERNAL_BANK_ACCOUNTS_V IEB
-                ON IEB.BANK_ACCOUNT_ID = IEBA.EXT_BANK_ACCOUNT_ID
-              JOIN APPS.CE_BANK_BRANCHES_V CBB
-                ON CBB.BRANCH_PARTY_ID = IEBA.BRANCH_ID
-                OR CBB.BRANCH_NUMBER = IEB.BRANCH_NUMBER
-             WHERE NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
-                   NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4)
-               AND (X_HEADER_REC.ATTRIBUTE2 IS NULL OR
-                   CBB.BANK_NAME = X_HEADER_REC.ATTRIBUTE2 OR
-                   IEB.BANK_NAME = X_HEADER_REC.ATTRIBUTE2)
-               AND (X_HEADER_REC.ATTRIBUTE3 IS NULL OR
-                   CBB.BANK_BRANCH_NAME = X_HEADER_REC.ATTRIBUTE3 OR
-                   IEB.BANK_BRANCH_NAME = X_HEADER_REC.ATTRIBUTE3)
-               AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
-                                      AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE))
-               AND (CBB.END_DATE IS NULL OR CBB.END_DATE >= TRUNC(SYSDATE));
+            -- 1.4.1 先按银行账号匹配 IBY 账号，再关联支行；ATTRIBUTE3 有值时要求支行名称一致。
+            SELECT CBB.BANK_PARTY_ID,
+                   CBB.BRANCH_PARTY_ID
+              INTO X_HEADER_REC.ERP_BANK_PARTY_ID,
+                   X_HEADER_REC.ERP_BRANCH_PARTY_ID
+              FROM (SELECT DISTINCT CBB.BANK_PARTY_ID,
+                                    CBB.BRANCH_PARTY_ID
+                      FROM IBY.IBY_EXT_BANK_ACCOUNTS IEBA
+                      JOIN APPS.CE_BANK_BRANCHES_V CBB
+                        ON CBB.BRANCH_PARTY_ID = IEBA.BRANCH_ID
+                     WHERE NVL(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC, IEBA.BANK_ACCOUNT_NUM) =
+                           NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4)
+                       AND (X_HEADER_REC.ATTRIBUTE3 IS NULL OR
+                           CBB.BANK_BRANCH_NAME = X_HEADER_REC.ATTRIBUTE3)
+                       AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(IEBA.START_DATE), TRUNC(SYSDATE))
+                                              AND NVL(TRUNC(IEBA.END_DATE), TRUNC(SYSDATE))
+                       AND (CBB.END_DATE IS NULL OR CBB.END_DATE >= TRUNC(SYSDATE))) CBB;
 
-            LOG_MSG('按预付款银行账号和名称回填 PARTY_ID 成功，BANK_ACCOUNT=' ||
+            LOG_MSG('按 ATTRIBUTE4 账号反查 PARTY_ID 成功，BANK_ACCOUNT=' ||
                     NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
+                    ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3 ||
                     ', ERP_BANK_PARTY_ID=' || X_HEADER_REC.ERP_BANK_PARTY_ID ||
                     ', ERP_BRANCH_PARTY_ID=' || X_HEADER_REC.ERP_BRANCH_PARTY_ID,
                     'PARSE_PREPAY_INVOICE_HEADER');
          EXCEPTION
             WHEN NO_DATA_FOUND THEN
-               LOG_MSG('按预付款银行账号和名称未找到有效银行/支行，保留 PARTY_ID 原值，BANK_ACCOUNT=' ||
-                       NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
-                       ', BANK_NAME=' || X_HEADER_REC.ATTRIBUTE2 ||
-                       ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3,
-                       'PARSE_PREPAY_INVOICE_HEADER');
+               -- 1.4.2 账号表未命中时，若 ATTRIBUTE3 有支行名称，则按支行名称兜底反查。
+               IF X_HEADER_REC.ATTRIBUTE3 IS NOT NULL THEN
+                  BEGIN
+                     SELECT CBB.BANK_PARTY_ID,
+                            CBB.BRANCH_PARTY_ID
+                       INTO X_HEADER_REC.ERP_BANK_PARTY_ID,
+                            X_HEADER_REC.ERP_BRANCH_PARTY_ID
+                       FROM (SELECT DISTINCT CBB.BANK_PARTY_ID,
+                                             CBB.BRANCH_PARTY_ID
+                               FROM APPS.CE_BANK_BRANCHES_V CBB
+                              WHERE CBB.BANK_BRANCH_NAME = X_HEADER_REC.ATTRIBUTE3
+                                AND (CBB.END_DATE IS NULL OR CBB.END_DATE >= TRUNC(SYSDATE))) CBB;
+
+                     LOG_MSG('按 ATTRIBUTE3 支行名称兜底反查 PARTY_ID 成功，BRANCH_NAME=' ||
+                             X_HEADER_REC.ATTRIBUTE3 ||
+                             ', ERP_BANK_PARTY_ID=' || X_HEADER_REC.ERP_BANK_PARTY_ID ||
+                             ', ERP_BRANCH_PARTY_ID=' || X_HEADER_REC.ERP_BRANCH_PARTY_ID,
+                             'PARSE_PREPAY_INVOICE_HEADER');
+                  EXCEPTION
+                     WHEN NO_DATA_FOUND THEN
+                        LOG_MSG('按 ATTRIBUTE3/ATTRIBUTE4 未找到有效银行/支行，保留 PARTY_ID 为空，BANK_ACCOUNT=' ||
+                                NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
+                                ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3,
+                                'PARSE_PREPAY_INVOICE_HEADER');
+                     WHEN TOO_MANY_ROWS THEN
+                        LOG_MSG('按 ATTRIBUTE3 支行名称找到多个有效银行/支行，保留 PARTY_ID 为空，BRANCH_NAME=' ||
+                                X_HEADER_REC.ATTRIBUTE3,
+                                'PARSE_PREPAY_INVOICE_HEADER');
+                  END;
+               ELSE
+                  LOG_MSG('按 ATTRIBUTE4 账号未找到有效银行/支行，且 ATTRIBUTE3 为空，保留 PARTY_ID 为空，BANK_ACCOUNT=' ||
+                          NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4),
+                          'PARSE_PREPAY_INVOICE_HEADER');
+               END IF;
             WHEN TOO_MANY_ROWS THEN
-               LOG_MSG('按预付款银行账号和名称找到多个有效银行/支行，保留 PARTY_ID 原值，BANK_ACCOUNT=' ||
+               LOG_MSG('按 ATTRIBUTE3/ATTRIBUTE4 找到多个有效银行/支行，保留 PARTY_ID 为空，BANK_ACCOUNT=' ||
                        NVL(X_HEADER_REC.OPP_ACCOUNT_CODE, X_HEADER_REC.ATTRIBUTE4) ||
-                       ', BANK_NAME=' || X_HEADER_REC.ATTRIBUTE2 ||
                        ', BRANCH_NAME=' || X_HEADER_REC.ATTRIBUTE3,
                        'PARSE_PREPAY_INVOICE_HEADER');
          END;
       END IF;
-      -- 1.5 无论 PARTY_ID 来自反查还是调方直传，ATTRIBUTE2/3 为空时统一按 PARTY_ID 回填
+      -- 1.5 ATTRIBUTE2 为空时按银行 PARTY_ID 回填；ATTRIBUTE3 保留费控传入支行名称，不覆盖成 BRANCH_PARTY_ID。
       X_HEADER_REC.ATTRIBUTE2 := NVL(X_HEADER_REC.ATTRIBUTE2, TO_CHAR(X_HEADER_REC.ERP_BANK_PARTY_ID));
-      X_HEADER_REC.ATTRIBUTE3 := NVL(X_HEADER_REC.ATTRIBUTE3, TO_CHAR(X_HEADER_REC.ERP_BRANCH_PARTY_ID));
       X_HEADER_REC.OPP_PROVINCE          := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_PROVINCE');
       X_HEADER_REC.OPP_CITY              := JSON_EXT.GET_STRING(P_JSON_DATA, 'OPP_CITY');
       X_HEADER_REC.ACCOUNT_FLAG          := JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNT_FLAG');
