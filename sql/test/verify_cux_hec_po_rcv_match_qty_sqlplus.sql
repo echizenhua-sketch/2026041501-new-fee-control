@@ -299,7 +299,6 @@ BEGIN
                    FROM AP_INVOICES_ALL AIA,
                         AP_INVOICE_LINES_ALL AIL
                   WHERE AIL.INVOICE_ID = AIA.INVOICE_ID
-                    AND AIA.SOURCE = 'CUX_EMS_INVOICE'
                     AND AIA.CANCELLED_DATE IS NOT NULL
                     AND NVL(AIL.DISCARDED_FLAG, 'N') = 'Y'
                     AND AIL.RCV_TRANSACTION_ID IS NOT NULL

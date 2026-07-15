@@ -606,6 +606,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
 
       -- 3. 先释放当前接收事务下超时 NEW 记录，再统计 NEW/有效 COMPLETED 已占用数量。
       -- 3.1 COMPLETED 优先按 INVOICE_INTERFACE_ID 关联本单；发票号兼容原号与 原号-N 改号。
+      -- 3.1.1 关联条件以接口头ID/发票号/RCV 为准，不强制 SOURCE，兼容历史手工取消样本。
       -- 3.2 关联到已取消/discard 的 AP 时不计入占用；完全找不到本单 AP 时保留占用防并发抢量。
       CLEAN_STALE_PO_RCV_MATCH_QTY(P_RCV_TRANSACTION_ID => P_RCV_TRANSACTION_ID,
                                    X_RELEASE_COUNT      => L_RELEASE_COUNT);
@@ -625,7 +626,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                  WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
                    AND AIL.INVOICE_ID = AIA.INVOICE_ID
                    AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
-                   AND AIA.SOURCE = 'CUX_EMS_INVOICE'
                    AND AIA.CANCELLED_DATE IS NULL
                    AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y'
                    AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y'
@@ -643,7 +643,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                  WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
                    AND AIL.INVOICE_ID = AIA.INVOICE_ID
                    AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
-                   AND AIA.SOURCE = 'CUX_EMS_INVOICE'
                    AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
                    AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
                    AND (AIA.INVOICE_NUM = H.INVOICE_NUM OR
