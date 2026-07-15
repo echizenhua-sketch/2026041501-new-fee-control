@@ -80,6 +80,9 @@ BEGIN
    CUX_PROCESS_DOC_HEC_UTIL_PKG.ASSERT_HEC_STATUS(P_DOMAIN => 'PREPAY_APPLY',
                                                   P_STATUS => 'FAILED',
                                                   P_MODULE => 'VERIFY_UTIL');
+   CUX_PROCESS_DOC_HEC_UTIL_PKG.ASSERT_HEC_STATUS(P_DOMAIN => 'PREPAY_APPLY',
+                                                  P_STATUS => 'VALIDATE_FAILED',
+                                                  P_MODULE => 'VERIFY_UTIL');
    CUX_PROCESS_DOC_HEC_UTIL_PKG.ASSERT_HEC_STATUS(P_DOMAIN => 'PAY_SCHEDULE',
                                                   P_STATUS => 'SUCCESS',
                                                   P_MODULE => 'VERIFY_UTIL');

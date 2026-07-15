@@ -14,6 +14,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-09  echizen_hua      Created，工具层拆包第一阶段复制工具能力，
    *                                            暂不替换主业务包调用。
+   *     V1.1     2026-07-15  liguanhua        PREPAY_APPLY 状态模型放开 VALIDATE_FAILED。
    *===============================================================*/
 
    G_PKG_NAME         CONSTANT VARCHAR2(30) := 'CUX_PROCESS_DOC_HEC_UTIL_PKG';
@@ -385,8 +386,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
             (G_STATUS_NEW,
              G_STATUS_COMPLETE,
              G_STATUS_ERROR,
+             G_STATUS_VALIDATE_FAILED,
              G_PAY_STATUS_UNPROCESS,
              G_PAY_STATUS_FAILED) THEN
+         -- 1.1 PREPAY_APPLY 允许 VALIDATE_FAILED：核销关系已创建但标准发票验证未通过时可保留可重试状态
          L_VALID_FLAG := 'Y';
       -- vinsion@2026-05-28 新增：PREPAY_UNAPPLY 域，支持取消核销状态模型校验
       ELSIF P_DOMAIN = 'PREPAY_UNAPPLY' AND
