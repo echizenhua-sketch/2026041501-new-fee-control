@@ -722,13 +722,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          RETURN;
       END IF;
 
-      -- 5. 重复防护：正数发票或反冲发票只要已被本功能付款占用，即禁止再次处理。
+      -- 5. 重复防护：正数发票或反冲发票只要仍存在本功能有效（未作废）0金额付款，即禁止再次处理。
+      --    已 VOIDED 的历史付款允许重跑，避免作废后无法重新生成。
       SELECT COUNT(1)
         INTO L_DUP_COUNT
         FROM AP_INVOICE_PAYMENTS_ALL AIP,
              AP_CHECKS_ALL AC
        WHERE AIP.CHECK_ID = AC.CHECK_ID
          AND AC.ATTRIBUTE_CATEGORY = G_CREDIT_ZERO_PAY_MARK
+         AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+         AND NVL(AIP.REVERSAL_FLAG, 'N') = 'N'
          AND AIP.INVOICE_ID IN (L_POS_INV.INVOICE_ID, L_CREDIT_INV.INVOICE_ID);
 
       IF L_DUP_COUNT > 0 THEN
