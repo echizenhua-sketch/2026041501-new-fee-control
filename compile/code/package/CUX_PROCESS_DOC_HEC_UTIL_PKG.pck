@@ -15,6 +15,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *     V1.0     2026-05-09  echizen_hua      Created，工具层拆包第一阶段复制工具能力，
    *                                            暂不替换主业务包调用。
    *     V1.1     2026-07-15  liguanhua        PREPAY_APPLY 状态模型放开 VALIDATE_FAILED。
+   *     V1.2     2026-07-15  liguanhua        阶段一：下沉职责初始化/用户解析/批清理/超时锁/员工供应商/接口错误汇总。
    *===============================================================*/
 
    G_PKG_NAME         CONSTANT VARCHAR2(30) := 'CUX_PROCESS_DOC_HEC_UTIL_PKG';
@@ -270,6 +271,113 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                                     P_ERROR_MSG            IN VARCHAR2,
                                     X_RETURN_STATUS        OUT VARCHAR2,
                                     X_RETURN_MSG           OUT VARCHAR2);
+
+
+   /*===============================================================
+   *    Program Name:   CLEAR_AP_BATCH_CONTROL
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   清理 AP 批控制字段；仅当批内发票全部来自 HEC 导入来源时执行。
+   *    PARAMETER   :   ITEM                           DESC
+                        P_BATCH_NAME                   AP 批名
+                        P_ORG_ID                       业务实体 ID
+                        P_BATCH_ID                     AP 批 ID，可为空
+                        P_MODULE                       调用模块
+                        X_RETURN_STATUS                返回状态
+                        X_MSG_DATA                     返回消息
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段一从处理包下沉公共能力
+     ===============================================================*/
+   PROCEDURE CLEAR_AP_BATCH_CONTROL(P_BATCH_NAME    IN VARCHAR2,
+                                    P_ORG_ID        IN NUMBER,
+                                    P_BATCH_ID      IN NUMBER DEFAULT NULL,
+                                    P_MODULE        IN VARCHAR2,
+                                    X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                    X_MSG_DATA      OUT NOCOPY VARCHAR2);
+
+   /*===============================================================
+   *    Program Name:   INIT_AP_RESP_CONTEXT
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   按 OU 初始化 AP 超级用户职责上下文与策略组织。
+   *    PARAMETER   :   ITEM                           DESC
+                        P_ORG_ID                       业务实体 ID
+                        X_RETURN_STATUS                返回状态
+                        X_MSG_DATA                     返回消息
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段一从处理包下沉公共能力
+     ===============================================================*/
+   PROCEDURE INIT_AP_RESP_CONTEXT(P_ORG_ID        IN NUMBER,
+                                  X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                  X_MSG_DATA      OUT NOCOPY VARCHAR2);
+
+   /*===============================================================
+   *    Program Name:   GET_USER_ID
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   按费控用户编码解析当前有效 FND_USER.USER_ID。
+   *    PARAMETER   :   ITEM                           DESC
+                        P_USER_CODE                    费控用户编码
+                        X_ERROR_MSG                    未匹配/多匹配错误信息
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段一从处理包下沉公共能力
+     ===============================================================*/
+   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2,
+                        X_ERROR_MSG OUT NOCOPY VARCHAR2) RETURN NUMBER;
+
+   /*===============================================================
+   *    Program Name:   GET_ERROR_MSG
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   汇总 AP 开放接口头/行拒绝原因，供中间表与并发日志使用。
+   *    PARAMETER   :   ITEM                           DESC
+                        P_INVOICE_ID                   AP_INVOICES_INTERFACE.INVOICE_ID
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段一从处理包下沉公共能力
+     ===============================================================*/
+   FUNCTION GET_ERROR_MSG(P_INVOICE_ID IN NUMBER) RETURN VARCHAR2;
+
+   /*===============================================================
+   *    Program Name:   GET_VENDOR_INFO
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   按员工编号与 OU 获取员工供应商及地点。
+   *    PARAMETER   :   ITEM                           DESC
+                        X_VENDOR_ID                    供应商 ID
+                        X_VENDOR_SITE_ID               供应商地点 ID
+                        P_EMPLOYEE_NO                  员工编号
+                        P_ORG_ID                       业务实体 ID
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段一从处理包下沉公共能力
+     ===============================================================*/
+   PROCEDURE GET_VENDOR_INFO(X_VENDOR_ID      OUT NUMBER,
+                             X_VENDOR_SITE_ID OUT NUMBER,
+                             P_EMPLOYEE_NO    IN VARCHAR2,
+                             P_ORG_ID         IN NUMBER);
+
+   /*===============================================================
+   *    Program Name:   RELEASE_STALE_INTERFACE_LOCKS
+   *    Author      :   liguanhua
+   *    Date        :   2026-07-15
+   *    Purpose     :   释放 HEC 各中间表超时且原请求已不在运行中的处理锁。
+   *    PARAMETER   :   ITEM                           DESC
+                        P_TIMEOUT_MINUTES              超时分钟，默认 120
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段一从处理包下沉公共能力
+     ===============================================================*/
+   PROCEDURE RELEASE_STALE_INTERFACE_LOCKS(P_TIMEOUT_MINUTES IN NUMBER DEFAULT 120);
 
 END CUX_PROCESS_DOC_HEC_UTIL_PKG;
 /
@@ -856,5 +964,616 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                  P_MODULE => 'ERROR_PO_RCV_MATCH_QTY');
    END ERROR_PO_RCV_MATCH_QTY;
 
+
+   /*===============================================================
+     Program Name:   CLEAR_AP_BATCH_CONTROL
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力
+     Parameters  :   见包规范声明
+     Return      :   见包规范声明
+     Description :   保持原处理包业务逻辑不变，仅迁移实现位置。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua        从处理包下沉
+   ===============================================================*/
+   PROCEDURE CLEAR_AP_BATCH_CONTROL(P_BATCH_NAME    IN VARCHAR2,
+                                       P_ORG_ID        IN NUMBER,
+                                       P_BATCH_ID      IN NUMBER DEFAULT NULL,
+                                       P_MODULE        IN VARCHAR2,
+                                       X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                       X_MSG_DATA      OUT NOCOPY VARCHAR2) IS
+         L_TOTAL_COUNT   NUMBER := 0;
+         L_SOURCE_COUNT  NUMBER := 0;
+         L_BATCH_COUNT   NUMBER := 0;
+      -- CLEAR_AP_BATCH_CONTROL 主处理开始，先设置默认返回值并进入当前业务节点。
+      BEGIN
+         X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+         X_MSG_DATA      := NULL;
+
+         IF P_BATCH_ID IS NULL AND P_BATCH_NAME IS NULL THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => 'AP 批 ID 和批名均为空，跳过批控制清空，ORG_ID=' || P_ORG_ID, P_MODULE => P_MODULE, P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+         END IF;
+
+         SELECT COUNT(1)
+           INTO L_BATCH_COUNT
+           FROM AP.AP_BATCHES_ALL AB
+          WHERE ((P_BATCH_ID IS NOT NULL AND AB.BATCH_ID = P_BATCH_ID) OR
+                (P_BATCH_ID IS NULL AND AB.BATCH_NAME = P_BATCH_NAME AND
+                 AB.ORG_ID = P_ORG_ID));
+
+         -- 读取当前步骤需要的主数据或金额汇总，用于后续业务校验。
+         SELECT COUNT(1),
+                SUM(CASE
+                       WHEN AIA.SOURCE = G_AP_IMPORT_SOURCE THEN
+                        1
+                       ELSE
+                        0
+                    END)
+           INTO L_TOTAL_COUNT,
+                L_SOURCE_COUNT
+           FROM AP.AP_INVOICES_ALL AIA
+          WHERE AIA.BATCH_ID IN
+                (SELECT AB.BATCH_ID
+                   FROM AP.AP_BATCHES_ALL AB
+                  WHERE ((P_BATCH_ID IS NOT NULL AND AB.BATCH_ID = P_BATCH_ID) OR
+                        (P_BATCH_ID IS NULL AND AB.BATCH_NAME = P_BATCH_NAME AND
+                         AB.ORG_ID = P_ORG_ID)));
+
+         L_SOURCE_COUNT := NVL(L_SOURCE_COUNT, 0);
+
+         -- 执行当前业务步骤，后续根据返回结果继续处理。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '准备清空 AP 批控制，BATCH_NAME=' || P_BATCH_NAME ||
+                 '，BATCH_ID=' || NVL(TO_CHAR(P_BATCH_ID), 'NULL') ||
+                 '，ORG_ID=' || P_ORG_ID ||
+                 '，批记录数=' || L_BATCH_COUNT ||
+                 '，批内发票数=' || L_TOTAL_COUNT ||
+                 '，HEC来源发票数=' || L_SOURCE_COUNT, P_MODULE => P_MODULE, P_PACKAGE_NAME => G_PKG_NAME);
+
+         -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
+         IF L_TOTAL_COUNT > 0 AND L_TOTAL_COUNT <> L_SOURCE_COUNT THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_MSG_DATA      := 'AP批控制清空被阻止：批名=' || P_BATCH_NAME ||
+                               '，BATCH_ID=' || NVL(TO_CHAR(P_BATCH_ID), 'NULL') ||
+                               '，ORG_ID=' || P_ORG_ID ||
+                               ' 下存在非 ' || G_AP_IMPORT_SOURCE ||
+                               ' 来源发票，批内发票数=' || L_TOTAL_COUNT ||
+                               '，HEC来源发票数=' || L_SOURCE_COUNT;
+            -- 执行当前业务步骤，后续根据返回结果继续处理。
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA, P_MODULE => P_MODULE, P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+         END IF;
+
+         UPDATE AP.AP_BATCHES_ALL AB
+            SET AB.CONTROL_INVOICE_COUNT = NULL,
+                AB.CONTROL_INVOICE_TOTAL = NULL
+          WHERE ((P_BATCH_ID IS NOT NULL AND AB.BATCH_ID = P_BATCH_ID) OR
+                (P_BATCH_ID IS NULL AND AB.BATCH_NAME = P_BATCH_NAME AND
+                 AB.ORG_ID = P_ORG_ID));
+
+         -- 执行当前业务步骤，后续根据返回结果继续处理。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => 'AP 批控制清空完成，BATCH_NAME=' || P_BATCH_NAME ||
+                 '，BATCH_ID=' || NVL(TO_CHAR(P_BATCH_ID), 'NULL') ||
+                 '，ORG_ID=' || P_ORG_ID ||
+                 '，更新行数=' || SQL%ROWCOUNT, P_MODULE => P_MODULE, P_PACKAGE_NAME => G_PKG_NAME);
+      -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
+      EXCEPTION
+         WHEN OTHERS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_MSG_DATA      := '清空 AP 批控制失败，BATCH_NAME=' || P_BATCH_NAME ||
+                               '，BATCH_ID=' || NVL(TO_CHAR(P_BATCH_ID), 'NULL') ||
+                               '，ORG_ID=' || P_ORG_ID ||
+                               '，错误：' || SQLCODE || SQLERRM;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' ||
+                    DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => P_MODULE, P_PACKAGE_NAME => G_PKG_NAME);
+      END CLEAR_AP_BATCH_CONTROL;
+
+   /*===============================================================
+     Program Name:   INIT_AP_RESP_CONTEXT
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力
+     Parameters  :   见包规范声明
+     Return      :   见包规范声明
+     Description :   保持原处理包业务逻辑不变，仅迁移实现位置。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua        从处理包下沉
+   ===============================================================*/
+   PROCEDURE INIT_AP_RESP_CONTEXT(P_ORG_ID        IN NUMBER,
+                                     X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                     X_MSG_DATA      OUT NOCOPY VARCHAR2) IS
+         L_API_NAME        CONSTANT VARCHAR2(30) := 'INIT_AP_RESP_CONTEXT';
+         L_COMPANY_CODE    HR_OPERATING_UNITS.SHORT_CODE%TYPE;
+         L_RESP_ID         NUMBER;
+         L_APPLICATION_ID  NUMBER;
+         L_USER_ID         NUMBER := FND_GLOBAL.USER_ID;
+         L_USER_NAME       FND_USER.USER_NAME%TYPE := 'SYS_YW';
+      -- INIT_AP_RESP_CONTEXT 主处理开始，先设置默认返回值并进入当前业务节点。
+      BEGIN
+         X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+         X_MSG_DATA      := NULL;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始初始化 AP 职责上下文，P_ORG_ID=' || P_ORG_ID ||
+                 '，当前 USER_ID=' || L_USER_ID, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+
+         -- 1. 根据并发请求传入的 OU 获取公司代码，后续按公司代码拼接 AP 超级用户职责。
+         BEGIN
+            SELECT HOU.SHORT_CODE
+              INTO L_COMPANY_CODE
+              FROM HR_OPERATING_UNITS HOU
+             WHERE HOU.ORGANIZATION_ID = P_ORG_ID;
+         EXCEPTION
+            WHEN OTHERS THEN
+               X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+               X_MSG_DATA      := '根据 ORG_ID 获取公司代码失败，ORG_ID=' ||
+                                  P_ORG_ID || '，错误：' || SQLERRM;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+         END;
+
+         -- 2. 参考原 EMS/OM 包职责初始化规则，按「公司代码_AP_应付超级用户」定位 AP 职责。
+         BEGIN
+            SELECT FRV.RESPONSIBILITY_ID,
+                   FRV.APPLICATION_ID
+              INTO L_RESP_ID,
+                   L_APPLICATION_ID
+              FROM FND_RESPONSIBILITY_VL FRV
+             WHERE FRV.RESPONSIBILITY_NAME =
+                   L_COMPANY_CODE || '_AP_应付超级用户';
+         EXCEPTION
+            WHEN OTHERS THEN
+               X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+               X_MSG_DATA      := '获取 AP 职责失败，职责名称=' ||
+                                  L_COMPANY_CODE || '_AP_应付超级用户，错误：' ||
+                                  SQLERRM;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN;
+         END;
+
+         -- 3. 并发请求一般已有 EBS 用户上下文；本地或脚本调用时使用 SYS_YW/SYSADMIN 兜底初始化。
+         IF NVL(L_USER_ID, -1) = -1 THEN
+            BEGIN
+               SELECT FU.USER_ID
+                 INTO L_USER_ID
+                 FROM FND_USER FU
+                WHERE FU.USER_NAME = L_USER_NAME;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_USER_ID := 0;
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '当前 USER_ID 为空，且未找到用户 ' || L_USER_NAME ||
+                          '，使用 SYSADMIN USER_ID=0 初始化', P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            END;
+         END IF;
+
+         -- V1.1 2026-05-07 echizen_hua: 初始化 EBS 应用职责、MOAC 和单 OU 策略上下文，
+         -- 保证 AP 标准接口及多组织视图均按当前单据业务实体处理。
+         FND_GLOBAL.APPS_INITIALIZE(USER_ID      => L_USER_ID,
+                                    RESP_ID      => L_RESP_ID,
+                                    RESP_APPL_ID => L_APPLICATION_ID);
+         MO_GLOBAL.INIT('M');
+         MO_GLOBAL.SET_POLICY_CONTEXT('S', P_ORG_ID);
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => 'AP 职责上下文初始化完成，COMPANY_CODE=' || L_COMPANY_CODE ||
+                 '，RESP_ID=' || L_RESP_ID ||
+                 '，RESP_APPL_ID=' || L_APPLICATION_ID ||
+                 '，USER_ID=' || L_USER_ID ||
+                 '，POLICY_ORG_ID=' || P_ORG_ID, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+      EXCEPTION
+         WHEN OTHERS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_MSG_DATA      := '初始化 AP 职责上下文异常，错误：' || SQLERRM ||
+                               '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+      END INIT_AP_RESP_CONTEXT;
+
+   /*===============================================================
+     Program Name:   GET_USER_ID
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力
+     Parameters  :   见包规范声明
+     Return      :   见包规范声明
+     Description :   保持原处理包业务逻辑不变，仅迁移实现位置。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua        从处理包下沉
+   ===============================================================*/
+   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2,
+                           X_ERROR_MSG OUT NOCOPY VARCHAR2) RETURN NUMBER IS
+         L_EMPLOYEE_ID NUMBER;
+         L_USER_ID     NUMBER;
+         L_USER_COUNT  NUMBER;
+         L_USER_LIST   VARCHAR2(1000);
+      BEGIN
+         X_ERROR_MSG := NULL;
+
+         -- 1. 按费控用户编码查找当前有效人员，未匹配时返回 NULL。
+         BEGIN
+            SELECT PPF.PERSON_ID
+              INTO L_EMPLOYEE_ID
+              FROM PER_ALL_PEOPLE_F PPF
+             WHERE PPF.ATTRIBUTE2 = P_USER_CODE
+               AND SYSDATE BETWEEN NVL(PPF.EFFECTIVE_START_DATE, SYSDATE - 1) AND
+                   NVL(PPF.EFFECTIVE_END_DATE, SYSDATE + 1);
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               X_ERROR_MSG := '费控用户编码未匹配当前有效人员，USER_CODE=' || P_USER_CODE;
+               RETURN NULL;
+            WHEN TOO_MANY_ROWS THEN
+               X_ERROR_MSG := '费控用户编码匹配多个当前有效人员，USER_CODE=' || P_USER_CODE;
+               RETURN NULL;
+            WHEN OTHERS THEN
+               X_ERROR_MSG := '费控用户编码匹配人员异常，USER_CODE=' || P_USER_CODE ||
+                              '，错误：' || SQLCODE || SQLERRM;
+               RETURN NULL;
+         END;
+
+         -- 2. 按人员 ID 只获取当前有效 EBS 用户，避免历史失效用户造成多匹配。
+         IF L_EMPLOYEE_ID IS NOT NULL THEN
+            SELECT COUNT(*), SUBSTR(LISTAGG(FU.USER_NAME, ',') WITHIN GROUP(ORDER BY FU.USER_NAME), 1, 1000)
+              INTO L_USER_COUNT, L_USER_LIST
+              FROM FND_USER FU
+             WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID
+               AND SYSDATE BETWEEN NVL(FU.START_DATE, SYSDATE - 1) AND
+                   NVL(FU.END_DATE, SYSDATE + 1);
+
+            IF L_USER_COUNT = 1 THEN
+               SELECT FU.USER_ID
+                 INTO L_USER_ID
+                 FROM FND_USER FU
+                WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID
+                  AND SYSDATE BETWEEN NVL(FU.START_DATE, SYSDATE - 1) AND
+                      NVL(FU.END_DATE, SYSDATE + 1);
+               RETURN L_USER_ID;
+            ELSIF L_USER_COUNT > 1 THEN
+               X_ERROR_MSG := '费控用户编码匹配多个当前有效 EBS 用户，USER_CODE=' ||
+                              P_USER_CODE || '，PERSON_ID=' || L_EMPLOYEE_ID ||
+                              '，USER_NAME=' || L_USER_LIST;
+               RETURN NULL;
+            ELSE
+               SELECT COUNT(*), SUBSTR(LISTAGG(FU.USER_NAME, ',') WITHIN GROUP(ORDER BY FU.USER_NAME), 1, 1000)
+                 INTO L_USER_COUNT, L_USER_LIST
+                 FROM FND_USER FU
+                WHERE FU.EMPLOYEE_ID = L_EMPLOYEE_ID;
+
+               IF L_USER_COUNT > 1 THEN
+                  X_ERROR_MSG := '费控用户编码匹配多个 EBS 用户但没有当前有效用户，USER_CODE=' ||
+                                 P_USER_CODE || '，PERSON_ID=' || L_EMPLOYEE_ID ||
+                                 '，USER_NAME=' || L_USER_LIST;
+               ELSE
+                  X_ERROR_MSG := '费控用户编码未匹配当前有效 EBS 用户，USER_CODE=' ||
+                                 P_USER_CODE || '，PERSON_ID=' || L_EMPLOYEE_ID;
+               END IF;
+               RETURN NULL;
+            END IF;
+         END IF;
+      END GET_USER_ID;
+
+   /*===============================================================
+     Program Name:   GET_ERROR_MSG
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力
+     Parameters  :   见包规范声明
+     Return      :   见包规范声明
+     Description :   保持原处理包业务逻辑不变，仅迁移实现位置。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua        从处理包下沉
+   ===============================================================*/
+   FUNCTION GET_ERROR_MSG(P_INVOICE_ID IN NUMBER) RETURN VARCHAR2 IS
+         L_ERROR_MSG VARCHAR2(4000);
+
+         -- 发票头拒绝原因：AP 导入失败时优先取中文 Lookup 描述，取不到则保留原拒绝代码。
+         CURSOR CUR_INTERFACE_HEAD IS
+            SELECT NVL(FLV.DESCRIPTION, A.REJECT_LOOKUP_CODE) ERR_MSG
+              FROM AP_INTERFACE_REJECTIONS A,
+                   AP_INVOICES_INTERFACE   B,
+                   FND_LOOKUP_VALUES       FLV
+             WHERE A.PARENT_ID = B.INVOICE_ID
+               AND A.PARENT_TABLE = 'AP_INVOICES_INTERFACE'
+               AND FLV.LOOKUP_TYPE(+) = 'REJECT CODE'
+               AND FLV.LOOKUP_CODE(+) = A.REJECT_LOOKUP_CODE
+               AND FLV.LANGUAGE(+) = 'ZHS'
+               AND B.INVOICE_ID = P_INVOICE_ID;
+
+         -- 发票行拒绝原因：按 AP_INVOICE_LINES_INTERFACE 行表关联拒绝表，补充头表之外的明细错误。
+         CURSOR CUR_INTERFACE_LINE IS
+            SELECT NVL(FLV.DESCRIPTION, A.REJECT_LOOKUP_CODE) ERR_MSG
+              FROM AP_INTERFACE_REJECTIONS    A,
+                   AP_INVOICES_INTERFACE      B,
+                   AP_INVOICE_LINES_INTERFACE C,
+                   FND_LOOKUP_VALUES          FLV
+             WHERE A.PARENT_ID = C.INVOICE_LINE_ID
+               AND C.INVOICE_ID = B.INVOICE_ID
+               AND A.PARENT_TABLE = 'AP_INVOICE_LINES_INTERFACE'
+               AND FLV.LOOKUP_TYPE(+) = 'REJECT CODE'
+               AND FLV.LOOKUP_CODE(+) = A.REJECT_LOOKUP_CODE
+               AND FLV.LANGUAGE(+) = 'ZHS'
+               AND B.INVOICE_ID = P_INVOICE_ID;
+      BEGIN
+         -- 初始化错误文本，后续按头/行两类拒绝原因拼接成并发日志可读信息。
+         L_ERROR_MSG := NULL;
+
+         -- 先拼接发票头导入错误，首次命中时增加分类前缀。
+         FOR REC_HEAD IN CUR_INTERFACE_HEAD LOOP
+            IF CUR_INTERFACE_HEAD%ROWCOUNT = 1 THEN
+               L_ERROR_MSG := ' 发票头信息:';
+            END IF;
+            L_ERROR_MSG := L_ERROR_MSG || REC_HEAD.ERR_MSG;
+         END LOOP;
+
+         -- 再拼接发票行导入错误，便于定位具体行级科目、金额或税务校验失败。
+         FOR REC_LINE IN CUR_INTERFACE_LINE LOOP
+            IF CUR_INTERFACE_LINE%ROWCOUNT = 1 THEN
+               L_ERROR_MSG := L_ERROR_MSG || ' 发票行信息:';
+            END IF;
+            L_ERROR_MSG := L_ERROR_MSG || REC_LINE.ERR_MSG;
+         END LOOP;
+
+         -- 限制返回长度，避免中间表 INT_MES 字段或并发输出因 AP 拒绝信息过长被截断报错。
+         RETURN SUBSTRB(L_ERROR_MSG, 1, 1000);
+      END GET_ERROR_MSG;
+
+   /*===============================================================
+     Program Name:   GET_VENDOR_INFO
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力
+     Parameters  :   见包规范声明
+     Return      :   见包规范声明
+     Description :   保持原处理包业务逻辑不变，仅迁移实现位置。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua        从处理包下沉
+   ===============================================================*/
+   PROCEDURE GET_VENDOR_INFO(X_VENDOR_ID      OUT NUMBER,
+                                X_VENDOR_SITE_ID OUT NUMBER,
+                                P_EMPLOYEE_NO    IN VARCHAR2,
+                                P_ORG_ID         IN NUMBER) IS
+      -- GET_VENDOR_INFO 主处理开始，先设置默认返回值并进入当前业务节点。
+      BEGIN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始获取员工供应商信息，EMPLOYEE_NO=' || P_EMPLOYEE_NO ||
+                 '，ORG_ID=' || P_ORG_ID, P_MODULE => 'GET_VENDOR_INFO', P_PACKAGE_NAME => G_PKG_NAME);
+
+         SELECT PVS.VENDOR_ID,
+                PVS.VENDOR_SITE_ID
+           INTO X_VENDOR_ID,
+                X_VENDOR_SITE_ID
+           FROM PER_ALL_PEOPLE_F PPF,
+                PO_VENDORS PV,
+                PO_VENDOR_SITES_ALL PVS
+          WHERE PPF.ATTRIBUTE2 = P_EMPLOYEE_NO
+            AND PPF.PERSON_ID = PV.EMPLOYEE_ID
+            AND PV.VENDOR_TYPE_LOOKUP_CODE = 'EMPLOYEE'
+            AND PV.VENDOR_ID = PVS.VENDOR_ID
+             AND PVS.ORG_ID = P_ORG_ID
+             AND SYSDATE BETWEEN NVL(PPF.EFFECTIVE_START_DATE, SYSDATE - 1) AND
+                 NVL(PPF.EFFECTIVE_END_DATE, SYSDATE + 1)
+             AND SYSDATE BETWEEN PV.START_DATE_ACTIVE AND
+                 NVL(PV.END_DATE_ACTIVE, SYSDATE + 1)
+             /**
+              * @Description
+                 v1.1 2026-05-07 16:10:00 修正供应商地点失效判断；
+                                         原逻辑会将未来失效的地点误判为无效，导致员工供应商取值失败。
+              * @Author echizen_hua
+              * @Date 2026-05-07 16:10:00
+              **/
+             AND (PVS.INACTIVE_DATE IS NULL OR PVS.INACTIVE_DATE > SYSDATE);
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '获取员工供应商信息成功，VENDOR_ID=' || X_VENDOR_ID ||
+                 '，VENDOR_SITE_ID=' || X_VENDOR_SITE_ID, P_MODULE => 'GET_VENDOR_INFO', P_PACKAGE_NAME => G_PKG_NAME);
+      EXCEPTION
+         WHEN OTHERS THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '获取员工供应商信息失败，EMPLOYEE_NO=' || P_EMPLOYEE_NO ||
+                    '，ORG_ID=' || P_ORG_ID ||
+                    '，错误：' || SQLCODE || SQLERRM, P_MODULE => 'GET_VENDOR_INFO', P_PACKAGE_NAME => G_PKG_NAME);
+            X_VENDOR_ID      := NULL;
+            X_VENDOR_SITE_ID := NULL;
+      END GET_VENDOR_INFO;
+
+   /*===============================================================
+     Program Name:   RELEASE_STALE_INTERFACE_LOCKS
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力
+     Parameters  :   见包规范声明
+     Return      :   见包规范声明
+     Description :   保持原处理包业务逻辑不变，仅迁移实现位置。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua        从处理包下沉
+   ===============================================================*/
+   PROCEDURE RELEASE_STALE_INTERFACE_LOCKS(P_TIMEOUT_MINUTES IN NUMBER DEFAULT 120) IS
+         L_TIMEOUT_MINUTES NUMBER := NVL(P_TIMEOUT_MINUTES, 120);
+         L_REIMB_COUNT     NUMBER := 0;
+         L_PREPAY_COUNT    NUMBER := 0;
+         L_APPLY_COUNT     NUMBER := 0;
+         -- vinsion@2026-05-28 新增：取消核销锁释放计数
+         L_UNAPPLY_COUNT   NUMBER := 0;
+         L_PAY_COUNT       NUMBER := 0;
+         PRAGMA AUTONOMOUS_TRANSACTION;
+      BEGIN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始释放 HEC 超时中间表锁，P_TIMEOUT_MINUTES=' || L_TIMEOUT_MINUTES, P_MODULE => 'RELEASE_STALE_INTERFACE_LOCKS', P_PACKAGE_NAME => G_PKG_NAME);
+
+         -- 1. 应付发票头锁释放：仅处理 HEC 来源、超时且原并发请求不在等待/运行中的记录。
+         UPDATE CUX_REIMB_INVOICE_H H
+            SET H.OBJECT_VERSION_NUMBER = 1,
+                -- NEW 状态的超时锁需要写明释放原因，已进入处理结果状态的单据保留原业务信息。
+                H.INT_MES               = CASE
+                                              WHEN H.INT_STATUS = G_STATUS_NEW THEN
+                                               SUBSTRB('超时锁已释放，原请求ID=' || H.REQUEST_ID,
+                                                       1,
+                                                       500)
+                                              ELSE
+                                               H.INT_MES
+                                           END,
+                H.LAST_UPDATE_DATE      = SYSDATE,
+                H.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
+                H.LAST_UPDATE_LOGIN     = FND_GLOBAL.LOGIN_ID
+          WHERE H.SOURCE = G_DOC_SOURCE
+            AND H.OBJECT_VERSION_NUMBER = 2
+            AND H.INT_STATUS IN
+                (G_STATUS_NEW,
+                 G_STATUS_ERROR,
+                 G_STATUS_IMPORT_SUCCESS,
+                 G_STATUS_VALIDATE_FAILED,
+                 G_STATUS_COMPLETE)
+            AND H.LAST_UPDATE_DATE < SYSDATE - L_TIMEOUT_MINUTES / 1440
+            -- 原请求仍处于 Pending/Running 时不释放，避免误抢正在执行的并发请求数据。
+            AND NOT EXISTS
+          (SELECT 1
+                   FROM FND_CONCURRENT_REQUESTS FCR
+                  WHERE FCR.REQUEST_ID = H.REQUEST_ID
+                    AND FCR.PHASE_CODE IN ('P', 'R'));
+         L_REIMB_COUNT := SQL%ROWCOUNT;
+
+         -- 2. 预付款发票头锁释放：保留已进入业务结果状态的错误信息，只释放处理锁标识。
+         UPDATE CUX_CHECKS_REQUEST_H H
+            SET H.OBJECT_VERSION_NUMBER = 1,
+                -- 预付款头 NEW 状态写入释放原因，其它状态避免覆盖导入或验证阶段错误信息。
+                H.INT_MES               = CASE
+                                              WHEN H.INT_STATUS = G_STATUS_NEW THEN
+                                               SUBSTRB('超时锁已释放，原请求ID=' || H.REQUEST_ID,
+                                                       1,
+                                                       1000)
+                                              ELSE
+                                               H.INT_MES
+                                           END,
+                H.LAST_UPDATE_DATE      = SYSDATE,
+                H.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID
+          WHERE H.SOURCE = G_DOC_SOURCE
+            AND H.OBJECT_VERSION_NUMBER = 2
+            AND H.INT_STATUS IN
+                (G_STATUS_NEW,
+                 G_STATUS_ERROR,
+                 G_STATUS_IMPORT_SUCCESS,
+                 G_STATUS_VALIDATE_FAILED,
+                 G_STATUS_COMPLETE)
+            AND H.LAST_UPDATE_DATE < SYSDATE - L_TIMEOUT_MINUTES / 1440
+            -- 同样排除仍在运行的原请求，防止预付款导入中途被其它请求解锁重跑。
+            AND NOT EXISTS
+          (SELECT 1
+                   FROM FND_CONCURRENT_REQUESTS FCR
+                  WHERE FCR.REQUEST_ID = H.REQUEST_ID
+                    AND FCR.PHASE_CODE IN ('P', 'R'));
+         L_PREPAY_COUNT := SQL%ROWCOUNT;
+
+         -- 3. 预付款核销锁释放：兼容新状态和原接口历史状态，避免历史未处理数据被锁死。
+         UPDATE CUX_ERP_PREPAY_NUM_APPLY A
+            SET A.OBJECT_VERSION_NUMBER = 1,
+                -- NEW/UNPROCESS 代表未形成最终业务结果，可写入释放提示；错误/完成状态保留原处理信息。
+                A.INT_MES               = CASE
+                                              WHEN A.INT_STATUS IN (G_STATUS_NEW, 'UNPROCESS') THEN
+                                               SUBSTRB('超时锁已释放，原请求ID=' || A.REQUEST_ID,
+                                                       1,
+                                                       1000)
+                                              ELSE
+                                               A.INT_MES
+                                           END,
+                A.LAST_UPDATE_DATE      = SYSDATE,
+                A.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
+                A.LAST_UPDATE_LOGIN     = FND_GLOBAL.LOGIN_ID
+          WHERE A.OBJECT_VERSION_NUMBER = 2
+            AND A.INT_STATUS IN
+                (G_STATUS_NEW,
+                 G_STATUS_ERROR,
+                 G_STATUS_COMPLETE,
+                 'UNPROCESS',
+                 'VALIDATE_FAILED',
+                 'FAILED')
+            AND A.LAST_UPDATE_DATE < SYSDATE - L_TIMEOUT_MINUTES / 1440
+            -- 核销原请求仍在运行时禁止释放，避免标准发票与预付款发票重复核销。
+            AND NOT EXISTS
+          (SELECT 1
+                   FROM FND_CONCURRENT_REQUESTS FCR
+                  WHERE FCR.REQUEST_ID = A.REQUEST_ID
+                    AND FCR.PHASE_CODE IN ('P', 'R'));
+         L_APPLY_COUNT := SQL%ROWCOUNT;
+
+         -- vinsion@2026-05-28 新增：预付款取消核销锁释放
+         -- 3.1 取消核销锁释放：NEW/ERROR 状态的超时锁需要释放，COMPLETE/ERROR 业务结果保留原处理信息
+         UPDATE CUX_ERP_PREPAY_NUM_UPAPPLY U
+            SET U.OBJECT_VERSION_NUMBER = 1,
+                U.INT_MES               = CASE
+                                             WHEN U.INT_STATUS = G_STATUS_NEW THEN
+                                              SUBSTRB('超时锁已释放，原请求ID=' || U.REQUEST_ID,
+                                                      1,
+                                                      1000)
+                                             ELSE
+                                              U.INT_MES
+                                          END,
+                U.LAST_UPDATE_DATE      = SYSDATE,
+                U.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
+                U.LAST_UPDATE_LOGIN     = FND_GLOBAL.LOGIN_ID
+          WHERE U.OBJECT_VERSION_NUMBER = 2
+            AND U.INT_STATUS IN
+                (G_STATUS_NEW,
+                 G_STATUS_ERROR,
+                 G_STATUS_COMPLETE)
+            AND U.LAST_UPDATE_DATE < SYSDATE - L_TIMEOUT_MINUTES / 1440
+            AND NOT EXISTS
+          (SELECT 1
+                   FROM FND_CONCURRENT_REQUESTS FCR
+                  WHERE FCR.REQUEST_ID = U.REQUEST_ID
+                    AND FCR.PHASE_CODE IN ('P', 'R'));
+         L_UNAPPLY_COUNT := SQL%ROWCOUNT;
+
+         -- 4. 付款计划锁释放：COMPLETED/ERROR 的处理结果不覆盖，只释放异常残留的处理中标识。
+         UPDATE CUX_PAYMENT_SCHEDULES CPS
+            SET CPS.OBJECT_VERSION_NUMBER = 1,
+                -- COMPLETED/ERROR 已是业务结果；历史 SUCCESS/FAILED 兼容保留原处理信息，未完成记录才写入超时释放提示供重跑定位。
+                CPS.INT_MES = CASE
+                                 WHEN CPS.INT_STATUS IN (G_PAY_STATUS_SUCCESS,
+                                                         G_PAY_STATUS_FAILED,
+                                                         G_PAY_STATUS_LEGACY_SUCCESS,
+                                                         G_PAY_STATUS_LEGACY_FAILED) THEN
+                                  CPS.INT_MES
+                                 ELSE
+                                  SUBSTRB('超时锁已释放，原请求ID=' || CPS.REQUEST_ID,
+                                          1,
+                                          500)
+                               END,
+                CPS.LAST_UPDATE_DATE = SYSDATE
+          WHERE CPS.OBJECT_VERSION_NUMBER = 2
+            AND CPS.SOURCE_CODE = G_DOC_SOURCE
+            AND CPS.INT_STATUS IN (G_PAY_STATUS_UNPROCESS,
+                                   G_PAY_STATUS_FAILED,
+                                   G_PAY_STATUS_SUCCESS,
+                                   G_PAY_STATUS_LEGACY_UNPROCESS,
+                                   G_PAY_STATUS_LEGACY_FAILED,
+                                   G_PAY_STATUS_LEGACY_SUCCESS)
+            AND CPS.LAST_UPDATE_DATE < SYSDATE - L_TIMEOUT_MINUTES / 1440
+            -- 原付款计划请求仍在运行时不释放，避免拆分付款计划时被并发请求重复 DML。
+            AND NOT EXISTS
+          (SELECT 1
+                   FROM FND_CONCURRENT_REQUESTS FCR
+                  WHERE FCR.REQUEST_ID = CPS.REQUEST_ID
+                    AND FCR.PHASE_CODE IN ('P', 'R'));
+         L_PAY_COUNT := SQL%ROWCOUNT;
+
+         -- 5. 自治事务统一提交释放结果，避免被外层业务回滚重新带回锁定状态。
+         COMMIT;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 超时中间表锁完成，应付发票=' || L_REIMB_COUNT ||
+                 '，预付款发票=' || L_PREPAY_COUNT ||
+                 '，预付款核销=' || L_APPLY_COUNT ||
+                 '，预付款取消核销=' || L_UNAPPLY_COUNT ||
+                 '，付款计划=' || L_PAY_COUNT, P_MODULE => 'RELEASE_STALE_INTERFACE_LOCKS', P_PACKAGE_NAME => G_PKG_NAME);
+      EXCEPTION
+         -- 6. 释放失败时回滚自治事务并记录调用栈，主流程后续仍可继续按业务异常处理。
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 超时中间表锁失败：' || SQLCODE || SQLERRM ||
+                    '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'RELEASE_STALE_INTERFACE_LOCKS', P_PACKAGE_NAME => G_PKG_NAME);
+      END RELEASE_STALE_INTERFACE_LOCKS;
 END CUX_PROCESS_DOC_HEC_UTIL_PKG;
 /
