@@ -1,5 +1,273 @@
 CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
-/*============================================================================
+   /*===============================================================
+             Copyright (C) Alpha Technology Co., Ltd.
+                            AllRights Reserved
+   *===============================================================
+   *    Program Name:   CUX_PROCESS_DOC_HEC_PCK
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-06
+   *    Purpose     :   处理 HEC 接收后的 ERP 单据，并调用 EBS 标准 API 生成业务单据
+   *
+   *    Update History
+   *    Version     Date          Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-06  echizen_hua      Created
+*     V2.2     2026-07-15  liguanhua        阶段二：SYNC_PAYMENT_CONFIRM 下沉独立包
+   *     V2.0     2026-05-28  vinsion          新增 PROCESS_PREPAY_UNAPPLY 取消核销方法，调用 AP_PREPAY_PKG.UNAPPLY_PREPAY
+*     V2.1     2026-07-15  liguanhua        阶段一：公共能力下沉 UTIL，入口保留兼容包装
+*     V2.2     2026-07-15  liguanhua        阶段二：付款确认业务流下沉 PAY_CONFIRM_PKG，入口保留兼容包装
+*     V2.3     2026-07-15  liguanhua        阶段二：0 金额付款业务流下沉 CREDIT_ZERO_PKG，入口保留兼容包装
+*     V2.4     2026-07-15  liguanhua        阶段二：取消核销业务流下沉 PREPAY_UNAPPLY_PKG，入口保留兼容包装
+*     V2.8     2026-07-15  liguanhua        阶段二：应付发票业务流下沉 REIMB_INVOICE_PKG，入口保留兼容包装
+   *===============================================================*/
+
+   /*===============================================================
+   *    Program Name:   PROCESS_REIMB_INVOICE
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-06
+   *    Purpose     :   处理 HEC 应付发票中间表数据，生成并验证 AP 发票
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_BATCH_NAME                   AP 发票批名
+                        P_GROUP_ID                     HEC 接收批/组标识
+                        P_INVOICE_NUM                  发票号码，传入时只处理单张发票
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-06   echizen_hua     Creation
+     ===============================================================*/
+   PROCEDURE PROCESS_REIMB_INVOICE(ERRBUF       OUT NOCOPY VARCHAR2,
+                                   RETCODE      OUT NOCOPY VARCHAR2,
+                                   P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                   P_BATCH_NAME IN VARCHAR2 DEFAULT NULL,
+                                   P_GROUP_ID   IN VARCHAR2 DEFAULT NULL,
+                                   P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+   *    Program Name:   PROCESS_PREPAY_INVOICE
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-06
+   *    Purpose     :   处理 HEC 预付款发票中间表数据，生成并验证 AP 预付款发票
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_BATCH_NAME                   AP 发票批名
+                        P_EMS_NAME                     EMS/HEC 用户名，可为空
+                        P_CHECK_REQUEST_NUMBER         付款申请编号，传入时只处理单张预付款单据
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-06   echizen_hua     Creation
+     ===============================================================*/
+   PROCEDURE PROCESS_PREPAY_INVOICE(ERRBUF       OUT NOCOPY VARCHAR2,
+                                    RETCODE      OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                    P_BATCH_NAME IN VARCHAR2 DEFAULT NULL,
+                                    P_EMS_NAME   IN VARCHAR2 DEFAULT NULL,
+                                    P_CHECK_REQUEST_NUMBER IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+   *    Program Name:   PROCESS_PREPAY_APPLY
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-07
+   *    Purpose     :   处理 HEC 发票核销中间表数据，将 AP 标准发票与预付款发票核销
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_APPLY_NUM                    标准发票号码/APPLY_NUM，传入时只处理单张发票核销
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-07   echizen_hua     参考 CUX_EMS_AP_INTERFACE_PKG.PREPAY_APPLY_MAIN 迁移
+     ===============================================================*/
+   PROCEDURE PROCESS_PREPAY_APPLY(ERRBUF       OUT NOCOPY VARCHAR2,
+                                  RETCODE      OUT NOCOPY VARCHAR2,
+                                  P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                  P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+   *    Program Name:   PROCESS_PAYMENT_SCHEDULE
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-07
+   *    Purpose     :   处理 HEC 付款计划中间表数据，创建或更新 AP 付款计划
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_INVOICE_NUM                  AP 发票号码，可为空
+                        P_USER                         EMS/HEC 用户标识，可为空
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-07   echizen_hua     参考 CUX_AP_PAYMENT_SCHEDULE_PKG.MAIN 迁移
+     ===============================================================*/
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
+                                       RETCODE      OUT NOCOPY VARCHAR2,
+                                       P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                       P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
+                                       P_USER        IN VARCHAR2 DEFAULT NULL,
+                                       P_ALLOW_FULL_RUN IN VARCHAR2 DEFAULT 'N',
+                                       P_MAX_ROWS    IN NUMBER DEFAULT NULL);
+
+   /*===============================================================
+   *    Program Name:   PROCESS_PAYMENT_SCHEDULE_CP
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-08
+   *    Purpose     :   EBS 并发程序专用入口，规范化 SRS 空参数后调用付款计划处理主入口
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_INVOICE_NUM                  AP 发票号码，可为空
+                        P_USER                         EMS/HEC 用户标识，可为空
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-08   echizen_hua     处理 EBS SRS CHR(0) 空参数传递
+     ===============================================================*/
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF       OUT NOCOPY VARCHAR2,
+                                          RETCODE      OUT NOCOPY VARCHAR2,
+                                          P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                          P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
+                                          P_USER        IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+   *    Program Name:   SYNC_PAYMENT_CONFIRM
+   *    Author      :   vinsion
+   *    Date        :   2026-05-21
+   *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-21   vinsion     Creation
+     ===============================================================*/
+   -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
+                                  RETCODE          OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+   *    Program Name:   PROCESS_PREPAY_UNAPPLY
+   *    Author      :   vinsion
+   *    Date        :   2026-05-28
+   *    Purpose     :   处理 HEC 预付款取消核销中间表数据，调用 EBS 标准 API 取消预付款核销
+   *    PARAMETER   :   ITEM                           DESC
+                        ERRBUF                         并发程序错误信息
+                        RETCODE                        并发程序返回状态，0成功，2错误
+                        P_COMPANY_CODE                 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                        P_APPLY_NUM                    标准发票号码，传入时只处理单张取消核销
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-28   vinsion         Creation
+     ===============================================================*/
+   PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF       OUT NOCOPY VARCHAR2,
+                                     RETCODE      OUT NOCOPY VARCHAR2,
+                                     P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                     P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
+
+   /*===============================================================
+     Program Name:   PROCESS_CREDIT_ZERO_PAYMENT
+     Author      :   echizen_hua
+     Created     :   2026-06-29
+     Purpose     :   处理 HEC 反冲发票与正数发票的 AP 0 金额付款关联
+     Parameters  :
+                  out    ERRBUF          -- 并发程序错误信息
+                  out    RETCODE         -- 并发程序返回状态，0成功，2错误
+                  in     P_COMPANY_CODE  -- 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_INVOICE_NUM   -- 反冲发票号码，可为空；为空时批量处理未完成反冲发票
+     Return      :   无
+     Description :   按单张或批量 CREDIT 反冲发票生成 0 金额付款，付款行关联正负两张 AP 发票。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-06-29   echizen_hua       Creation
+     V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
+   ===============================================================*/
+   PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
+                                         RETCODE        OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
+
+   -- vinsion@2026-05-28 新增：取消核销内部辅助方法声明
+   PROCEDURE FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
+                                         X_MSG_DATA      OUT NOCOPY VARCHAR2,
+                                         X_LOCK_COUNT    OUT NOCOPY NUMBER,
+                                         P_COMPANY_CODE  IN NUMBER,
+                                         P_APPLY_NUM     IN VARCHAR2,
+                                         P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
+
+   PROCEDURE RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID IN NUMBER,
+                                          P_RELEASE_MSG  IN VARCHAR2);
+
+   PROCEDURE UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID IN NUMBER,
+                                           P_RETURN_STA  IN VARCHAR2,
+                                           P_RETURN_CODE IN VARCHAR2,
+                                           P_RETURN_MES  IN VARCHAR2,
+                                           P_PREPAY_NUM  IN VARCHAR2 DEFAULT NULL,
+                                           P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
+                                           P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y');
+
+END CUX_PROCESS_DOC_HEC_PCK;
+/
+
+CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
+   /*===============================================================
+             Copyright (C) Alpha Technology Co., Ltd.
+                            AllRights Reserved
+   *===============================================================
+   *    Program Name:   CUX_PROCESS_DOC_HEC_PCK
+   *    Author      :   echizen_hua
+   *    Date        :   2026-05-06
+   *    Purpose     :   处理 HEC 接收后的 ERP 单据，并调用 EBS 标准 API 生成业务单据
+   *
+   *    Update History
+   *    Version     Date          Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-05-06  echizen_hua      Created
+   *===============================================================*/
+
+   G_PKG_NAME         CONSTANT VARCHAR2(30) := 'CUX_PROCESS_DOC_HEC_PCK';
+   -- vinsion@2026-05-22 新增：REQUEST_ID 常量，用于接口日志记录
+   G_REQUEST_ID       CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
+   G_DOC_SOURCE       CONSTANT VARCHAR2(30) := 'N_HEC';
+   G_AP_IMPORT_SOURCE CONSTANT VARCHAR2(80) := 'CUX_EMS_INVOICE';
+
+   G_STATUS_NEW             CONSTANT VARCHAR2(30) := 'NEW';
+   G_STATUS_COMPLETE        CONSTANT VARCHAR2(30) := 'COMPLETE';
+   G_STATUS_ERROR           CONSTANT VARCHAR2(30) := 'ERROR';
+   G_STATUS_IMPORT_SUCCESS  CONSTANT VARCHAR2(30) := 'IMPORT_SUCCESS';
+   G_STATUS_VALIDATE_FAILED CONSTANT VARCHAR2(30) := 'VALIDATE_FAILED';
+   G_CREDIT_ZERO_PAY_MARK   CONSTANT VARCHAR2(30) := 'CUX_HEC_CREDIT_ZERO_PAYMENT';
+   G_CREDIT_ZERO_PAY_OK     CONSTANT VARCHAR2(30) := 'SUCCESS';
+   G_CREDIT_ZERO_PAY_ERR    CONSTANT VARCHAR2(30) := 'ERROR';
+   G_PAY_STATUS_UNPROCESS        CONSTANT VARCHAR2(30) := G_STATUS_NEW;
+   G_PAY_STATUS_SUCCESS          CONSTANT VARCHAR2(30) := 'COMPLETED';
+   G_PAY_STATUS_FAILED           CONSTANT VARCHAR2(30) := G_STATUS_ERROR;
+   G_PAY_STATUS_LEGACY_UNPROCESS CONSTANT VARCHAR2(30) := 'UNPROCESS';
+   G_PAY_STATUS_LEGACY_SUCCESS   CONSTANT VARCHAR2(30) := 'SUCCESS';
+   G_PAY_STATUS_LEGACY_FAILED    CONSTANT VARCHAR2(30) := 'FAILED';
+
+   G_FK_PROXY_CODE  CONSTANT VARCHAR2(20) := 'N_HEC';
+   G_PS_PROXY_CODE  CONSTANT VARCHAR2(20) := 'PS';
+   G_RMA_PROXY_CODE CONSTANT VARCHAR2(20) := 'OM_RMA';
+
+   /*===============================================================
+   *    V1.5 2026-05-19 echizen_hua
+   *    PO 接收匹配候选记录类型：
+   *      在 PROCESS_ONE_REIMB_INVOICE 步骤 12 内，
+   *      用 GET_PO_RECEIPT_LINES 一次性收集候选 RCV_TRANSACTIONS，
+   *      再由调用方按 MATCHING_BASIS（QTY/AMOUNT）分支取数，
+   *      避免对同一接收事务多次 SQL 往返。
+   *===============================================================*/
+   /*============================================================================
    Procedure :  CLEAR_AP_BATCH_CONTROL
    Purpose   :  安全清空 AP 批控制数量/金额；仅允许当前批次全部为 HEC 导入来源时执行，
                避免同 OU/同批名混入其他来源发票时误影响 AP_BATCHES_ALL。
@@ -593,11 +861,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                         P_CHECK_REQUEST_NUMBER => P_CHECK_REQUEST_NUMBER);
    END PROCESS_PREPAY_INVOICE;
 
-   /*============================================================================
-   Function  :  GET_REIMB_LOCK_REQUEST_ID
-   Purpose   :  生成当前请求的应付发票锁定请求 ID，用于防止范围请求和单张请求重复处理
-   ==============================================================================*/
-   
+      
 
    /*============================================================================
    Procedure :  FREEZE_REIMB_INVOICE_DATA
