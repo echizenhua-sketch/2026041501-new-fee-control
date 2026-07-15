@@ -19,6 +19,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 *     V2.3     2026-07-15  liguanhua        阶段二：0 金额付款业务流下沉 CREDIT_ZERO_PKG，入口保留兼容包装
 *     V2.4     2026-07-15  liguanhua        阶段二：取消核销业务流下沉 PREPAY_UNAPPLY_PKG，入口保留兼容包装
 *     V2.8     2026-07-15  liguanhua        阶段二：应付发票业务流下沉 REIMB_INVOICE_PKG，入口保留兼容包装
+*     V2.9     2026-07-15  liguanhua        阶段三：删除无调用的 FREEZE/PROCESS_ONE/UPDATE/RELEASE 兼容包装
    *===============================================================*/
 
    /*===============================================================
@@ -196,24 +197,6 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                          P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
                                          P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
 
-   -- vinsion@2026-05-28 新增：取消核销内部辅助方法声明
-   PROCEDURE FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
-                                         X_MSG_DATA      OUT NOCOPY VARCHAR2,
-                                         X_LOCK_COUNT    OUT NOCOPY NUMBER,
-                                         P_COMPANY_CODE  IN NUMBER,
-                                         P_APPLY_NUM     IN VARCHAR2,
-                                         P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
-
-   PROCEDURE RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                          P_RELEASE_MSG  IN VARCHAR2);
-
-   PROCEDURE UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID IN NUMBER,
-                                           P_RETURN_STA  IN VARCHAR2,
-                                           P_RETURN_CODE IN VARCHAR2,
-                                           P_RETURN_MES  IN VARCHAR2,
-                                           P_PREPAY_NUM  IN VARCHAR2 DEFAULT NULL,
-                                           P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
-                                           P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y');
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /
@@ -302,7 +285,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                         X_RETURN_STATUS => X_RETURN_STATUS,
                                                         X_MSG_DATA      => X_MSG_DATA);
    END INIT_AP_RESP_CONTEXT;
-   FUNCTION GET_PREPAY_APPLY_LOCK_REQUEST_ID RETURN NUMBER;
 
    FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2,
                         X_ERROR_MSG OUT NOCOPY VARCHAR2) RETURN NUMBER IS
@@ -312,16 +294,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                       X_ERROR_MSG => X_ERROR_MSG);
    END GET_USER_ID;
 
-
-   PROCEDURE FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
-                                      X_MSG_DATA      OUT NOCOPY VARCHAR2,
-                                      X_LOCK_COUNT    OUT NOCOPY NUMBER,
-                                      P_COMPANY_CODE  IN NUMBER,
-                                      P_APPLY_NUM     IN VARCHAR2,
-                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
-
-   PROCEDURE RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2);
 
    PROCEDURE LOG_PAY_SCHEDULE_DML(P_ACTION      IN VARCHAR2,
                                   P_INVOICE_ID  IN NUMBER,
@@ -417,66 +389,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                             X_MSG_DATA      => X_MSG_DATA);
    END VALIDATE_PAYMENT_SCHEDULE_EXISTS;
 
-   /*============================================================================
-   Procedure :  UPDATE_INVOICE_STATUS
-   Purpose   :  统一回写 HEC 应付发票头处理状态，状态范围为 NEW/COMPLETE/ERROR
-               V1.1 2026-05-06 echizen_hua: 只回写业务处理结果和请求 ID，锁释放统一由专用方法处理
-               V1.2 2026-05-07 echizen_hua: 支持按当前锁请求 ID 防御性回写，避免并发场景误更新非本请求记录
-               V1.3 2026-05-09 echizen_hua: 增加 P_DO_COMMIT 显式事务开关，默认兼容历史提交语义
-   ==============================================================================*/
-      PROCEDURE UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID IN NUMBER, P_RETURN_STA IN VARCHAR2, P_RETURN_CODE IN VARCHAR2, P_RETURN_MES IN VARCHAR2, P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL, P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y') IS
-   -- 1. 阶段二：应付发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.UPDATE_INVOICE_STATUS(
-                                                                        P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
-                                                                        P_RETURN_STA => P_RETURN_STA,
-                                                                        P_RETURN_CODE => P_RETURN_CODE,
-                                                                        P_RETURN_MES => P_RETURN_MES,
-                                                                        P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
-                                                                        P_DO_COMMIT => P_DO_COMMIT);
-   END UPDATE_INVOICE_STATUS;
-
-   /*============================================================================
-   Procedure :  UPDATE_PREPAY_INVOICE_STATUS
-   Purpose   :  统一回写 HEC 预付款发票头处理状态，状态范围为 NEW/COMPLETE/ERROR
-               V1.1 2026-05-07 echizen_hua: 支持按当前锁请求 ID 防御性回写，避免并发场景误更新非本请求记录
-               V1.2 2026-05-09 echizen_hua: 增加 P_DO_COMMIT 显式事务开关，默认兼容历史提交语义
-   ==============================================================================*/
-      PROCEDURE UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID IN NUMBER, P_RETURN_STA IN VARCHAR2, P_RETURN_CODE IN VARCHAR2, P_RETURN_MES IN VARCHAR2, P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL, P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y') IS
-   -- 1. 阶段二：预付款发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG.UPDATE_PREPAY_INVOICE_STATUS(
-                                                                        P_CHECK_REQUEST_ID => P_CHECK_REQUEST_ID,
-                                                                        P_RETURN_STA => P_RETURN_STA,
-                                                                        P_RETURN_CODE => P_RETURN_CODE,
-                                                                        P_RETURN_MES => P_RETURN_MES,
-                                                                        P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
-                                                                        P_DO_COMMIT => P_DO_COMMIT);
-   END UPDATE_PREPAY_INVOICE_STATUS;
-
-   /*============================================================================
-   Procedure :  UPDATE_PREPAY_APPLY_STATUS
-   Purpose   :  统一回写 HEC 发票核销处理中间表状态，状态范围为 NEW/COMPLETE/ERROR
-               V1.1 2026-05-07 echizen_hua: 支持按当前锁请求 ID 防御性回写，避免并发场景误更新非本请求记录
-               V1.2 2026-05-09 echizen_hua: 增加 P_DO_COMMIT 显式事务开关，默认兼容历史提交语义
-   ==============================================================================*/
-      PROCEDURE UPDATE_PREPAY_APPLY_STATUS(P_INTERFACE_ID IN NUMBER,
-                                        P_RETURN_STA  IN VARCHAR2,
-                                        P_RETURN_CODE IN VARCHAR2,
-                                        P_RETURN_MES  IN VARCHAR2,
-                                        P_PREPAY_NUM  IN VARCHAR2 DEFAULT NULL,
-                                        P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
-                                        P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y') IS
-   -- 1. 阶段二：核销状态回写逻辑已迁移到独立包。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.UPDATE_PREPAY_APPLY_STATUS(P_INTERFACE_ID => P_INTERFACE_ID,
-                                                                      P_RETURN_STA  => P_RETURN_STA,
-                                                                      P_RETURN_CODE => P_RETURN_CODE,
-                                                                      P_RETURN_MES  => P_RETURN_MES,
-                                                                      P_PREPAY_NUM  => P_PREPAY_NUM,
-                                                                      P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
-                                                                      P_DO_COMMIT => P_DO_COMMIT);
-   END UPDATE_PREPAY_APPLY_STATUS;
 
    /*============================================================================
    Procedure :  GET_PREPAY_REMAIN
@@ -580,24 +492,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
          ERRBUF   := '获取预付发票余额异常.' || SQLERRM;
    END GET_PREPAY_REMAIN;
 
-   /*============================================================================
-   Procedure :  PROCESS_ONE_PREPAY_APPLY
-   Purpose   :  处理应付发票生成成功后的预付款核销关系
-   *               V1.3 2026-07-15 liguanhua: AP核销成功即回写 COMPLETE，发票验证失败仅提示
-   ==============================================================================*/
-      PROCEDURE PROCESS_ONE_PREPAY_APPLY(RETCODE       OUT VARCHAR2,
-                                      ERRBUF        OUT VARCHAR2,
-                                      P_ORG_ID      IN NUMBER,
-                                      P_INVOICE_NUM IN VARCHAR2,
-                                      P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
-   -- 1. 阶段二：单张核销逻辑已迁移到独立包，应付发票自动核销路径继续经本包装调用。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.PROCESS_ONE_PREPAY_APPLY(RETCODE           => RETCODE,
-                                                                    ERRBUF            => ERRBUF,
-                                                                    P_ORG_ID          => P_ORG_ID,
-                                                                    P_INVOICE_NUM     => P_INVOICE_NUM,
-                                                                    P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
-   END PROCESS_ONE_PREPAY_APPLY;
 
    /*===============================================================
    * @Description 释放超时残留的中间表锁，避免异常中断后 OBJECT_VERSION_NUMBER=2 长期阻塞重跑。
@@ -640,23 +534,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                 P_APPLY_NUM    => P_APPLY_NUM);
    END PROCESS_PREPAY_APPLY;
 
-   /*============================================================================
-   Procedure :  PROCESS_ONE_PREPAY_INVOICE
-   Purpose   :  单张 HEC 预付款发票生成 AP 预付款发票并验证
-               V1.1 2026-05-06 echizen_hua: 补充预付款发票生成、校验、导入和验证
-               关键逻辑注释，便于后续维护和问题定位。
-   ==============================================================================*/
-      PROCEDURE PROCESS_ONE_PREPAY_INVOICE(RETCODE OUT VARCHAR2, ERRBUF OUT VARCHAR2, P_ORG_ID IN NUMBER, P_CHECK_REQUEST_ID IN NUMBER, P_BATCH_NAME IN VARCHAR2, P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
-   -- 1. 阶段二：预付款发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG.PROCESS_ONE_PREPAY_INVOICE(
-                                                                        RETCODE => RETCODE,
-                                                                        ERRBUF => ERRBUF,
-                                                                        P_ORG_ID => P_ORG_ID,
-                                                                        P_CHECK_REQUEST_ID => P_CHECK_REQUEST_ID,
-                                                                        P_BATCH_NAME => P_BATCH_NAME,
-                                                                        P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
-   END PROCESS_ONE_PREPAY_INVOICE;
 
    /*===============================================================
      Program Name:   GET_RCV_INVOICE_QTY
@@ -724,21 +601,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    ===============================================================*/
    
 
-   /*============================================================================
-   Procedure :  PROCESS_ONE_REIMB_INVOICE
-   Purpose   :  单张 HEC 应付发票生成 AP 发票、验证、付款计划和核销
-   ==============================================================================*/
-      PROCEDURE PROCESS_ONE_REIMB_INVOICE(RETCODE OUT VARCHAR2, ERRBUF OUT VARCHAR2, P_ORG_ID IN NUMBER, P_INVOICE_INTERFACE_ID IN NUMBER, P_BATCH_NAME IN VARCHAR2, P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
-   -- 1. 阶段二：应付发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.PROCESS_ONE_REIMB_INVOICE(
-                                                                        RETCODE => RETCODE,
-                                                                        ERRBUF => ERRBUF,
-                                                                        P_ORG_ID => P_ORG_ID,
-                                                                        P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
-                                                                        P_BATCH_NAME => P_BATCH_NAME,
-                                                                        P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID);
-   END PROCESS_ONE_REIMB_INVOICE;
 
    /*============================================================================
    Function  :  GET_PREPAY_LOCK_REQUEST_ID
@@ -746,92 +608,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    ==============================================================================*/
    
 
-   /*============================================================================
-   Function  :  GET_PREPAY_APPLY_LOCK_REQUEST_ID
-   Purpose   :  生成当前请求的预付款核销锁定请求 ID；并发请求中使用请求 ID，
-                手工调试时使用负 SID，便于 REQUEST_ID 锁定链路追溯。
-   ==============================================================================*/
-   FUNCTION GET_PREPAY_APPLY_LOCK_REQUEST_ID RETURN NUMBER IS
-      L_REQUEST_ID NUMBER;
-   BEGIN
-      -- 并发程序运行时统一使用包级请求 ID，避免 AP 职责初始化后全局上下文变化导致锁号漂移。
-      IF NVL(G_REQUEST_ID, -1) >= 0 THEN
-         L_REQUEST_ID := G_REQUEST_ID;
-      -- 本地脚本或手工调试没有并发请求号时，使用负 SID 避免与真实请求号冲突。
-      ELSE
-         L_REQUEST_ID := -1 * TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'));
-      END IF;
-
-      -- 返回统一锁请求号，供 FREEZE/UPDATE/RELEASE 三段链路使用。
-      RETURN L_REQUEST_ID;
-   END GET_PREPAY_APPLY_LOCK_REQUEST_ID;
-
-   /*============================================================================
-   Procedure :  FREEZE_PREPAY_APPLY_DATA
-   Purpose   :  参考应付发票 FREEZE 结构，锁定当前请求可处理的预付款核销关系。
-               V1.1 2026-05-07 echizen_hua: CUX_ERP_PREPAY_NUM_APPLY 增加
-               OBJECT_VERSION_NUMBER/REQUEST_ID 后，改用正式锁字段隔离并发请求。
-   ==============================================================================*/
-      PROCEDURE FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
-                                      X_MSG_DATA      OUT NOCOPY VARCHAR2,
-                                      X_LOCK_COUNT    OUT NOCOPY NUMBER,
-                                      P_COMPANY_CODE  IN NUMBER,
-                                      P_APPLY_NUM     IN VARCHAR2,
-                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N') IS
-   -- 1. 阶段二：核销锁定逻辑已迁移到独立包。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS => X_RETURN_STATUS,
-                                                                    X_MSG_DATA      => X_MSG_DATA,
-                                                                    X_LOCK_COUNT    => X_LOCK_COUNT,
-                                                                    P_COMPANY_CODE  => P_COMPANY_CODE,
-                                                                    P_APPLY_NUM     => P_APPLY_NUM,
-                                                                    P_ONLY_NEW      => P_ONLY_NEW);
-   END FREEZE_PREPAY_APPLY_DATA;
-
-   /*============================================================================
-   Procedure :  RELEASE_PREPAY_APPLY_LOCK
-   Purpose   :  释放当前请求仍处于 OBJECT_VERSION_NUMBER=2 的预付款核销关系。
-                已处理成 COMPLETE/ERROR 的业务结果不在释放方法中覆盖。
-                V1.1 2026-05-07 echizen_hua: 解锁自治事务增加异常保护，避免释放锁失败影响主流程返回。
-   ==============================================================================*/
-      PROCEDURE RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2) IS
-   -- 1. 阶段二：核销锁释放逻辑已迁移到独立包。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => P_INTERFACE_ID,
-                                                                     P_RELEASE_MSG  => P_RELEASE_MSG);
-   END RELEASE_PREPAY_APPLY_LOCK;
-
-   /*============================================================================
-   Procedure :  FREEZE_PREPAY_INVOICE_DATA
-   Purpose   :  参考应付发票 FREEZE 逻辑锁定预付款发票头数据
-               V1.0 2026-05-06 echizen_hua: 增加预付款发票行级锁定处理。
-   ==============================================================================*/
-      PROCEDURE FREEZE_PREPAY_INVOICE_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2, X_MSG_DATA OUT NOCOPY VARCHAR2, X_LOCK_COUNT OUT NOCOPY NUMBER, P_COMPANY_CODE IN NUMBER, P_EMS_NAME IN VARCHAR2, P_CHECK_REQUEST_NUMBER IN VARCHAR2) IS
-   -- 1. 阶段二：预付款发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG.FREEZE_PREPAY_INVOICE_DATA(
-                                                                        X_RETURN_STATUS => X_RETURN_STATUS,
-                                                                        X_MSG_DATA => X_MSG_DATA,
-                                                                        X_LOCK_COUNT => X_LOCK_COUNT,
-                                                                        P_COMPANY_CODE => P_COMPANY_CODE,
-                                                                        P_EMS_NAME => P_EMS_NAME,
-                                                                        P_CHECK_REQUEST_NUMBER => P_CHECK_REQUEST_NUMBER);
-   END FREEZE_PREPAY_INVOICE_DATA;
-
-   /*============================================================================
-   Procedure :  RELEASE_PREPAY_INVOICE_LOCK
-   Purpose   :  释放本请求锁定的 HEC 预付款发票头数据，不覆盖 COMPLETE/ERROR 业务结果
-               V1.0 2026-05-06 echizen_hua: 增加预付款发票解锁处理。
-               V1.1 2026-05-07 echizen_hua: 解锁自治事务增加异常保护，避免释放锁失败影响主流程返回。
-   ==============================================================================*/
-      PROCEDURE RELEASE_PREPAY_INVOICE_LOCK(P_CHECK_REQUEST_ID IN NUMBER, P_RELEASE_MSG IN VARCHAR2) IS
-   -- 1. 阶段二：预付款发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG.RELEASE_PREPAY_INVOICE_LOCK(
-                                                                        P_CHECK_REQUEST_ID => P_CHECK_REQUEST_ID,
-                                                                        P_RELEASE_MSG => P_RELEASE_MSG);
-   END RELEASE_PREPAY_INVOICE_LOCK;
 
    /* ===============================================================
    *    Program Name:   PROCESS_PREPAY_INVOICE
@@ -863,34 +639,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
 
       
 
-   /*============================================================================
-   Procedure :  FREEZE_REIMB_INVOICE_DATA
-   Purpose   :  参考 CUX_OM_ORDER_MIDGRP_PUB.FREEZE_HEADER_DATA 锁定应付发票头数据
-   ==============================================================================*/
-      PROCEDURE FREEZE_REIMB_INVOICE_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2, X_MSG_DATA OUT NOCOPY VARCHAR2, X_LOCK_COUNT OUT NOCOPY NUMBER, P_COMPANY_CODE IN NUMBER, P_GROUP_ID IN VARCHAR2, P_INVOICE_NUM IN VARCHAR2) IS
-   -- 1. 阶段二：应付发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.FREEZE_REIMB_INVOICE_DATA(
-                                                                        X_RETURN_STATUS => X_RETURN_STATUS,
-                                                                        X_MSG_DATA => X_MSG_DATA,
-                                                                        X_LOCK_COUNT => X_LOCK_COUNT,
-                                                                        P_COMPANY_CODE => P_COMPANY_CODE,
-                                                                        P_GROUP_ID => P_GROUP_ID,
-                                                                        P_INVOICE_NUM => P_INVOICE_NUM);
-   END FREEZE_REIMB_INVOICE_DATA;
-
-   /*============================================================================
-   Procedure :  RELEASE_REIMB_INVOICE_LOCK
-   Purpose   :  释放本请求锁定的 HEC 应付发票头数据，不回写业务 REQUEST_ID
-               V1.1 2026-05-07 echizen_hua: 解锁自治事务增加异常保护，避免释放锁失败影响主流程返回。
-   ==============================================================================*/
-      PROCEDURE RELEASE_REIMB_INVOICE_LOCK(P_INVOICE_INTERFACE_ID IN NUMBER, P_RELEASE_MSG IN VARCHAR2) IS
-   -- 1. 阶段二：应付发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.RELEASE_REIMB_INVOICE_LOCK(
-                                                                        P_INVOICE_INTERFACE_ID => P_INVOICE_INTERFACE_ID,
-                                                                        P_RELEASE_MSG => P_RELEASE_MSG);
-   END RELEASE_REIMB_INVOICE_LOCK;
 
    /* ===============================================================
    *    Program Name:   PROCESS_REIMB_INVOICE
@@ -1117,59 +865,6 @@ PROCEDURE LOG_PAY_SCHEDULE_DML(P_ACTION      IN VARCHAR2,
                                                                P_BUSINESS_CODE => P_BUSINESS_CODE);
    END SYNC_PAYMENT_CONFIRM;
 
-   /*===============================================================
-     Program Name:   FREEZE_PREPAY_UNAPPLY_DATA
-     Purpose     :   阶段二兼容包装，实际逻辑在 PREPAY_UNAPPLY 独立包。
-   ===============================================================*/
-   PROCEDURE FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
-                                        X_MSG_DATA      OUT NOCOPY VARCHAR2,
-                                        X_LOCK_COUNT    OUT NOCOPY NUMBER,
-                                        P_COMPANY_CODE  IN NUMBER,
-                                        P_APPLY_NUM     IN VARCHAR2,
-                                        P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N') IS
-   -- 1. 阶段二：取消核销锁定逻辑已迁移到独立包。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS => X_RETURN_STATUS,
-                                                                        X_MSG_DATA      => X_MSG_DATA,
-                                                                        X_LOCK_COUNT    => X_LOCK_COUNT,
-                                                                        P_COMPANY_CODE  => P_COMPANY_CODE,
-                                                                        P_APPLY_NUM     => P_APPLY_NUM,
-                                                                        P_ONLY_NEW      => P_ONLY_NEW);
-   END FREEZE_PREPAY_UNAPPLY_DATA;
-
-   /*===============================================================
-     Program Name:   RELEASE_PREPAY_UNAPPLY_LOCK
-     Purpose     :   阶段二兼容包装，实际逻辑在 PREPAY_UNAPPLY 独立包。
-   ===============================================================*/
-   PROCEDURE RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                         P_RELEASE_MSG  IN VARCHAR2) IS
-   -- 1. 阶段二：取消核销锁释放逻辑已迁移到独立包。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.RELEASE_PREPAY_UNAPPLY_LOCK(P_INTERFACE_ID => P_INTERFACE_ID,
-                                                                         P_RELEASE_MSG  => P_RELEASE_MSG);
-   END RELEASE_PREPAY_UNAPPLY_LOCK;
-
-   /*===============================================================
-     Program Name:   UPDATE_PREPAY_UNAPPLY_STATUS
-     Purpose     :   阶段二兼容包装，实际逻辑在 PREPAY_UNAPPLY 独立包。
-   ===============================================================*/
-   PROCEDURE UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID IN NUMBER,
-                                          P_RETURN_STA  IN VARCHAR2,
-                                          P_RETURN_CODE IN VARCHAR2,
-                                          P_RETURN_MES  IN VARCHAR2,
-                                          P_PREPAY_NUM  IN VARCHAR2 DEFAULT NULL,
-                                          P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL,
-                                          P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y') IS
-   -- 1. 阶段二：取消核销状态回写逻辑已迁移到独立包。
-   BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => P_INTERFACE_ID,
-                                                                          P_RETURN_STA  => P_RETURN_STA,
-                                                                          P_RETURN_CODE => P_RETURN_CODE,
-                                                                          P_RETURN_MES  => P_RETURN_MES,
-                                                                          P_PREPAY_NUM  => P_PREPAY_NUM,
-                                                                          P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
-                                                                          P_DO_COMMIT => P_DO_COMMIT);
-   END UPDATE_PREPAY_UNAPPLY_STATUS;
 
    /*===============================================================
    *    Program Name:   PROCESS_PREPAY_UNAPPLY
