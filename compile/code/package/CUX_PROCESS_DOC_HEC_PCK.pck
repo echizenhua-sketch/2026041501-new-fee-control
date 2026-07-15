@@ -1077,6 +1077,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    /*============================================================================
    Procedure :  PROCESS_ONE_PREPAY_APPLY
    Purpose   :  处理应付发票生成成功后的预付款核销关系
+   *               V1.3 2026-07-15 liguanhua: AP核销成功即回写 COMPLETE，发票验证失败仅提示
    ==============================================================================*/
    PROCEDURE PROCESS_ONE_PREPAY_APPLY(RETCODE       OUT VARCHAR2,
                                       ERRBUF        OUT VARCHAR2,
@@ -1423,21 +1424,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                        P_MODULE => 'PROCESS_ONE_PREPAY_APPLY',
                        P_PACKAGE_NAME => G_PKG_NAME);
 
-               -- 6.1 标准发票验证失败时保留已创建的核销关系，回写 VALIDATE_FAILED 供后续修复后重试验证。
+               -- 6.1 AP 核销关系已生成即视为核销成功；标准发票验证失败只写入提示，不影响接口成功状态。
+               V_RETCODE    := G_STATUS_COMPLETE;
+               V_ERROR_CODE := '1038';
                IF L_HOLDS_COUNT = 0 AND L_APPROVAL_STATUS = 'APPROVED' THEN
-                  V_RETCODE    := G_STATUS_COMPLETE;
-                  V_ERROR_CODE := '1038';
-                  V_ERROR_MSG  := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
-                                  V_PREPAY_INVOICE_NUM || '核销成功，标准发票验证成功';
+                  V_ERROR_MSG := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
+                                 V_PREPAY_INVOICE_NUM || '核销成功，标准发票验证成功';
                ELSE
-                  V_RETCODE    := G_STATUS_VALIDATE_FAILED;
-                  V_ERROR_CODE := 'VALIDATE_FAILED';
-                  V_ERROR_MSG  := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
-                                  V_PREPAY_INVOICE_NUM ||
-                                  '核销成功，但标准发票验证失败，APPLY_NUM=' ||
-                                  R_INVOICE.APPLY_NUM ||
-                                  '，APPROVAL_STATUS=' || L_APPROVAL_STATUS ||
-                                  '，HOLDS_COUNT=' || L_HOLDS_COUNT;
+                  V_ERROR_MSG := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
+                                 V_PREPAY_INVOICE_NUM ||
+                                 '核销成功；标准发票验证未通过，仅作提示，不影响核销成功状态，APPLY_NUM=' ||
+                                 R_INVOICE.APPLY_NUM ||
+                                 '，APPROVAL_STATUS=' || L_APPROVAL_STATUS ||
+                                 '，HOLDS_COUNT=' || L_HOLDS_COUNT;
                END IF;
 
                UPDATE_PREPAY_APPLY_STATUS(P_INTERFACE_ID => R_INVOICE.INTERFACE_ID,
@@ -1447,11 +1446,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                           P_PREPAY_NUM  => V_PREPAY_INVOICE_NUM,
                                           P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
                                           P_DO_COMMIT => 'Y');
-               -- 6.2 验证失败需要累计错误数，避免同一 APPLY_NUM 后续成功记录覆盖失败返回码。
-               IF V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
-                  L_APPLY_ERROR_CNT := L_APPLY_ERROR_CNT + 1;
-                  RETCODE           := '2';
-               END IF;
+               -- 6.2 核销关系已成功创建，验证结果不再累计为核销失败。
                ERRBUF := V_ERROR_MSG;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
             END IF;
