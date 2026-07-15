@@ -37,6 +37,27 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" IS
                                      P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
 
 -- vinsion@2026-05-28 新增：取消核销辅助方法（迁移后作为独立包公共接口）
+
+   /*============================================================================
+   Function  :  GET_PREPAY_APPLY_LOCK_REQUEST_ID
+   Purpose   :  生成当前请求的取消核销锁定请求 ID；并发请求中使用请求 ID，
+                手工调试时使用负 SID，便于 REQUEST_ID 锁定链路追溯。
+   ==============================================================================*/
+   FUNCTION GET_PREPAY_APPLY_LOCK_REQUEST_ID RETURN NUMBER IS
+      L_REQUEST_ID NUMBER;
+   BEGIN
+      -- 1. 并发程序运行时统一使用包级请求 ID，避免职责初始化后全局上下文变化导致锁号漂移。
+      IF NVL(G_REQUEST_ID, -1) >= 0 THEN
+         L_REQUEST_ID := G_REQUEST_ID;
+      -- 2. 本地脚本或手工调试没有并发请求号时，使用负 SID 避免与真实请求号冲突。
+      ELSE
+         L_REQUEST_ID := -1 * TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'));
+      END IF;
+
+      -- 3. 返回统一锁请求号，供 FREEZE/UPDATE/RELEASE 三段链路使用。
+      RETURN L_REQUEST_ID;
+   END GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+
    PROCEDURE FREEZE_PREPAY_UNAPPLY_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
                                          X_MSG_DATA      OUT NOCOPY VARCHAR2,
                                          X_LOCK_COUNT    OUT NOCOPY NUMBER,
@@ -71,6 +92,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
 
    -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
    G_PKG_NAME   CONSTANT VARCHAR2(50) := 'CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG';
+   G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    G_DOC_SOURCE CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_DOC_SOURCE;
    G_STATUS_NEW      CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_STATUS_NEW;
    G_STATUS_COMPLETE CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_STATUS_COMPLETE;
