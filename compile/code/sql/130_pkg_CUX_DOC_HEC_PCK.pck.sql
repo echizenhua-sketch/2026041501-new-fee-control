@@ -162,12 +162,15 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     V1.1      2026-07-16   echizen_hua       预付款 REMARK 去分行并按字节截断
    ===============================================================*/
 
    G_PKG_NAME   CONSTANT VARCHAR2(30) := 'CUX_DOC_HEC_PCK';
    G_SOURCE     CONSTANT VARCHAR2(30) := 'N_HEC';
    G_NEW_STATUS CONSTANT VARCHAR2(50) := 'NEW';
    G_MAX_RETURN_MSG_LEN CONSTANT PLS_INTEGER := 3500;
+   -- 2026-07-16 echizen_hua: 预付款备注 REMARK 表字段 VARCHAR2(240 BYTE)，统一按字节清洗截断。
+   G_REMARK_MAX_BYTES CONSTANT PLS_INTEGER := 240;
    -- vinsion@2026-05-21 重构：日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表，
    --     移除 G_LOG_ID，接口级别日志统一通过 CUX_ERP_2_HEC_LOG 表记录。
    G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
@@ -202,6 +205,31 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-04-28   echizen_hua       Creation
    ===============================================================*/
    FUNCTION REPLACE_LINE_FEED(P_VARCHAR IN VARCHAR2) RETURN VARCHAR2;
+
+   /*===============================================================
+     Program Name:   NORMALIZE_VARCHAR2_FIELD
+     Author      :   echizen_hua
+     Created     :   2026-07-16
+     Purpose     :   清洗并按字节上限截断字符串字段
+     Parameters  :
+                  in   P_VALUE             -- 原始字符串
+                  in   P_MAX_BYTES         -- 字段最大字节数
+                  in   P_FIELD_NAME        -- 字段名，用于日志
+                  in   P_LOG_FUNC          -- 调用来源方法名
+
+     Return      :   VARCHAR2              -- 清洗并截断后的字符串
+     Description :
+                  包体前置声明，供预付款 REMARK 等字段在解析阶段调用。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-16   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION NORMALIZE_VARCHAR2_FIELD(P_VALUE      IN VARCHAR2,
+                                     P_MAX_BYTES  IN PLS_INTEGER,
+                                     P_FIELD_NAME IN VARCHAR2 DEFAULT NULL,
+                                     P_LOG_FUNC   IN VARCHAR2 DEFAULT NULL) RETURN VARCHAR2;
 
    /*===============================================================
      Program Name:   LOG_MSG
@@ -595,6 +623,79 @@ END CUX_DOC_HEC_PCK;
    BEGIN
       RETURN REPLACE(REPLACE(P_VARCHAR, CHR(10), ''), CHR(13), '');
    END REPLACE_LINE_FEED;
+
+   /*===============================================================
+     Program Name:   NORMALIZE_VARCHAR2_FIELD
+     Author      :   echizen_hua
+     Created     :   2026-07-16
+     Purpose     :   清洗并按字节上限截断字符串字段
+     Parameters  :
+                  in   P_VALUE             -- 原始字符串
+                  in   P_MAX_BYTES         -- 字段最大字节数
+                  in   P_FIELD_NAME        -- 字段名，用于日志
+                  in   P_LOG_FUNC          -- 调用来源方法名
+
+     Return      :   VARCHAR2              -- 清洗并截断后的字符串
+     Description :
+                  先去掉回车/换行，再按表字段字节上限截断，避免中文多字节
+                  写入 VARCHAR2(BYTE) 列时触发 ORA-06502/ORA-12899。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-16   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION NORMALIZE_VARCHAR2_FIELD(P_VALUE      IN VARCHAR2,
+                                     P_MAX_BYTES  IN PLS_INTEGER,
+                                     P_FIELD_NAME IN VARCHAR2 DEFAULT NULL,
+                                     P_LOG_FUNC   IN VARCHAR2 DEFAULT NULL) RETURN VARCHAR2 IS
+      L_VALUE      VARCHAR2(32767);
+      L_RESULT     VARCHAR2(32767);
+      L_RAW_LENB   PLS_INTEGER;
+      L_HAS_BREAK  BOOLEAN := FALSE;
+      L_LOG_FUNC   VARCHAR2(100) := NVL(P_LOG_FUNC, 'NORMALIZE_VARCHAR2_FIELD');
+      L_FIELD_NAME VARCHAR2(100) := NVL(P_FIELD_NAME, 'VARCHAR2');
+   BEGIN
+      -- 1.1 空值直接返回，不做额外处理。
+      IF P_VALUE IS NULL THEN
+         RETURN NULL;
+      END IF;
+
+      -- 1.2 先去掉分行字符（回车/换行），再进入长度截断。
+      IF INSTR(P_VALUE, CHR(10)) > 0 OR INSTR(P_VALUE, CHR(13)) > 0 THEN
+         L_HAS_BREAK := TRUE;
+      END IF;
+      L_VALUE := REPLACE_LINE_FEED(P_VALUE);
+
+      IF L_HAS_BREAK THEN
+         LOG_MSG('字段[' || L_FIELD_NAME || ']已去掉分行字符，清洗前字节=' ||
+                 NVL(TO_CHAR(LENGTHB(P_VALUE)), 'NULL') || '，清洗后字节=' ||
+                 NVL(TO_CHAR(LENGTHB(L_VALUE)), 'NULL'),
+                 L_LOG_FUNC);
+      END IF;
+
+      -- 1.3 未配置上限或未超长时原样返回清洗结果。
+      IF P_MAX_BYTES IS NULL OR P_MAX_BYTES <= 0 THEN
+         RETURN L_VALUE;
+      END IF;
+
+      L_RAW_LENB := NVL(LENGTHB(L_VALUE), 0);
+      IF L_RAW_LENB <= P_MAX_BYTES THEN
+         RETURN L_VALUE;
+      END IF;
+
+      -- 1.4 按字符逐步回退，确保最终字节数不超过字段上限，避免半个中文。
+      L_RESULT := SUBSTR(L_VALUE, 1, LEAST(LENGTH(L_VALUE), P_MAX_BYTES));
+      WHILE L_RESULT IS NOT NULL AND LENGTHB(L_RESULT) > P_MAX_BYTES LOOP
+         L_RESULT := SUBSTR(L_RESULT, 1, LENGTH(L_RESULT) - 1);
+      END LOOP;
+
+      LOG_MSG('字段[' || L_FIELD_NAME || ']超长已按字节截断，原字节=' || L_RAW_LENB ||
+              '，上限=' || P_MAX_BYTES || '，截断后字节=' ||
+              NVL(TO_CHAR(LENGTHB(L_RESULT)), 'NULL'),
+              L_LOG_FUNC);
+      RETURN L_RESULT;
+   END NORMALIZE_VARCHAR2_FIELD;
 
    /*===============================================================
      Program Name:   GET_DATE_VALUE
@@ -2119,6 +2220,7 @@ END CUX_DOC_HEC_PCK;
      V1.1      2026-07-07   echizen_hua       ERP_USER_ID 按字符串用户编码接收
      V1.2      2026-07-08   echizen_hua       预付款支行编码回填增加去重
      V1.3      2026-07-15   liguanhua        预付款按 ATTRIBUTE3/ATTRIBUTE4 反查银行
+     V1.4      2026-07-16   echizen_hua       REMARK 去分行并按 240 字节截断
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_INVOICE_HEADER(P_JSON_DATA  IN JSON,
                                           X_HEADER_REC IN OUT CUX_CHECKS_REQUEST_H%ROWTYPE) IS
@@ -2194,7 +2296,11 @@ END CUX_DOC_HEC_PCK;
       X_HEADER_REC.DEBIT_ASSET_CODE_DESC := JSON_EXT.GET_STRING(P_JSON_DATA, 'DEBIT_ASSET_CODE_DESC');
       -- 1.3 STATUS 为业务状态字段，接收预付款发票时固定置空，不接收外部入参。
       X_HEADER_REC.STATUS                := NULL;
-      X_HEADER_REC.REMARK                := JSON_EXT.GET_STRING(P_JSON_DATA, 'REMARK');
+      -- 1.3.1 REMARK 先去分行字符，再按 CUX_CHECKS_REQUEST_H.REMARK 240 字节上限截断。
+      X_HEADER_REC.REMARK                := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'REMARK'),
+                                                                     G_REMARK_MAX_BYTES,
+                                                                     'REMARK',
+                                                                     'PARSE_PREPAY_INVOICE_HEADER');
       X_HEADER_REC.ORG_ID                := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_HEADER_REC.ATTRIBUTE_CATEGORY    := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY');
       -- ATTRIBUTE1 ~ ATTRIBUTE18：弹性域字段，按 CUX_CHECKS_REQUEST_H 表定义
@@ -2393,6 +2499,7 @@ END CUX_DOC_HEC_PCK;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
+     V1.1      2026-07-16   echizen_hua       REMARK 去分行并按 240 字节截断
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_INVOICE_LINE(P_LINE_JSON  IN JSON,
                                        P_HEADER_ID  IN NUMBER,
@@ -2425,7 +2532,11 @@ END CUX_DOC_HEC_PCK;
       X_LINE_REC.AMOUNT             := GET_NUMBER_VALUE(P_LINE_JSON, 'AMOUNT');
       X_LINE_REC.PAYMENT_AMOUNT     := GET_NUMBER_VALUE(P_LINE_JSON, 'PAYMENT_AMOUNT');
       X_LINE_REC.VENDOR_ID          := GET_NUMBER_VALUE(P_LINE_JSON, 'VENDOR_ID');
-      X_LINE_REC.REMARK             := JSON_EXT.GET_STRING(P_LINE_JSON, 'REMARK');
+      -- 1.3 REMARK 先去分行字符，再按 CUX_CHECKS_REQUEST_L.REMARK 240 字节上限截断。
+      X_LINE_REC.REMARK             := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_LINE_JSON, 'REMARK'),
+                                                                G_REMARK_MAX_BYTES,
+                                                                'LINE.REMARK',
+                                                                'PARSE_PREPAY_INVOICE_LINE');
       X_LINE_REC.ORG_ID             := GET_NUMBER_VALUE(P_LINE_JSON, 'ORG_ID');
       X_LINE_REC.ATTRIBUTE_CATEGORY := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE_CATEGORY');
       X_LINE_REC.ATTRIBUTE1         := JSON_EXT.GET_STRING(P_LINE_JSON, 'ATTRIBUTE1');
