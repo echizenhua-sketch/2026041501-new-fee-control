@@ -178,6 +178,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
    *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
    *     V1.7     2026-07-16   echizen_hua 付款确认游标按发票号+公司编码对齐，避免 ATTRIBUTE2 串票
+   *     V1.8     2026-07-16   echizen_hua PAYMENT_TIME 改为取 AC.LAST_UPDATE_DATE
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -191,6 +192,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- V1.5 2026-07-16 排除 AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE='CREDIT' 贷项通知单
       -- V1.7 2026-07-16 增加 AI.INVOICE_NUM=CPS.EXPENSE_DOC_NUM 与 CPS.ORG_ID=HOU.SHORT_CODE 防串票
+      -- V1.8 2026-07-16 PAYMENT_TIME 取 AP_CHECKS_ALL.LAST_UPDATE_DATE，不再取 CHECK_DATE
       -- V1.6 2026-07-16 贷项单在 CUX_REIMB_INVOICE_H.ATTRIBUTE3 指向的反冲发票也不回传
       -- vinsion@2026-05-22 限制每次只取前N行，控制单次推送量便于调试
       -- V1.4 2026-07-16 单次推送上限由 5 调整为 100
@@ -210,7 +212,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                            ELSE
                             '0'
                         END ORDER_TYPE,
-                        TO_CHAR(TRUNC(MAX(AC.CHECK_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
+                        -- 1.5 paymentTime 取支票表最后更新日期，不再取 CHECK_DATE
+                        TO_CHAR(TRUNC(MAX(AC.LAST_UPDATE_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
                         CASE
                            WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
                                 NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
@@ -284,7 +287,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                                'NOPREPAYMENT'
                            END
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
-                  ORDER BY MAX(AC.CHECK_DATE) DESC)
+                  ORDER BY MAX(AC.LAST_UPDATE_DATE) DESC)
           WHERE ROWNUM <= 100;
       L_JSON_BODY     CLOB;
       L_RETURN_STATUS VARCHAR2(10);

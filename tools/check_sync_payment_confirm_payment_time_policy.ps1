@@ -21,7 +21,7 @@ foreach ($relativePath in $Paths) {
   $requiredPatterns = @(
     "SYNC_PAYMENT_CONFIRM",
     "PAYMENT_TIME",
-    "TRUNC\(MAX\(AC\.CHECK_DATE\)\)",
+    "TRUNC\(MAX\(AC\.LAST_UPDATE_DATE\)\)",
     "23:59:59"
   )
 
