@@ -32,6 +32,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
    *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
    *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
+   *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -175,6 +176,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
    *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
    *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
+   *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -187,6 +189,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- V1.5 2026-07-16 排除 AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE='CREDIT' 贷项通知单
+      -- V1.6 2026-07-16 贷项单在 CUX_REIMB_INVOICE_H.ATTRIBUTE3 指向的反冲发票也不回传
       -- vinsion@2026-05-22 限制每次只取前N行，控制单次推送量便于调试
       -- V1.4 2026-07-16 单次推送上限由 5 调整为 100
       CURSOR CUR_PAYMENT_CONFIRM IS
@@ -228,6 +231,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                     AND AIP.CHECK_ID = AC.CHECK_ID
                     -- 1.1 CREDIT 贷项通知单不回传费控
                     AND NVL(AI.INVOICE_TYPE_LOOKUP_CODE, '#') <> 'CREDIT'
+                    -- 1.2 贷项发票(REIMB.ATTRIBUTE3=反冲发票号)及其反冲发票都不回传费控
+                    AND NOT EXISTS
+                  (SELECT 1
+                           FROM CUX_REIMB_INVOICE_H RH
+                          WHERE RH.SOURCE = G_DOC_SOURCE
+                            AND NVL(RH.ATTRIBUTE3, '#') <> '#'
+                            AND (RH.INVOICE_NUM = AI.INVOICE_NUM OR
+                                RH.INVOICE_NUM =
+                                NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) OR
+                                RH.ATTRIBUTE3 = AI.INVOICE_NUM OR
+                                RH.ATTRIBUTE3 =
+                                NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM)))
                     AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
                     AND AI.ORG_ID = HOU.ORGANIZATION_ID
                     AND AC.CREATED_BY = FU.USER_ID
