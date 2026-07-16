@@ -144,7 +144,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误(ORA)
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------

@@ -23,11 +23,12 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误(ORA)
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
+   *     V1.2     2026-07-16   echizen_hua 业务失败回写警告RETCODE=1，仅ORA异常RETCODE=2
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -170,12 +171,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误(ORA)
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
+   *     V1.2     2026-07-16   echizen_hua 业务isSuccess失败汇总为RETCODE=1警告；仅ORA异常为RETCODE=2
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -278,6 +280,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       L_ERROR_MESSAGE VARCHAR2(4000);
       L_RESULT_STATUS VARCHAR2(30);
       L_UPDATE_COUNT  NUMBER := 0;
+      -- 1.1 业务明细成功/失败计数：用于把 isSuccess=false 汇总为并发警告 RETCODE=1
+      L_SUCCESS_BIZ_CNT NUMBER := 0;
+      L_FAIL_BIZ_CNT    NUMBER := 0;
+      -- 1.2 解析返回 JSON 时若发生 ORA 异常，标记为 RETCODE=2
+      L_PARSE_ORA_FLAG  VARCHAR2(1) := 'N';
+      L_PARSE_ORA_MSG   VARCHAR2(4000);
    BEGIN
       -- 2. 初始化返回值
       ERRBUF  := NULL;
@@ -400,11 +408,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                L_IS_SUCCESS   := NVL(L_DATA_ITEM.GET('isSuccess').TO_CHAR, 'false');
                L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
 
-               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR
+               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR，并累计业务结果
                IF L_IS_SUCCESS = 'true' THEN
-                  L_RESULT_STATUS := 'SUCCESS';
+                  L_RESULT_STATUS    := 'SUCCESS';
+                  L_SUCCESS_BIZ_CNT  := L_SUCCESS_BIZ_CNT + 1;
                ELSE
-                  L_RESULT_STATUS := 'ERROR';
+                  L_RESULT_STATUS    := 'ERROR';
+                  L_FAIL_BIZ_CNT     := L_FAIL_BIZ_CNT + 1;
                END IF;
 
                -- 6.1.2 按 businessCode 关联 CUX_PAYMENT_SCHEDULES 回写处理结果
@@ -421,24 +431,58 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                   P_MSG => '付款确认回写，businessCode=' || L_BIZ_CODE ||
                            '，isSuccess=' || L_IS_SUCCESS ||
-                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<无>') ||
+                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<空>') ||
                            '，更新行数=' || SQL%ROWCOUNT,
                   P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
             END LOOP;
          EXCEPTION
             WHEN OTHERS THEN
+               -- 6.1.3 解析返回 JSON 发生 ORA 异常时标记，外层汇总为 RETCODE=2
+               L_PARSE_ORA_FLAG := 'Y';
+               L_PARSE_ORA_MSG  := '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                  P_MSG => '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM,
+                  P_MSG => L_PARSE_ORA_MSG,
                   P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
          END;
 
-         ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
-                    '，回写行数=' || L_UPDATE_COUNT ||
-                    '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
-         RETCODE := '0';
-         -- 6.2 推送成功时更新日志
-         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
-                        P_RETURN_DATA => ERRBUF);
+         -- 6.2 按业务明细结果汇总并发返回码：
+         --     0=全部业务成功；1=存在业务失败(含全部失败)；2=仅ORA异常
+         IF L_PARSE_ORA_FLAG = 'Y' THEN
+            ERRBUF  := L_API_NAME || ' ' || L_PARSE_ORA_MSG ||
+                       '，推送记录数=' || L_RECORD_COUNT ||
+                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
+                       '，业务失败=' || L_FAIL_BIZ_CNT ||
+                       '，回写行数=' || L_UPDATE_COUNT;
+            RETCODE := '2';
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                             P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
+                             P_RETURN_MESG   => ERRBUF);
+         ELSIF L_FAIL_BIZ_CNT > 0 THEN
+            ERRBUF  := L_API_NAME || ' 推送完成但存在业务失败，推送记录数=' || L_RECORD_COUNT ||
+                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
+                       '，业务失败=' || L_FAIL_BIZ_CNT ||
+                       '，回写行数=' || L_UPDATE_COUNT ||
+                       '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+            RETCODE := '1';
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
+                                                 P_MODULE => L_API_NAME,
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            -- 6.2.1 HTTP/中台通道成功，仅业务明细失败，接口日志仍按成功闭环并保留返回报文
+            HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                           P_RETURN_DATA => ERRBUF);
+         ELSE
+            ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
+                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
+                       '，业务失败=' || L_FAIL_BIZ_CNT ||
+                       '，回写行数=' || L_UPDATE_COUNT ||
+                       '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+            RETCODE := '0';
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                           P_RETURN_DATA => ERRBUF);
+         END IF;
       ELSE
          -- vinsion@2026-06-02 修改：推送失败时错误信息写入 ERR_MSG，STATUS 设为 E
          -- 原逻辑把错误信息写到 REQ_MSG 且没有更新 STATUS；改为通过 HANDLE_EXCEPTION
@@ -446,19 +490,26 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT ||
                     '，HTTP返回状态=' || L_RETURN_STATUS ||
                     '，错误消息=' || NVL(SUBSTR(L_RETURN_MSG, 1, 1000), '<HTTP接口未返回错误详情>');
-         RETCODE := '2';
-         -- 6.2 推送失败时更新日志
+         -- 6.3 通道失败默认警告 RETCODE=1；仅消息中含 ORA- 时按错误 RETCODE=2
+         IF INSTR(UPPER(NVL(L_RETURN_MSG, '')), 'ORA-') > 0 THEN
+            RETCODE := '2';
+         ELSE
+            RETCODE := '1';
+         END IF;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         -- 6.3.1 推送失败时更新日志
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
                           P_RETURN_MESG   => ERRBUF);
       END IF;
 
-   -- 7. 异常分支统一记录错误并回写状态，避免失败原因丢失
+   -- 7. 异常分支：仅 ORA/未捕获异常回写 RETCODE=2，与业务警告 RETCODE=1 区分
    EXCEPTION
       WHEN OTHERS THEN
          ERRBUF  := L_API_NAME || ' 异常：' || SQLCODE || '-' || SQLERRM;
          RETCODE := '2';
-         -- 7.1 异常时更新日志状态为失败
+         -- 7.1 ORA 异常时更新日志状态为失败
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
                           P_RETURN_MESG   => ERRBUF);
