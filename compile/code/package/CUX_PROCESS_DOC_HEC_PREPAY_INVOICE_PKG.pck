@@ -15,6 +15,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出预付款发票流程。
    *     V1.1     2026-07-16  echizen_hua      预付款发票已导入后批控制清空失败不阻断，对齐应付发票口径，终态仍回写 COMPLETE。
+   *     V1.2     2026-07-16  echizen_hua      AP发票导入成功即回写 COMPLETE；验证/付款计划仅后置，失败只记提示不回落状态。
    *===============================================================*/
 
 /*===============================================================
@@ -737,10 +738,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                   RAISE ERROR1_EXP;
             END;
 
-            V_RETCODE    := G_STATUS_IMPORT_SUCCESS;
-            V_ERROR_CODE := 'IMPORT_SUCCESS';
-            V_ERROR_MSG  := '预付款发票已导入 AP，继续执行验证，AP发票ID=' || V_AP_INVOICE_ID;
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
+            -- 2.1 已存在正式 AP 发票：导入成功口径即为 COMPLETE，后续验证/付款计划仅后置处理。
+            V_RETCODE    := G_STATUS_COMPLETE;
+            V_ERROR_CODE := '0';
+            V_ERROR_MSG  := '预付款发票已导入 AP，AP发票ID=' || V_AP_INVOICE_ID;
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG || '，继续执行后置验证和付款计划',
+                                                 P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => R_PREPAY_H.CHECK_REQUEST_ID,
+                                         P_RETURN_STA       => G_STATUS_COMPLETE,
+                                         P_RETURN_CODE      => V_ERROR_CODE,
+                                         P_RETURN_MES       => V_ERROR_MSG,
+                                         P_LOCK_REQUEST_ID  => P_LOCK_REQUEST_ID,
+                                         P_DO_COMMIT        => 'Y');
          ELSE
             -- 同一 OU、同一供应商下 EMS_CHECK_NUM 作为 AP 预付款发票号不允许重复。
             -- 该校验用于提前拦截重复导入，比标准接口报错更清晰。
@@ -1175,10 +1185,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                     '，BATCH_ID=' || NVL(TO_CHAR(V_AP_BATCH_ID), 'NULL') ||
                     '，ORG_ID=' || P_ORG_ID, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
+            -- 2.2 正式 AP 发票导入回查成功：中间表立即回写 COMPLETE，不等待验证和付款计划。
+            V_RETCODE    := G_STATUS_COMPLETE;
+            V_ERROR_CODE := '0';
+            V_ERROR_MSG  := '预付款发票已导入 AP，AP发票ID=' || V_AP_INVOICE_ID;
             UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => R_PREPAY_H.CHECK_REQUEST_ID,
-                                         P_RETURN_STA       => G_STATUS_IMPORT_SUCCESS,
-                                         P_RETURN_CODE      => 'IMPORT_SUCCESS',
-                                         P_RETURN_MES       => '预付款发票已导入 AP，AP发票ID=' || V_AP_INVOICE_ID,
+                                         P_RETURN_STA       => G_STATUS_COMPLETE,
+                                         P_RETURN_CODE      => V_ERROR_CODE,
+                                         P_RETURN_MES       => V_ERROR_MSG,
                                          P_LOCK_REQUEST_ID  => P_LOCK_REQUEST_ID,
                                          P_DO_COMMIT        => 'Y');
          ELSE
@@ -1213,8 +1227,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                  '，更新行数=' || SQL%ROWCOUNT, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
          -- 16. 清空批控制数量和金额，避免标准导入生成的批控制值影响后续人工维护。
-         -- 16.1 AP 发票已创建成功后，批控制清理失败只记录提示，不阻断后续 AP 验证、付款计划与 COMPLETE 回写。
-         --      口径对齐 CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG 应付发票处理。
+         -- 16.1 AP 发票已创建成功后，批控制清理失败只记录提示，不阻断后续 AP 验证与付款计划。
+         --      COMPLETE 已在导入成功时回写，后置步骤不得回落状态。
          L_BATCH_CONTROL_WARN := NULL;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.CLEAR_AP_BATCH_CONTROL(P_BATCH_NAME    => P_BATCH_NAME,
                                 P_ORG_ID        => P_ORG_ID,
@@ -1257,68 +1271,63 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                  '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
                  '，HOLDS_COUNT=' || V_HOLDS_COUNT, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
-         -- 只有标准验证无挂起且状态为 UNPAID，才将 HEC 预付款头回写 COMPLETE。
-         -- 验证失败保留已导入状态，后续普通入口会直接继续验证，不重复导入。
-         IF V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'UNPAID' THEN
-            V_RETCODE    := G_STATUS_COMPLETE;
-            V_ERROR_CODE := '0';
-            -- 17.1 终态使用库内 COMPLETE；若批控制仅提示失败，追加到 INT_MES 但不改变完成状态。
-            V_ERROR_MSG  := SUBSTRB('预付款发票处理完成，付款申请编号=' ||
-                                    R_PREPAY_H.CHECK_REQUEST_NUMBER ||
-                                    '，AP发票ID=' || V_AP_INVOICE_ID ||
-                                    CASE
-                                       WHEN L_BATCH_CONTROL_WARN IS NOT NULL THEN
-                                        '；后续处理提示：' || L_BATCH_CONTROL_WARN
-                                       ELSE
-                                        NULL
-                                    END,
-                                    1,
-                                    1000);
+         -- 17. 导入成功后状态已是 COMPLETE；验证与付款计划均为后置处理，失败只追加提示，不回落状态。
+         V_RETCODE    := G_STATUS_COMPLETE;
+         V_ERROR_CODE := '0';
+         V_ERROR_MSG  := '预付款发票已导入 AP，付款申请编号=' ||
+                         R_PREPAY_H.CHECK_REQUEST_NUMBER ||
+                         '，AP发票ID=' || V_AP_INVOICE_ID;
 
-            -- 19.1 标准预付款发票生成并验证成功后，复用应付发票后置付款计划链路创建 AP 付款计划行。
-            --      AP 发票号使用 EMS_CHECK_NUM；付款计划接口单号使用 CHECK_REQUEST_NUMBER。
-            CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.PROCESS_REIMB_PAYMENT_SCHEDULE(X_RETURN_STATUS    => X_RETURN_STATUS,
-                                           X_RETURN_MSG       => X_RETURN_MSG,
-                                           X_ERR_COUNT        => X_ERR_COUNT,
-                                           P_COMPANY_CODE     => R_PREPAY_H.SHORT_CODE,
-                                           P_ORG_ID           => P_ORG_ID,
-                                           P_INVOICE_NUM      => R_PREPAY_H.EMS_CHECK_NUM,
-                                           P_PAY_SCHEDULE_NUM => R_PREPAY_H.CHECK_REQUEST_NUMBER);
-            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS OR NVL(X_ERR_COUNT, 0) > 0 THEN
-               V_RETCODE    := G_STATUS_ERROR;
-               V_ERROR_CODE := '1044';
-               V_ERROR_MSG  := SUBSTRB('创建预付款发票付款计划失败，付款申请编号=' ||
-                                       R_PREPAY_H.CHECK_REQUEST_NUMBER ||
-                                       '，AP发票号=' || R_PREPAY_H.EMS_CHECK_NUM ||
-                                       '，错误：' || X_RETURN_MSG,
-                                       1,
-                                       1000);
-               RAISE ERROR1_EXP;
-            END IF;
-
-            UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => R_PREPAY_H.CHECK_REQUEST_ID,
-                                         P_RETURN_STA       => G_STATUS_COMPLETE,
-                                         P_RETURN_CODE      => V_ERROR_CODE,
-                                         P_RETURN_MES       => V_ERROR_MSG,
-                                         P_LOCK_REQUEST_ID  => P_LOCK_REQUEST_ID,
-                                         P_DO_COMMIT        => 'Y');
-
-            RETCODE := '0';
-            ERRBUF  := V_ERROR_MSG;
-         ELSE
-            V_RETCODE    := G_STATUS_VALIDATE_FAILED;
-            V_ERROR_CODE := 'VALIDATE_FAILED';
-            V_ERROR_MSG  := '预付款发票已生成但验证失败，AP发票ID=' || V_AP_INVOICE_ID ||
-                            '，APPROVAL_STATUS=' || V_APPROVAL_STATUS ||
-                            '，HOLDS_COUNT=' || V_HOLDS_COUNT;
-            UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => R_PREPAY_H.CHECK_REQUEST_ID,
-                                         P_RETURN_STA       => G_STATUS_VALIDATE_FAILED,
-                                         P_RETURN_CODE      => V_ERROR_CODE,
-                                         P_RETURN_MES       => V_ERROR_MSG,
-                                         P_LOCK_REQUEST_ID  => P_LOCK_REQUEST_ID,
-                                         P_DO_COMMIT        => 'Y');
-            RAISE ERROR1_EXP;
+         -- 17.1 批控制提示保留在后置信息中。
+         IF L_BATCH_CONTROL_WARN IS NOT NULL THEN
+            V_ERROR_MSG := SUBSTRB(V_ERROR_MSG || '；后续处理提示：' || L_BATCH_CONTROL_WARN, 1, 1000);
          END IF;
+
+         -- 17.2 AP 验证失败不回落 COMPLETE，仅记录提示后继续付款计划。
+         IF NOT (NVL(V_HOLDS_COUNT, 0) = 0 AND V_APPROVAL_STATUS = 'UNPAID') THEN
+            V_ERROR_MSG := SUBSTRB(V_ERROR_MSG ||
+                                   '；AP验证未通过但仍保持COMPLETE，APPROVAL_STATUS=' ||
+                                   NVL(V_APPROVAL_STATUS, '<空>') ||
+                                   '，HOLDS_COUNT=' || NVL(TO_CHAR(V_HOLDS_COUNT), '0'),
+                                   1,
+                                   1000);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG,
+                                                 P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+         END IF;
+
+         -- 17.3 后置创建/关联付款计划行；失败只记提示，不改变 COMPLETE。
+         --      AP 发票号使用 EMS_CHECK_NUM；付款计划接口单号使用 CHECK_REQUEST_NUMBER。
+         CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.PROCESS_REIMB_PAYMENT_SCHEDULE(X_RETURN_STATUS    => X_RETURN_STATUS,
+                                        X_RETURN_MSG       => X_RETURN_MSG,
+                                        X_ERR_COUNT        => X_ERR_COUNT,
+                                        P_COMPANY_CODE     => R_PREPAY_H.SHORT_CODE,
+                                        P_ORG_ID           => P_ORG_ID,
+                                        P_INVOICE_NUM      => R_PREPAY_H.EMS_CHECK_NUM,
+                                        P_PAY_SCHEDULE_NUM => R_PREPAY_H.CHECK_REQUEST_NUMBER);
+         IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS OR NVL(X_ERR_COUNT, 0) > 0 THEN
+            V_ERROR_MSG := SUBSTRB(V_ERROR_MSG ||
+                                   '；付款计划后置处理失败：' ||
+                                   NVL(X_RETURN_MSG, '未知错误'),
+                                   1,
+                                   1000);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG,
+                                                 P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+         END IF;
+
+         -- 17.4 最终仍回写 COMPLETE，确保导入成功口径不被后置步骤覆盖。
+         UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => R_PREPAY_H.CHECK_REQUEST_ID,
+                                      P_RETURN_STA       => G_STATUS_COMPLETE,
+                                      P_RETURN_CODE      => V_ERROR_CODE,
+                                      P_RETURN_MES       => V_ERROR_MSG,
+                                      P_LOCK_REQUEST_ID  => P_LOCK_REQUEST_ID,
+                                      P_DO_COMMIT        => 'Y');
+
+         RETCODE := '0';
+         ERRBUF  := V_ERROR_MSG;
       END LOOP;
    EXCEPTION
       WHEN ERROR1_EXP THEN
@@ -1326,14 +1335,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
          ROLLBACK;
          RETCODE := '2';
          ERRBUF  := V_ERROR_MSG;
-         -- 已导入后的验证失败不回落 ERROR，保留阶段状态便于下次继续验证。
+         -- 已导入正式 AP 发票后，异常也不回落 ERROR/VALIDATE_FAILED，保持 COMPLETE。
          UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => P_CHECK_REQUEST_ID,
                                       P_RETURN_STA       => CASE
-                                                               WHEN V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
-                                                                G_STATUS_VALIDATE_FAILED
-                                                               WHEN V_RETCODE = G_STATUS_IMPORT_SUCCESS OR
-                                                                    V_AP_INVOICE_ID IS NOT NULL THEN
-                                                                G_STATUS_IMPORT_SUCCESS
+                                                               WHEN V_AP_INVOICE_ID IS NOT NULL OR
+                                                                    V_RETCODE = G_STATUS_COMPLETE OR
+                                                                    V_RETCODE = G_STATUS_IMPORT_SUCCESS THEN
+                                                                G_STATUS_COMPLETE
                                                                ELSE
                                                                 G_STATUS_ERROR
                                                             END,
@@ -1355,11 +1363,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
          ERRBUF       := V_ERROR_MSG;
          UPDATE_PREPAY_INVOICE_STATUS(P_CHECK_REQUEST_ID => P_CHECK_REQUEST_ID,
                                       P_RETURN_STA       => CASE
-                                                               WHEN V_RETCODE = G_STATUS_VALIDATE_FAILED THEN
-                                                                G_STATUS_VALIDATE_FAILED
-                                                               WHEN V_RETCODE = G_STATUS_IMPORT_SUCCESS OR
-                                                                    V_AP_INVOICE_ID IS NOT NULL THEN
-                                                                G_STATUS_IMPORT_SUCCESS
+                                                               WHEN V_AP_INVOICE_ID IS NOT NULL OR
+                                                                    V_RETCODE = G_STATUS_COMPLETE OR
+                                                                    V_RETCODE = G_STATUS_IMPORT_SUCCESS THEN
+                                                                G_STATUS_COMPLETE
                                                                ELSE
                                                                 G_STATUS_ERROR
                                                             END,
