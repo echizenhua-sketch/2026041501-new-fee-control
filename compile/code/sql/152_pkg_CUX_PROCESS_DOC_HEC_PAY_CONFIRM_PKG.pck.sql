@@ -23,20 +23,23 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误(ORA)
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
+   *     V1.2     2026-07-16   echizen_hua 业务失败回写警告RETCODE=1，仅ORA异常RETCODE=2
+   *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
+   *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
+   *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
+   *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
                                   P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL);
-
 END CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG;
 /
-
 CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
@@ -47,7 +50,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *    Date        :   2026-07-15
    *    Purpose     :   HEC 付款确认业务流实现。
    *===============================================================*/
-
    G_PKG_NAME   CONSTANT VARCHAR2(50) := 'CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG';
    G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    -- 1. 付款计划来源隔离口径继续使用 N_HEC，与 UTIL/处理包保持一致。
@@ -67,7 +69,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
      Description :
                    参考 CUX_DOC_HEC_PCK.INIT_LOG_REC 实现，
                    统一初始化日志记录并插入 CUX_ERP_2_HEC_LOG 表。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -95,7 +96,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                                           P_OPERATE_CODE      => 'INSERT');
    END INIT_LOG_REC;
 
-
    /*===============================================================
      Program Name:   HANDLE_SUCCESS
      Author      :   vinsion
@@ -107,7 +107,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
      Return      :   无
      Description :
                    统一回写成功日志，更新 CUX_ERP_2_HEC_LOG 表状态为成功。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -127,7 +126,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                                           P_OPERATE_CODE      => 'UPDATE');
    END HANDLE_SUCCESS;
 
-
    /*===============================================================
      Program Name:   HANDLE_EXCEPTION
      Author      :   vinsion
@@ -140,7 +138,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
      Return      :   无
      Description :
                    统一处理异常日志，更新 CUX_ERP_2_HEC_LOG 表状态和错误信息。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -162,7 +159,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                                           P_OPERATE_CODE      => 'UPDATE');
    END HANDLE_EXCEPTION;
 
-
    /*===============================================================
    *    Program Name:   SYNC_PAYMENT_CONFIRM
    *    Author      :   vinsion
@@ -170,12 +166,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误(ORA)
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
+   *     V1.2     2026-07-16   echizen_hua 业务isSuccess失败汇总为RETCODE=1警告；仅ORA异常为RETCODE=2
+   *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
+   *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
+   *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
+   *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
+   *     V1.7     2026-07-16   echizen_hua 付款确认游标按发票号+公司编码对齐，避免 ATTRIBUTE2 串票
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -187,7 +189,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       L_HTTP_CLIENT_ID    VARCHAR2(240);
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
-      -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
+      -- V1.5 2026-07-16 排除 AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE='CREDIT' 贷项通知单
+      -- V1.7 2026-07-16 增加 AI.INVOICE_NUM=CPS.EXPENSE_DOC_NUM 与 CPS.ORG_ID=HOU.SHORT_CODE 防串票
+      -- V1.6 2026-07-16 贷项单在 CUX_REIMB_INVOICE_H.ATTRIBUTE3 指向的反冲发票也不回传
+      -- vinsion@2026-05-22 限制每次只取前N行，控制单次推送量便于调试
+      -- V1.4 2026-07-16 单次推送上限由 5 调整为 100
       CURSOR CUR_PAYMENT_CONFIRM IS
          SELECT BUSINESS_CODE,
                 EMPLOYEE_ID,
@@ -225,6 +231,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                     AND AI.INVOICE_ID = AIP.INVOICE_ID
                     AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
                     AND AIP.CHECK_ID = AC.CHECK_ID
+                    -- 1.1 CREDIT 贷项通知单不回传费控
+                    AND NVL(AI.INVOICE_TYPE_LOOKUP_CODE, '#') <> 'CREDIT'
+                    -- 1.2 贷项发票(REIMB.ATTRIBUTE3=反冲发票号)及其反冲发票都不回传费控
+                    AND NOT EXISTS
+                  (SELECT 1
+                           FROM CUX_REIMB_INVOICE_H RH
+                          WHERE RH.SOURCE = G_DOC_SOURCE
+                            AND NVL(RH.ATTRIBUTE3, '#') <> '#'
+                            AND (RH.INVOICE_NUM = AI.INVOICE_NUM OR
+                                RH.INVOICE_NUM =
+                                NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) OR
+                                RH.ATTRIBUTE3 = AI.INVOICE_NUM OR
+                                RH.ATTRIBUTE3 =
+                                NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM)))
                     AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
                     AND AI.ORG_ID = HOU.ORGANIZATION_ID
                     AND AC.CREATED_BY = FU.USER_ID
@@ -233,6 +253,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                         PF.EFFECTIVE_END_DATE(+)
                     AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
                     AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                    -- 1.3 发票号对齐：标准 AP 发票号必须等于付款计划接口 EXPENSE_DOC_NUM，避免 ATTRIBUTE2 历史串号带出他票。
+                    AND AI.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
+                    -- 1.4 组织/公司对齐：CUX_PAYMENT_SCHEDULES.ORG_ID 存公司编码(SHORT_CODE)，经 HOU 与 AI.ORG_ID 对齐。
+                    AND CPS.ORG_ID = HOU.SHORT_CODE
                     AND EXISTS
                   (SELECT 1
                            FROM CUX_PAYMENT_SCHEDULES CPS2
@@ -261,8 +285,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                            END
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
                   ORDER BY MAX(AC.CHECK_DATE) DESC)
-          WHERE ROWNUM <= 5;
-
+          WHERE ROWNUM <= 100;
       L_JSON_BODY     CLOB;
       L_RETURN_STATUS VARCHAR2(10);
       L_RETURN_MSG    VARCHAR2(32767);
@@ -278,6 +301,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       L_ERROR_MESSAGE VARCHAR2(4000);
       L_RESULT_STATUS VARCHAR2(30);
       L_UPDATE_COUNT  NUMBER := 0;
+      -- 1.1 业务明细成功/失败计数：用于把 isSuccess=false 汇总为并发警告 RETCODE=1
+      L_SUCCESS_BIZ_CNT NUMBER := 0;
+      L_FAIL_BIZ_CNT    NUMBER := 0;
+      -- 1.2 解析返回 JSON 时若发生 ORA 异常，标记为 RETCODE=2
+      L_PARSE_ORA_FLAG  VARCHAR2(1) := 'N';
+      L_PARSE_ORA_MSG   VARCHAR2(4000);
    BEGIN
       -- 2. 初始化返回值
       ERRBUF  := NULL;
@@ -285,7 +314,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
 
       -- 3. 拼接JSON数组请求体
       L_JSON_BODY := '[';
-
       FOR REC IN CUR_PAYMENT_CONFIRM LOOP
          L_RECORD_COUNT := L_RECORD_COUNT + 1;
 
@@ -297,7 +325,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          -- 3.2 拼接单条JSON对象，字段值中的双引号需转义避免破坏JSON结构
          L_JSON_BODY := L_JSON_BODY || '{' || '"businessCode":"' ||
                         REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-                        '"comment":"",' || '"corporateFlag":true,' ||
+                        -- 3.2.1 corporateFlag 默认空值 null，不再固定 true
+                        '"comment":"",' || '"corporateFlag":null,' ||
                         '"createPaymentJournal":true,' || '"documentCompanyCode":"' ||
                         REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
                         '"employeeID":"' ||
@@ -307,7 +336,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                         NVL(REC.PAYMENT_TIME, '') || ' 23:59:59"' || ',' || '"docType":"' ||
                         REPLACE(NVL(REC.DOC_TYPE, ''), CHR(34), CHR(92) || CHR(34))  || '"}';
       END LOOP;
-
       L_JSON_BODY := L_JSON_BODY || ']';
 
       -- 3.3 vinsion@2026-06-02 修改：拼接完请求参数后再新增日志，同时将请求参数写入 REQ_MSG
@@ -350,12 +378,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          AND FLV.ENABLED_FLAG = 'Y'
          AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FLV.START_DATE_ACTIVE), TRUNC(SYSDATE))
                                 AND NVL(TRUNC(FLV.END_DATE_ACTIVE), TRUNC(SYSDATE));
-
       IF L_HTTP_BASE_URL IS NULL OR L_HTTP_CLIENT_ID IS NULL THEN
          RAISE_APPLICATION_ERROR(-20001,
                                  '付款确认接口快码 CUX_ERP_2_HEC_HTTP 缺少 url 或 clientid 配置');
       END IF;
-
       L_HTTP_URL := L_HTTP_BASE_URL || 'clientId=' || L_HTTP_CLIENT_ID;
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款确认接口地址已从快码 CUX_ERP_2_HEC_HTTP 获取',
                                            P_MODULE => L_API_NAME,
@@ -365,7 +391,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
       -- 5.1 设置 HTTP 传输超时 60 秒，避免网络不通时无限挂起导致日志无法闭环
       UTL_HTTP.SET_TRANSFER_TIMEOUT(60);
-
       BEGIN
          CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
                                            P_JSON_PARAMS   => L_JSON_BODY,
@@ -391,7 +416,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          BEGIN
             L_RESP_JSON := JSON(L_RETURN_MSG);
             L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
-
             FOR I IN 1 .. L_DATA_LIST.COUNT LOOP
                -- vinsion@2026-06-02 修正：PLJSON_LIST.GET 返回 PLJSON_VALUE，需用 JSON() 构造器转为对象
                L_DATA_ITEM    := JSON(L_DATA_LIST.GET(I));
@@ -400,11 +424,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                L_IS_SUCCESS   := NVL(L_DATA_ITEM.GET('isSuccess').TO_CHAR, 'false');
                L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
 
-               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR
+               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR，并累计业务结果
                IF L_IS_SUCCESS = 'true' THEN
-                  L_RESULT_STATUS := 'SUCCESS';
+                  L_RESULT_STATUS    := 'SUCCESS';
+                  L_SUCCESS_BIZ_CNT  := L_SUCCESS_BIZ_CNT + 1;
                ELSE
-                  L_RESULT_STATUS := 'ERROR';
+                  L_RESULT_STATUS    := 'ERROR';
+                  L_FAIL_BIZ_CNT     := L_FAIL_BIZ_CNT + 1;
                END IF;
 
                -- 6.1.2 按 businessCode 关联 CUX_PAYMENT_SCHEDULES 回写处理结果
@@ -415,30 +441,62 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                 WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
                   AND CPS.SOURCE_CODE = G_DOC_SOURCE
                   AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
-
                L_UPDATE_COUNT := L_UPDATE_COUNT + SQL%ROWCOUNT;
-
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                   P_MSG => '付款确认回写，businessCode=' || L_BIZ_CODE ||
                            '，isSuccess=' || L_IS_SUCCESS ||
-                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<无>') ||
+                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<空>') ||
                            '，更新行数=' || SQL%ROWCOUNT,
                   P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
             END LOOP;
          EXCEPTION
             WHEN OTHERS THEN
+               -- 6.1.3 解析返回 JSON 发生 ORA 异常时标记，外层汇总为 RETCODE=2
+               L_PARSE_ORA_FLAG := 'Y';
+               L_PARSE_ORA_MSG  := '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                  P_MSG => '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM,
+                  P_MSG => L_PARSE_ORA_MSG,
                   P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
          END;
 
-         ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
-                    '，回写行数=' || L_UPDATE_COUNT ||
-                    '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
-         RETCODE := '0';
-         -- 6.2 推送成功时更新日志
-         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
-                        P_RETURN_DATA => ERRBUF);
+         -- 6.2 按业务明细结果汇总并发返回码：
+         --     0=全部业务成功；1=存在业务失败(含全部失败)；2=仅ORA异常
+         IF L_PARSE_ORA_FLAG = 'Y' THEN
+            ERRBUF  := L_API_NAME || ' ' || L_PARSE_ORA_MSG ||
+                       '，推送记录数=' || L_RECORD_COUNT ||
+                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
+                       '，业务失败=' || L_FAIL_BIZ_CNT ||
+                       '，回写行数=' || L_UPDATE_COUNT;
+            RETCODE := '2';
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                             P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
+                             P_RETURN_MESG   => ERRBUF);
+         ELSIF L_FAIL_BIZ_CNT > 0 THEN
+            ERRBUF  := L_API_NAME || ' 推送完成但存在业务失败，推送记录数=' || L_RECORD_COUNT ||
+                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
+                       '，业务失败=' || L_FAIL_BIZ_CNT ||
+                       '，回写行数=' || L_UPDATE_COUNT ||
+                       '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+            RETCODE := '1';
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
+                                                 P_MODULE => L_API_NAME,
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            -- 6.2.1 HTTP/中台通道成功，仅业务明细失败，接口日志仍按成功闭环并保留返回报文
+            HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                           P_RETURN_DATA => ERRBUF);
+         ELSE
+            ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
+                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
+                       '，业务失败=' || L_FAIL_BIZ_CNT ||
+                       '，回写行数=' || L_UPDATE_COUNT ||
+                       '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
+            RETCODE := '0';
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+            HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                           P_RETURN_DATA => ERRBUF);
+         END IF;
       ELSE
          -- vinsion@2026-06-02 修改：推送失败时错误信息写入 ERR_MSG，STATUS 设为 E
          -- 原逻辑把错误信息写到 REQ_MSG 且没有更新 STATUS；改为通过 HANDLE_EXCEPTION
@@ -446,24 +504,29 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT ||
                     '，HTTP返回状态=' || L_RETURN_STATUS ||
                     '，错误消息=' || NVL(SUBSTR(L_RETURN_MSG, 1, 1000), '<HTTP接口未返回错误详情>');
-         RETCODE := '2';
-         -- 6.2 推送失败时更新日志
+         -- 6.3 通道失败默认警告 RETCODE=1；仅消息中含 ORA- 时按错误 RETCODE=2
+         IF INSTR(UPPER(NVL(L_RETURN_MSG, '')), 'ORA-') > 0 THEN
+            RETCODE := '2';
+         ELSE
+            RETCODE := '1';
+         END IF;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         -- 6.3.1 推送失败时更新日志
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
                           P_RETURN_MESG   => ERRBUF);
       END IF;
 
-   -- 7. 异常分支统一记录错误并回写状态，避免失败原因丢失
+   -- 7. 异常分支：仅 ORA/未捕获异常回写 RETCODE=2，与业务警告 RETCODE=1 区分
    EXCEPTION
       WHEN OTHERS THEN
          ERRBUF  := L_API_NAME || ' 异常：' || SQLCODE || '-' || SQLERRM;
          RETCODE := '2';
-         -- 7.1 异常时更新日志状态为失败
+         -- 7.1 ORA 异常时更新日志状态为失败
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
                           P_RETURN_MESG   => ERRBUF);
    END SYNC_PAYMENT_CONFIRM;
-
-
 END CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG;
 /

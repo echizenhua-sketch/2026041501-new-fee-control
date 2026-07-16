@@ -177,6 +177,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
    *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
    *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
+   *     V1.7     2026-07-16   echizen_hua 付款确认游标按发票号+公司编码对齐，避免 ATTRIBUTE2 串票
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -189,6 +190,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
       -- V1.5 2026-07-16 排除 AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE='CREDIT' 贷项通知单
+      -- V1.7 2026-07-16 增加 AI.INVOICE_NUM=CPS.EXPENSE_DOC_NUM 与 CPS.ORG_ID=HOU.SHORT_CODE 防串票
       -- V1.6 2026-07-16 贷项单在 CUX_REIMB_INVOICE_H.ATTRIBUTE3 指向的反冲发票也不回传
       -- vinsion@2026-05-22 限制每次只取前N行，控制单次推送量便于调试
       -- V1.4 2026-07-16 单次推送上限由 5 调整为 100
@@ -251,6 +253,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                         PF.EFFECTIVE_END_DATE(+)
                     AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
                     AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                    -- 1.3 发票号对齐：标准 AP 发票号必须等于付款计划接口 EXPENSE_DOC_NUM，避免 ATTRIBUTE2 历史串号带出他票。
+                    AND AI.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
+                    -- 1.4 组织/公司对齐：CUX_PAYMENT_SCHEDULES.ORG_ID 存公司编码(SHORT_CODE)，经 HOU 与 AI.ORG_ID 对齐。
+                    AND CPS.ORG_ID = HOU.SHORT_CODE
                     AND EXISTS
                   (SELECT 1
                            FROM CUX_PAYMENT_SCHEDULES CPS2
