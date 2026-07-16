@@ -14,6 +14,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出应付发票流程。
+   *     V1.1     2026-07-16  echizen_hua      自动核销 FREEZE/RELEASE 传入统一 LOCK_REQUEST_ID
    *===============================================================*/
 
 /*===============================================================
@@ -2196,12 +2197,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          -- V1.1 2026-05-07 echizen_hua: 自动核销也统一使用 OBJECT_VERSION_NUMBER/REQUEST_ID 锁单，
          -- 避免应付发票请求与独立预付款核销请求并发时重复处理同一核销关系。
          -- 18.1 应付发票重跑时允许重新锁定 ERROR/UNPROCESS/VALIDATE_FAILED/FAILED 等可重试核销关系。
+         -- V1.1 2026-07-16 echizen_hua: FREEZE/PROCESS_ONE/RELEASE 统一传入应付包锁请求号，
+         -- 避免核销包首次加载时 CONC_REQUEST_ID 已漂移导致只锁定不处理。
          CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS => L_PREPAY_LOCK_STATUS,
                                   X_MSG_DATA      => L_PREPAY_LOCK_MSG,
                                   X_LOCK_COUNT    => L_PREPAY_LOCK_COUNT,
                                   P_COMPANY_CODE  => R_INVOICES_H.SHORT_CODE,
                                   P_APPLY_NUM     => V_INVOICE_NUMBER,
-                                  P_ONLY_NEW      => 'N');
+                                  P_ONLY_NEW      => 'N',
+                                  P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
 
          IF L_PREPAY_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
             APPEND_POST_PROCESS_MSG('发票核销锁定失败，请到ERP系统手工提交核销请求.发票编码：' ||
@@ -2219,11 +2223,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                         P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
 
                CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                         P_RELEASE_MSG  => '应付发票自动核销结束，释放本请求锁定');
+                                         P_RELEASE_MSG  => '应付发票自动核销结束，释放本请求锁定',
+                                         P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
             EXCEPTION
                WHEN OTHERS THEN
                   CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                            P_RELEASE_MSG  => '应付发票自动核销异常，释放本请求锁定');
+                                            P_RELEASE_MSG  => '应付发票自动核销异常，释放本请求锁定',
+                                            P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
                   L_PREPAY_RETCODE := '2';
                   L_PREPAY_ERRBUF  := '应付发票自动核销异常：' || SQLCODE || SQLERRM;
             END;

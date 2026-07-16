@@ -14,6 +14,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出预付款核销流程。
+   *     V1.1     2026-07-16  echizen_hua      支持外部传入 LOCK_REQUEST_ID，修复应付自动核销锁号不一致
    *===============================================================*/
 
 /*===============================================================
@@ -30,6 +31,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-07   echizen_hua     参考 CUX_EMS_AP_INTERFACE_PKG.PREPAY_APPLY_MAIN 迁移
+   *     V1.1     2026-07-16   echizen_hua     FREEZE/RELEASE 支持 P_LOCK_REQUEST_ID
    *     V2.0     2026-07-15   liguanhua       阶段二：迁移到独立包
      ===============================================================*/
    PROCEDURE PROCESS_PREPAY_APPLY(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -44,10 +46,12 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                                       X_LOCK_COUNT    OUT NOCOPY NUMBER,
                                       P_COMPANY_CODE  IN NUMBER,
                                       P_APPLY_NUM     IN VARCHAR2,
-                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
+                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N',
+                                      P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
 
    PROCEDURE RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2);
+                                       P_RELEASE_MSG  IN VARCHAR2,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
 
    PROCEDURE UPDATE_PREPAY_APPLY_STATUS(P_INTERFACE_ID IN NUMBER,
                                         P_RETURN_STA  IN VARCHAR2,
@@ -113,9 +117,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                                       X_LOCK_COUNT    OUT NOCOPY NUMBER,
                                       P_COMPANY_CODE  IN NUMBER,
                                       P_APPLY_NUM     IN VARCHAR2,
-                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N') IS
+                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N',
+                                      P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
       L_API_NAME        CONSTANT VARCHAR2(30) := 'FREEZE_PREPAY_APPLY_DATA';
-      L_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+      -- V1.1 2026-07-16 echizen_hua: 允许调用方传入锁请求号，避免跨包首次加载时 CONC_REQUEST_ID 漂移
+      L_LOCK_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PREPAY_APPLY_LOCK_REQUEST_ID);
       L_ROWID_TBL       DBMS_SQL.VARCHAR2_TABLE;
       L_LOCK_ARRAY_SIZE NUMBER := 200;
       L_LOCK_LOOP_BOOL  BOOLEAN;
@@ -212,8 +218,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
    END FREEZE_PREPAY_APPLY_DATA;
 
    PROCEDURE RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2) IS
-      L_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+                                       P_RELEASE_MSG  IN VARCHAR2,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+      -- V1.1 2026-07-16 echizen_hua: 与 FREEZE/PROCESS_ONE 共用同一锁请求号
+      L_LOCK_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PREPAY_APPLY_LOCK_REQUEST_ID);
       PRAGMA AUTONOMOUS_TRANSACTION;
    -- RELEASE_PREPAY_APPLY_LOCK 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -426,6 +434,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
       L_APPROVAL_STATUS       VARCHAR2(50);
       L_FUNDS_RETURN_CODE     VARCHAR2(50);
       L_APPLY_ERROR_CNT       NUMBER := 0;
+      L_HIT_CNT               NUMBER := 0;
       ERROR1_EXP EXCEPTION;
 
       -- 主游标读取当前标准发票号下的核销关系；带锁调用时只处理本请求 REQUEST_ID 锁定的数据。
@@ -477,6 +486,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
 
       FOR R_INVOICE IN INVOICE_SELECT LOOP
          -- PROCESS_ONE_PREPAY_APPLY 进入主处理逻辑，初始化返回值后按业务步骤执行。
+         L_HIT_CNT := L_HIT_CNT + 1;
          BEGIN
             L_VENDOR_ID      := R_INVOICE.VENDOR_ID;
             L_VENDOR_SITE_ID := R_INVOICE.VENDOR_SITE_ID;
@@ -806,8 +816,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
          END;
       END LOOP;
 
-      -- 7. 同一 APPLY_NUM 下可能包含多条核销关系；只要任一关系失败，整张标准发票返回错误。
-      IF L_APPLY_ERROR_CNT > 0 THEN
+      -- 7. 带锁调用但未命中任何核销关系时显式返回错误，避免静默成功后仅释放锁。
+      -- V1.1 2026-07-16 echizen_hua: 应付自动核销锁号不一致时曾出现锁定后 0 行处理。
+      IF P_LOCK_REQUEST_ID IS NOT NULL AND L_HIT_CNT = 0 THEN
+         RETCODE := '2';
+         ERRBUF  := '带锁核销未命中任何核销关系，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+                    '，LOCK_REQUEST_ID=' || TO_CHAR(P_LOCK_REQUEST_ID) ||
+                    '，请检查 FREEZE/PROCESS_ONE 是否共用同一锁请求号';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_ONE_PREPAY_APPLY', P_PACKAGE_NAME => G_PKG_NAME);
+      -- 8. 同一 APPLY_NUM 下可能包含多条核销关系；只要任一关系失败，整张标准发票返回错误。
+      ELSIF L_APPLY_ERROR_CNT > 0 THEN
          RETCODE := '2';
       ELSE
          RETCODE := '0';
@@ -915,13 +934,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                                X_MSG_DATA      => L_LOCK_MSG,
                                X_LOCK_COUNT    => L_LOCK_COUNT,
                                P_COMPANY_CODE  => L_COMPANY_CODE,
-                               P_APPLY_NUM     => P_APPLY_NUM);
+                               P_APPLY_NUM     => P_APPLY_NUM,
+                               P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
 
       IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
          RETCODE := '2';
          ERRBUF  := L_LOCK_MSG;
          RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                   P_RELEASE_MSG  => '预付款核销锁定失败，释放本请求锁定');
+                                   P_RELEASE_MSG  => '预付款核销锁定失败，释放本请求锁定',
+                                   P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
          RETURN;
       END IF;
@@ -1024,7 +1045,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
 
       -- 5. 正常出口释放本请求剩余锁定。已 COMPLETE/ERROR 的业务结果不被释放方法覆盖。
       RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                P_RELEASE_MSG  => 'HEC 预付款核销流程结束，释放本请求锁定');
+                                P_RELEASE_MSG  => 'HEC 预付款核销流程结束，释放本请求锁定',
+                                P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
 
       -- 6. 汇总请求结果：全部成功返回 0，部分失败返回 1，全部失败或流程级异常返回 2。
       IF L_ERROR_CNT > 0 AND L_ERROR_CNT < L_TOTAL_CNT THEN
@@ -1055,7 +1077,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
          -- 7. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
          BEGIN
             RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                      P_RELEASE_MSG  => 'HEC 预付款核销异常退出，释放本请求锁定');
+                                      P_RELEASE_MSG  => 'HEC 预付款核销异常退出，释放本请求锁定',
+                                      P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
          EXCEPTION
             WHEN OTHERS THEN
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '异常出口释放预付款核销锁失败：' || SQLCODE || SQLERRM, P_MODULE => 'PROCESS_PREPAY_APPLY', P_PACKAGE_NAME => G_PKG_NAME);
