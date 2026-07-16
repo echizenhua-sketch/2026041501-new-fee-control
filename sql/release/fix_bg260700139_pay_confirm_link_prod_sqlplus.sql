@@ -1,0 +1,418 @@
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+SET TIMING ON;
+SET LINESIZE 260;
+SET PAGESIZE 200;
+SET VERIFY OFF;
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK;
+
+PROMPT ============================================================
+PROMPT Fix PROD pay-confirm link for BG260700139
+PROMPT Scope:
+PROMPT   1) AP_PAYMENT_SCHEDULES_ALL.ATTRIBUTE2 = CUX_PAYMENT_SCHEDULES.SOURCE_ID
+PROMPT   2) CUX_PAYMENT_SCHEDULES.INT_STATUS NEW -> COMPLETED
+PROMPT Safe guards:
+PROMPT   - only INVOICE_ID=2398690 / PAYMENT_NUM=1 / ATTRIBUTE2 IS NULL
+PROMPT   - only SOURCE_ID=30438 / EXPENSE_DOC_NUM=BG260700139 / SOURCE_CODE=N_HEC / INT_STATUS=NEW
+PROMPT   - require paid NEGOTIABLE check and amount match
+PROMPT ============================================================
+
+COLUMN TARGET_INFO FORMAT A100;
+COLUMN K FORMAT A40;
+COLUMN V FORMAT A120;
+
+PROMPT ============================================================
+PROMPT 0. Target database
+PROMPT ============================================================
+
+SELECT 'GLOBAL=' || GLOBAL_NAME TARGET_INFO
+  FROM GLOBAL_NAME@TO_EBS_PROD_APPS;
+
+DECLARE
+   L_GLOBAL_NAME VARCHAR2(4000);
+   L_DB_NAME     VARCHAR2(100);
+BEGIN
+   -- 1. 目标闸门：只允许修复 PROD
+   SELECT GLOBAL_NAME
+     INTO L_GLOBAL_NAME
+     FROM GLOBAL_NAME@TO_EBS_PROD_APPS;
+
+   SELECT NAME
+     INTO L_DB_NAME
+     FROM V$DATABASE@TO_EBS_PROD_APPS;
+
+   IF L_GLOBAL_NAME <> 'PROD.AULDEY.COM' OR L_DB_NAME <> 'PRODCDB' THEN
+      RAISE_APPLICATION_ERROR(-20001,
+                              'Target is not PROD.AULDEY.COM/PRODCDB: ' ||
+                              L_GLOBAL_NAME || '/' || L_DB_NAME);
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('TARGET_OK=' || L_GLOBAL_NAME || '/' || L_DB_NAME);
+END;
+/
+
+PROMPT ============================================================
+PROMPT 1. Before fix snapshot
+PROMPT ============================================================
+
+SELECT 'CPS.SOURCE_ID' K, CPS.SOURCE_ID V
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.EXPENSE_DOC_NUM', CPS.EXPENSE_DOC_NUM
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.SOURCE_CODE', CPS.SOURCE_CODE
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.INT_STATUS', CPS.INT_STATUS
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.PAYMENT_RESULT_STATUS', NVL(CPS.PAYMENT_RESULT_STATUS, '<NULL>')
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.CURRENT_PAY_AMOUNT', NVL(TO_CHAR(CPS.CURRENT_PAY_AMOUNT), '<NULL>')
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.PAYMENT_AMOUNT', NVL(TO_CHAR(CPS.PAYMENT_AMOUNT), '<NULL>')
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'AI.INVOICE_ID', TO_CHAR(AI.INVOICE_ID)
+  FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+ WHERE AI.INVOICE_ID = 2398690
+UNION ALL
+SELECT 'AI.INVOICE_NUM', AI.INVOICE_NUM
+  FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+ WHERE AI.INVOICE_ID = 2398690
+UNION ALL
+SELECT 'APS.ATTRIBUTE2', NVL(APS.ATTRIBUTE2, '<NULL>')
+  FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+ WHERE APS.INVOICE_ID = 2398690
+   AND APS.PAYMENT_NUM = 1
+UNION ALL
+SELECT 'APS.GROSS_AMOUNT', TO_CHAR(APS.GROSS_AMOUNT)
+  FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+ WHERE APS.INVOICE_ID = 2398690
+   AND APS.PAYMENT_NUM = 1
+UNION ALL
+SELECT 'AIP.AMOUNT', TO_CHAR(AIP.AMOUNT)
+  FROM AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS AIP
+ WHERE AIP.INVOICE_ID = 2398690
+   AND AIP.PAYMENT_NUM = 1
+UNION ALL
+SELECT 'AC.STATUS', AC.STATUS_LOOKUP_CODE
+  FROM AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS AIP
+  JOIN AP_CHECKS_ALL@TO_EBS_PROD_APPS AC
+    ON AC.CHECK_ID = AIP.CHECK_ID
+ WHERE AIP.INVOICE_ID = 2398690
+   AND AIP.PAYMENT_NUM = 1;
+
+PROMPT ============================================================
+PROMPT 2. Apply safe link fix
+PROMPT ============================================================
+
+DECLARE
+   L_CPS_CNT          NUMBER;
+   L_APS_CNT          NUMBER;
+   L_PAY_CNT          NUMBER;
+   L_CHECK_STATUS     VARCHAR2(30);
+   L_PAY_AMT          NUMBER;
+   L_CPS_AMT          NUMBER;
+   L_APS_ATTR2        VARCHAR2(150);
+   L_CPS_STATUS       VARCHAR2(50);
+   L_CPS_RESULT       VARCHAR2(50);
+   L_CANDIDATE_BEFORE NUMBER;
+   L_CANDIDATE_AFTER  NUMBER;
+   L_APS_UPD          NUMBER;
+   L_CPS_UPD          NUMBER;
+BEGIN
+   -- 2.1 校验中间表唯一目标行
+   SELECT COUNT(*)
+     INTO L_CPS_CNT
+     FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+    WHERE CPS.SOURCE_ID = '30438'
+      AND CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.EXPENSE_DOC_NUM = 'BG260700139';
+
+   IF L_CPS_CNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20011,
+                              'Expected 1 CPS row for BG260700139/30438/N_HEC, actual=' ||
+                              L_CPS_CNT);
+   END IF;
+
+   SELECT CPS.INT_STATUS,
+          CPS.PAYMENT_RESULT_STATUS,
+          CPS.PAYMENT_AMOUNT
+     INTO L_CPS_STATUS,
+          L_CPS_RESULT,
+          L_CPS_AMT
+     FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+    WHERE CPS.SOURCE_ID = '30438'
+      AND CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.EXPENSE_DOC_NUM = 'BG260700139';
+
+   IF L_CPS_STATUS <> 'NEW' THEN
+      RAISE_APPLICATION_ERROR(-20012,
+                              'CPS.INT_STATUS is not NEW, actual=' ||
+                              NVL(L_CPS_STATUS, '<NULL>'));
+   END IF;
+
+   IF L_CPS_RESULT IS NOT NULL AND L_CPS_RESULT = 'SUCCESS' THEN
+      RAISE_APPLICATION_ERROR(-20013, 'CPS already SUCCESS, no need to fix');
+   END IF;
+
+   -- 2.2 校验 AP 付款计划唯一目标行，且 ATTRIBUTE2 仍为空
+   SELECT COUNT(*)
+     INTO L_APS_CNT
+     FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+    WHERE APS.INVOICE_ID = 2398690
+      AND APS.PAYMENT_NUM = 1;
+
+   IF L_APS_CNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20021,
+                              'Expected 1 APS row for invoice 2398690/1, actual=' ||
+                              L_APS_CNT);
+   END IF;
+
+   SELECT APS.ATTRIBUTE2
+     INTO L_APS_ATTR2
+     FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+    WHERE APS.INVOICE_ID = 2398690
+      AND APS.PAYMENT_NUM = 1;
+
+   IF L_APS_ATTR2 IS NOT NULL THEN
+      RAISE_APPLICATION_ERROR(-20022,
+                              'APS.ATTRIBUTE2 already set=' || L_APS_ATTR2 ||
+                              ', refuse overwrite');
+   END IF;
+
+   -- 2.3 校验已付款且支票可流通，金额与中间表一致
+   SELECT COUNT(*)
+     INTO L_PAY_CNT
+     FROM AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS AIP
+     JOIN AP_CHECKS_ALL@TO_EBS_PROD_APPS AC
+       ON AC.CHECK_ID = AIP.CHECK_ID
+    WHERE AIP.INVOICE_ID = 2398690
+      AND AIP.PAYMENT_NUM = 1
+      AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE';
+
+   IF L_PAY_CNT <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20031,
+                              'Expected 1 NEGOTIABLE payment for 2398690/1, actual=' ||
+                              L_PAY_CNT);
+   END IF;
+
+   SELECT AIP.AMOUNT,
+          AC.STATUS_LOOKUP_CODE
+     INTO L_PAY_AMT,
+          L_CHECK_STATUS
+     FROM AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS AIP
+     JOIN AP_CHECKS_ALL@TO_EBS_PROD_APPS AC
+       ON AC.CHECK_ID = AIP.CHECK_ID
+    WHERE AIP.INVOICE_ID = 2398690
+      AND AIP.PAYMENT_NUM = 1
+      AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE';
+
+   IF NVL(L_CPS_AMT, -1) <> NVL(L_PAY_AMT, -2) THEN
+      RAISE_APPLICATION_ERROR(-20032,
+                              'Amount mismatch CPS.PAYMENT_AMOUNT=' ||
+                              NVL(TO_CHAR(L_CPS_AMT), '<NULL>') ||
+                              ', AIP.AMOUNT=' ||
+                              NVL(TO_CHAR(L_PAY_AMT), '<NULL>'));
+   END IF;
+
+   -- 2.4 修复前候选数必须为 0
+   SELECT COUNT(*)
+     INTO L_CANDIDATE_BEFORE
+     FROM (
+           SELECT 1
+             FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS          AI,
+                  AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS,
+                  AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS  AIP,
+                  AP_CHECKS_ALL@TO_EBS_PROD_APPS            AC,
+                  HR_OPERATING_UNITS@TO_EBS_PROD_APPS       HOU,
+                  FND_USER@TO_EBS_PROD_APPS                 FU,
+                  PER_ALL_PEOPLE_F@TO_EBS_PROD_APPS         PF,
+                  CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS    CPS
+            WHERE AI.INVOICE_ID = APS.INVOICE_ID
+              AND AI.INVOICE_ID = AIP.INVOICE_ID
+              AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
+              AND AIP.CHECK_ID = AC.CHECK_ID
+              AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
+              AND AI.ORG_ID = HOU.ORGANIZATION_ID
+              AND AC.CREATED_BY = FU.USER_ID
+              AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
+              AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND
+                  PF.EFFECTIVE_END_DATE(+)
+              AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
+              AND CPS.SOURCE_CODE = 'N_HEC'
+              AND EXISTS
+            (SELECT 1
+                     FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS2
+                    WHERE CPS2.SOURCE_ID = APS.ATTRIBUTE2
+                      AND CPS2.SOURCE_CODE = 'N_HEC'
+                      AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS')
+              AND NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = 'BG260700139'
+            GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
+                     PF.ATTRIBUTE2,
+                     HOU.SHORT_CODE,
+                     CASE
+                        WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                         '1'
+                        ELSE
+                         '0'
+                     END,
+                     AI.INVOICE_DATE,
+                     CASE
+                        WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
+                             NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
+                         'PREPAYMENT'
+                        ELSE
+                         'NOPREPAYMENT'
+                     END
+           HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0)));
+
+   IF L_CANDIDATE_BEFORE <> 0 THEN
+      RAISE_APPLICATION_ERROR(-20041,
+                              'Candidate already exists before fix, count=' ||
+                              L_CANDIDATE_BEFORE);
+   END IF;
+
+   -- 2.5 回写 AP 付款计划 ATTRIBUTE2 = SOURCE_ID
+   UPDATE AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+      SET APS.ATTRIBUTE2         = '30438',
+          APS.LAST_UPDATE_DATE   = SYSDATE,
+          APS.LAST_UPDATED_BY    = -1,
+          APS.LAST_UPDATE_LOGIN  = -1
+    WHERE APS.INVOICE_ID = 2398690
+      AND APS.PAYMENT_NUM = 1
+      AND APS.ATTRIBUTE2 IS NULL;
+
+   L_APS_UPD := SQL%ROWCOUNT;
+   IF L_APS_UPD <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20051,
+                              'APS update rowcount expected 1, actual=' || L_APS_UPD);
+   END IF;
+
+   -- 2.6 对齐成功样例：中间表 INT_STATUS 从 NEW 推到 COMPLETED
+   --     不改 PAYMENT_RESULT_STATUS，保留给回传程序按接口结果写入
+   UPDATE CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+      SET CPS.INT_STATUS            = 'COMPLETED',
+          CPS.INT_MES               = SUBSTRB('手工修复：补齐AP_PAYMENT_SCHEDULES_ALL.ATTRIBUTE2=SOURCE_ID(30438)，便于付款结果回传；原INT_STATUS=NEW且ATTRIBUTE2为空导致请求244372696无候选',
+                                              1,
+                                              500),
+          CPS.LAST_UPDATE_DATE      = SYSDATE,
+          CPS.OBJECT_VERSION_NUMBER = NVL(CPS.OBJECT_VERSION_NUMBER, 1) + 1
+    WHERE CPS.SOURCE_ID = '30438'
+      AND CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.EXPENSE_DOC_NUM = 'BG260700139'
+      AND CPS.INT_STATUS = 'NEW';
+
+   L_CPS_UPD := SQL%ROWCOUNT;
+   IF L_CPS_UPD <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20052,
+                              'CPS update rowcount expected 1, actual=' || L_CPS_UPD);
+   END IF;
+
+   -- 2.7 修复后候选数必须为 1
+   SELECT COUNT(*)
+     INTO L_CANDIDATE_AFTER
+     FROM (
+           SELECT 1
+             FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS          AI,
+                  AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS,
+                  AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS  AIP,
+                  AP_CHECKS_ALL@TO_EBS_PROD_APPS            AC,
+                  HR_OPERATING_UNITS@TO_EBS_PROD_APPS       HOU,
+                  FND_USER@TO_EBS_PROD_APPS                 FU,
+                  PER_ALL_PEOPLE_F@TO_EBS_PROD_APPS         PF,
+                  CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS    CPS
+            WHERE AI.INVOICE_ID = APS.INVOICE_ID
+              AND AI.INVOICE_ID = AIP.INVOICE_ID
+              AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
+              AND AIP.CHECK_ID = AC.CHECK_ID
+              AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
+              AND AI.ORG_ID = HOU.ORGANIZATION_ID
+              AND AC.CREATED_BY = FU.USER_ID
+              AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
+              AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND
+                  PF.EFFECTIVE_END_DATE(+)
+              AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
+              AND CPS.SOURCE_CODE = 'N_HEC'
+              AND EXISTS
+            (SELECT 1
+                     FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS2
+                    WHERE CPS2.SOURCE_ID = APS.ATTRIBUTE2
+                      AND CPS2.SOURCE_CODE = 'N_HEC'
+                      AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS')
+              AND NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = 'BG260700139'
+            GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
+                     PF.ATTRIBUTE2,
+                     HOU.SHORT_CODE,
+                     CASE
+                        WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                         '1'
+                        ELSE
+                         '0'
+                     END,
+                     AI.INVOICE_DATE,
+                     CASE
+                        WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
+                             NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
+                         'PREPAYMENT'
+                        ELSE
+                         'NOPREPAYMENT'
+                     END
+           HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0)));
+
+   IF L_CANDIDATE_AFTER <> 1 THEN
+      RAISE_APPLICATION_ERROR(-20061,
+                              'Candidate after fix expected 1, actual=' ||
+                              L_CANDIDATE_AFTER);
+   END IF;
+
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('FIX COMMITTED');
+   DBMS_OUTPUT.PUT_LINE('APS_UPD=' || L_APS_UPD || ', CPS_UPD=' || L_CPS_UPD);
+   DBMS_OUTPUT.PUT_LINE('CANDIDATE_BEFORE=' || L_CANDIDATE_BEFORE ||
+                        ', CANDIDATE_AFTER=' || L_CANDIDATE_AFTER);
+   DBMS_OUTPUT.PUT_LINE('PAY_AMT=' || L_PAY_AMT || ', CHECK_STATUS=' || L_CHECK_STATUS);
+END;
+/
+
+PROMPT ============================================================
+PROMPT 3. After fix snapshot
+PROMPT ============================================================
+
+SELECT 'APS.ATTRIBUTE2' K, NVL(APS.ATTRIBUTE2, '<NULL>') V
+  FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+ WHERE APS.INVOICE_ID = 2398690
+   AND APS.PAYMENT_NUM = 1
+UNION ALL
+SELECT 'CPS.INT_STATUS', CPS.INT_STATUS
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.INT_MES', SUBSTR(CPS.INT_MES, 1, 100)
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438'
+UNION ALL
+SELECT 'CPS.PAYMENT_RESULT_STATUS', NVL(CPS.PAYMENT_RESULT_STATUS, '<NULL>')
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_ID = '30438';
+
+PROMPT ============================================================
+PROMPT 4. Next step
+PROMPT   Re-submit concurrent: CUX_HEC付款结果回传给费控
+PROMPT   Argument1 = BG260700139
+PROMPT   Success criteria:
+PROMPT     - not empty-run
+PROMPT     - PAYMENT_RESULT_STATUS written by interface SUCCESS/ERROR
+PROMPT ============================================================
+
+EXIT;

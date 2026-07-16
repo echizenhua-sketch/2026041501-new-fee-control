@@ -34,10 +34,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
                                   P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL);
-
 END CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG;
 /
-
 CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    /*===============================================================
              Copyright (C) Alpha Technology Co., Ltd.
@@ -48,7 +46,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *    Date        :   2026-07-15
    *    Purpose     :   HEC 付款确认业务流实现。
    *===============================================================*/
-
    G_PKG_NAME   CONSTANT VARCHAR2(50) := 'CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG';
    G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    -- 1. 付款计划来源隔离口径继续使用 N_HEC，与 UTIL/处理包保持一致。
@@ -68,7 +65,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
      Description :
                    参考 CUX_DOC_HEC_PCK.INIT_LOG_REC 实现，
                    统一初始化日志记录并插入 CUX_ERP_2_HEC_LOG 表。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -96,7 +92,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                                           P_OPERATE_CODE      => 'INSERT');
    END INIT_LOG_REC;
 
-
    /*===============================================================
      Program Name:   HANDLE_SUCCESS
      Author      :   vinsion
@@ -108,7 +103,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
      Return      :   无
      Description :
                    统一回写成功日志，更新 CUX_ERP_2_HEC_LOG 表状态为成功。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -128,7 +122,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                                           P_OPERATE_CODE      => 'UPDATE');
    END HANDLE_SUCCESS;
 
-
    /*===============================================================
      Program Name:   HANDLE_EXCEPTION
      Author      :   vinsion
@@ -141,7 +134,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
      Return      :   无
      Description :
                    统一处理异常日志，更新 CUX_ERP_2_HEC_LOG 表状态和错误信息。
-
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -162,7 +154,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
                                           P_OPERATE_CODE      => 'UPDATE');
    END HANDLE_EXCEPTION;
-
 
    /*===============================================================
    *    Program Name:   SYNC_PAYMENT_CONFIRM
@@ -264,7 +255,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
                   ORDER BY MAX(AC.CHECK_DATE) DESC)
           WHERE ROWNUM <= 5;
-
       L_JSON_BODY     CLOB;
       L_RETURN_STATUS VARCHAR2(10);
       L_RETURN_MSG    VARCHAR2(32767);
@@ -293,7 +283,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
 
       -- 3. 拼接JSON数组请求体
       L_JSON_BODY := '[';
-
       FOR REC IN CUR_PAYMENT_CONFIRM LOOP
          L_RECORD_COUNT := L_RECORD_COUNT + 1;
 
@@ -315,7 +304,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                         NVL(REC.PAYMENT_TIME, '') || ' 23:59:59"' || ',' || '"docType":"' ||
                         REPLACE(NVL(REC.DOC_TYPE, ''), CHR(34), CHR(92) || CHR(34))  || '"}';
       END LOOP;
-
       L_JSON_BODY := L_JSON_BODY || ']';
 
       -- 3.3 vinsion@2026-06-02 修改：拼接完请求参数后再新增日志，同时将请求参数写入 REQ_MSG
@@ -358,12 +346,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          AND FLV.ENABLED_FLAG = 'Y'
          AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FLV.START_DATE_ACTIVE), TRUNC(SYSDATE))
                                 AND NVL(TRUNC(FLV.END_DATE_ACTIVE), TRUNC(SYSDATE));
-
       IF L_HTTP_BASE_URL IS NULL OR L_HTTP_CLIENT_ID IS NULL THEN
          RAISE_APPLICATION_ERROR(-20001,
                                  '付款确认接口快码 CUX_ERP_2_HEC_HTTP 缺少 url 或 clientid 配置');
       END IF;
-
       L_HTTP_URL := L_HTTP_BASE_URL || 'clientId=' || L_HTTP_CLIENT_ID;
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款确认接口地址已从快码 CUX_ERP_2_HEC_HTTP 获取',
                                            P_MODULE => L_API_NAME,
@@ -373,7 +359,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
       -- 5.1 设置 HTTP 传输超时 60 秒，避免网络不通时无限挂起导致日志无法闭环
       UTL_HTTP.SET_TRANSFER_TIMEOUT(60);
-
       BEGIN
          CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
                                            P_JSON_PARAMS   => L_JSON_BODY,
@@ -399,7 +384,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          BEGIN
             L_RESP_JSON := JSON(L_RETURN_MSG);
             L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
-
             FOR I IN 1 .. L_DATA_LIST.COUNT LOOP
                -- vinsion@2026-06-02 修正：PLJSON_LIST.GET 返回 PLJSON_VALUE，需用 JSON() 构造器转为对象
                L_DATA_ITEM    := JSON(L_DATA_LIST.GET(I));
@@ -425,9 +409,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                 WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
                   AND CPS.SOURCE_CODE = G_DOC_SOURCE
                   AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
-
                L_UPDATE_COUNT := L_UPDATE_COUNT + SQL%ROWCOUNT;
-
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                   P_MSG => '付款确认回写，businessCode=' || L_BIZ_CODE ||
                            '，isSuccess=' || L_IS_SUCCESS ||
@@ -514,7 +496,5 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                           P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
                           P_RETURN_MESG   => ERRBUF);
    END SYNC_PAYMENT_CONFIRM;
-
-
 END CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG;
 /
