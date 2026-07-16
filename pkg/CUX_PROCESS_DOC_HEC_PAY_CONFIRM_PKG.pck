@@ -29,6 +29,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.2     2026-07-16   echizen_hua 业务失败回写警告RETCODE=1，仅ORA异常RETCODE=2
+   *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -169,6 +170,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
    *     V1.2     2026-07-16   echizen_hua 业务isSuccess失败汇总为RETCODE=1警告；仅ORA异常为RETCODE=2
+   *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -294,7 +296,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
          -- 3.2 拼接单条JSON对象，字段值中的双引号需转义避免破坏JSON结构
          L_JSON_BODY := L_JSON_BODY || '{' || '"businessCode":"' ||
                         REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-                        '"comment":"",' || '"corporateFlag":true,' ||
+                        -- 3.2.1 corporateFlag 默认空值 null，不再固定 true
+                        '"comment":"",' || '"corporateFlag":null,' ||
                         '"createPaymentJournal":true,' || '"documentCompanyCode":"' ||
                         REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
                         '"employeeID":"' ||
