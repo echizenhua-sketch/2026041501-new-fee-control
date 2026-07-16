@@ -30,6 +30,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.0     2026-05-21   vinsion     Creation
    *     V1.2     2026-07-16   echizen_hua 业务失败回写警告RETCODE=1，仅ORA异常RETCODE=2
    *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
+   *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -171,6 +172,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.1     2026-05-22   vinsion     日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
    *     V1.2     2026-07-16   echizen_hua 业务isSuccess失败汇总为RETCODE=1警告；仅ORA异常为RETCODE=2
    *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
+   *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -182,7 +184,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       L_HTTP_CLIENT_ID    VARCHAR2(240);
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
-      -- vinsion@2026-05-22 限制每次只取前5行，控制单次推送量便于调试
+      -- vinsion@2026-05-22 限制每次只取前N行，控制单次推送量便于调试
+      -- V1.4 2026-07-16 单次推送上限由 5 调整为 100
       CURSOR CUR_PAYMENT_CONFIRM IS
          SELECT BUSINESS_CODE,
                 EMPLOYEE_ID,
@@ -256,7 +259,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                            END
                  HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
                   ORDER BY MAX(AC.CHECK_DATE) DESC)
-          WHERE ROWNUM <= 5;
+          WHERE ROWNUM <= 100;
       L_JSON_BODY     CLOB;
       L_RETURN_STATUS VARCHAR2(10);
       L_RETURN_MSG    VARCHAR2(32767);
