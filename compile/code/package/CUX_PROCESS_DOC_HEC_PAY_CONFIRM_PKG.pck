@@ -31,6 +31,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.2     2026-07-16   echizen_hua 业务失败回写警告RETCODE=1，仅ORA异常RETCODE=2
    *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
    *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
+   *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -173,6 +174,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.2     2026-07-16   echizen_hua 业务isSuccess失败汇总为RETCODE=1警告；仅ORA异常为RETCODE=2
    *     V1.3     2026-07-16   echizen_hua corporateFlag 默认由 true 改为 null（空值）
    *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
+   *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -184,6 +186,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       L_HTTP_CLIENT_ID    VARCHAR2(240);
 
       -- 1. 定义游标：查询ERP已实际付款但CUX_PAYMENT_SCHEDULES未成功回传的数据
+      -- V1.5 2026-07-16 排除 AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE='CREDIT' 贷项通知单
       -- vinsion@2026-05-22 限制每次只取前N行，控制单次推送量便于调试
       -- V1.4 2026-07-16 单次推送上限由 5 调整为 100
       CURSOR CUR_PAYMENT_CONFIRM IS
@@ -223,6 +226,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                     AND AI.INVOICE_ID = AIP.INVOICE_ID
                     AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
                     AND AIP.CHECK_ID = AC.CHECK_ID
+                    -- 1.1 CREDIT 贷项通知单不回传费控
+                    AND NVL(AI.INVOICE_TYPE_LOOKUP_CODE, '#') <> 'CREDIT'
                     AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
                     AND AI.ORG_ID = HOU.ORGANIZATION_ID
                     AND AC.CREATED_BY = FU.USER_ID
