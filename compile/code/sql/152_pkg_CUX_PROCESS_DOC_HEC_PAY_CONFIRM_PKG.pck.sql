@@ -179,6 +179,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
    *     V1.7     2026-07-16   echizen_hua 付款确认游标按发票号+公司编码对齐，避免 ATTRIBUTE2 串票
    *     V1.8     2026-07-16   echizen_hua PAYMENT_TIME 改为取 AC.LAST_UPDATE_DATE
+   *     V1.9     2026-07-16   echizen_hua ATTRIBUTE2 支持 SOURCE_ID 以-拼接匹配
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -254,7 +255,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                     AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
                     AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND
                         PF.EFFECTIVE_END_DATE(+)
-                    AND APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                    -- 1.2a V1.9 2026-07-16 echizen_hua: ATTRIBUTE2 支持多 SOURCE_ID 以 - 拼接后的分段匹配
+                    AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                     OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID)
                     AND CPS.SOURCE_CODE = G_DOC_SOURCE
                     -- 1.3 发票号对齐：标准 AP 发票号必须等于付款计划接口 EXPENSE_DOC_NUM，避免 ATTRIBUTE2 历史串号带出他票。
                     AND AI.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
@@ -263,9 +268,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                     AND EXISTS
                   (SELECT 1
                            FROM CUX_PAYMENT_SCHEDULES CPS2
-                          WHERE CPS2.SOURCE_ID = APS.ATTRIBUTE2
-                            AND CPS2.SOURCE_CODE = G_DOC_SOURCE
-                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS')
+                          WHERE CPS2.SOURCE_CODE = G_DOC_SOURCE
+                            AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
+                            AND (CPS2.SOURCE_ID = APS.ATTRIBUTE2
+                             OR APS.ATTRIBUTE2 LIKE CPS2.SOURCE_ID || '-%'
+                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS2.SOURCE_ID || '-%'
+                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS2.SOURCE_ID))
                        -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
                     AND (P_BUSINESS_CODE IS NULL OR
                         NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = P_BUSINESS_CODE)
@@ -286,7 +294,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                               ELSE
                                'NOPREPAYMENT'
                            END
-                 HAVING SUM(AIP.AMOUNT) <> SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0))
+                 -- 1.9 合并 ATTRIBUTE2 后一对多关联会放大行数，按去重计数还原真实已付与已回传金额再比较
+                 HAVING ROUND(SUM(AIP.AMOUNT) /
+                              NULLIF(COUNT(DISTINCT CPS.INTERFACE_ID), 0),
+                              2) <>
+                        ROUND(SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0)) /
+                              NULLIF(COUNT(DISTINCT AIP.INVOICE_PAYMENT_ID), 0),
+                              2)
                   ORDER BY MAX(AC.LAST_UPDATE_DATE) DESC)
           WHERE ROWNUM <= 100;
       L_JSON_BODY     CLOB;

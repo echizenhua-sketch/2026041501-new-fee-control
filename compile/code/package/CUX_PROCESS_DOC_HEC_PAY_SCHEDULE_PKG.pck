@@ -14,6 +14,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出付款计划流程。
+   *     V1.1     2026-07-16  echizen_hua      CREATE 非冻结行物理合并；汇总校验改合并金额。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -180,6 +181,82 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       -- 返回当前计算或处理结果，供上层流程继续判断。
       RETURN L_CROSS_AMOUNT;
    END;
+
+   /*===============================================================
+     Program Name:   MATCH_APS_SOURCE_ID
+     Author      :   echizen_hua
+     Created     :   2026-07-16
+     Purpose     :   判断 APS.ATTRIBUTE2 是否匹配接口 SOURCE_ID（支持多 SOURCE_ID 以-拼接）
+     Parameters  :
+                  in     P_ATTRIBUTE2   -- APS.ATTRIBUTE2
+                  in     P_SOURCE_ID    -- 接口 SOURCE_ID
+     Return      :   Y/N
+     Description :   兼容单 SOURCE_ID 与 SOURCE1-SOURCE2-... 合并串的分段精确匹配。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-16   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION MATCH_APS_SOURCE_ID(P_ATTRIBUTE2 IN VARCHAR2,
+                                P_SOURCE_ID  IN VARCHAR2) RETURN VARCHAR2 IS
+   BEGIN
+      -- 1. 空值直接不匹配。
+      IF P_ATTRIBUTE2 IS NULL OR P_SOURCE_ID IS NULL THEN
+         RETURN 'N';
+      END IF;
+
+      -- 2. 全等或按 - 分段边界匹配，避免 SOURCE_ID 子串误命中。
+      IF P_ATTRIBUTE2 = P_SOURCE_ID
+         OR P_ATTRIBUTE2 LIKE P_SOURCE_ID || '-%'
+         OR P_ATTRIBUTE2 LIKE '%-' || P_SOURCE_ID || '-%'
+         OR P_ATTRIBUTE2 LIKE '%-' || P_SOURCE_ID THEN
+         RETURN 'Y';
+      END IF;
+
+      RETURN 'N';
+   END MATCH_APS_SOURCE_ID;
+
+   /*===============================================================
+     Program Name:   GET_PAY_SCHED_MERGE_AMOUNT
+     Author      :   echizen_hua
+     Created     :   2026-07-16
+     Purpose     :   汇总同票非冻结未处理接口行付款金额
+     Parameters  :
+                  in     P_INVOICE_NUMBER
+                  in     P_VENDOR_ID
+                  in     P_SHORT_CODE
+                  in     P_UPDATE_FLAG
+                  in     P_LOCK_REQUEST_ID
+     Return      :   合并付款金额
+     Description :   排除 FROZEN_FLAG=Y 与已成功行，供 CREATE 合并前符号校验使用。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-16   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_PAY_SCHED_MERGE_AMOUNT(P_INVOICE_NUMBER IN VARCHAR2,
+                                       P_VENDOR_ID      IN NUMBER DEFAULT NULL,
+                                       P_SHORT_CODE     IN NUMBER,
+                                       P_UPDATE_FLAG    IN VARCHAR2,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) RETURN NUMBER IS
+      L_MERGE_AMOUNT NUMBER;
+   BEGIN
+      SELECT NVL(SUM(CPS.PAYMENT_AMOUNT), 0)
+        INTO L_MERGE_AMOUNT
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE CPS.EXPENSE_DOC_NUM = P_INVOICE_NUMBER
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE
+         AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
+         AND CPS.ORG_ID = P_SHORT_CODE
+         AND CPS.UPDATE_FLAG = P_UPDATE_FLAG
+         AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
+         AND (P_LOCK_REQUEST_ID IS NULL OR
+             (CPS.OBJECT_VERSION_NUMBER = 2 AND
+             CPS.REQUEST_ID = P_LOCK_REQUEST_ID))
+         AND CPS.INT_STATUS NOT IN (G_PAY_STATUS_SUCCESS, G_PAY_STATUS_LEGACY_SUCCESS);
+      RETURN L_MERGE_AMOUNT;
+   END GET_PAY_SCHED_MERGE_AMOUNT;
+
    PROCEDURE UPDATE_PAY_SCHED_STATUS(X_RETURN_STATUS  OUT VARCHAR2,
                                    X_RETURN_MSG     OUT VARCHAR2,
                                    P_INVOICE_NUMBER IN VARCHAR2,
@@ -363,7 +440,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    PROCEDURE VALIDATE_PAY_SCHEDULE_SUMMARY(P_INVOICE_ID    IN NUMBER,
                                             X_RETURN_STATUS OUT VARCHAR2,
                                             X_MSG_DATA      OUT VARCHAR2) IS
-      L_NEG_COUNT NUMBER;
+      L_MERGE_GROSS    NUMBER;
+      L_MERGE_REMAIN   NUMBER;
       L_INVOICE_TYPE_LOOKUP_CODE AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE%TYPE;
    -- VALIDATE_PAY_SCHEDULE_SUMMARY 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -383,19 +461,37 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          RETURN;
       END IF;
 
-      -- 2. 非贷项发票不允许直接 DML 后产生负数付款计划。
-      SELECT COUNT(1)
-        INTO L_NEG_COUNT
+      -- 2. V1.1 2026-07-16 echizen_hua: 非贷项不再按单行负数拦截；
+      --    排除冻结行(HOLD_FLAG=Y)后，对非冻结付款计划金额合并再校验方向。
+      SELECT NVL(SUM(CASE
+                        WHEN NVL(APS.HOLD_FLAG, 'N') = 'Y' THEN
+                         0
+                        ELSE
+                         NVL(APS.GROSS_AMOUNT, 0)
+                     END),
+                 0),
+             NVL(SUM(CASE
+                        WHEN NVL(APS.HOLD_FLAG, 'N') = 'Y' THEN
+                         0
+                        ELSE
+                         NVL(APS.AMOUNT_REMAINING, 0)
+                     END),
+                 0)
+        INTO L_MERGE_GROSS,
+             L_MERGE_REMAIN
         FROM AP_PAYMENT_SCHEDULES_ALL APS
-       WHERE APS.INVOICE_ID = P_INVOICE_ID
-         AND (NVL(APS.GROSS_AMOUNT, 0) < 0 OR
-             NVL(APS.AMOUNT_REMAINING, 0) < 0 OR
-             NVL(APS.INV_CURR_GROSS_AMOUNT, 0) < 0);
+       WHERE APS.INVOICE_ID = P_INVOICE_ID;
+
+      LOG_PAY_SCHEDULE('非冻结付款计划合并金额，INVOICE_ID=' || P_INVOICE_ID ||
+                       '，MERGE_GROSS=' || L_MERGE_GROSS ||
+                       '，MERGE_REMAIN=' || L_MERGE_REMAIN);
 
       -- 判断当前业务条件是否满足，失败时立即回写错误或跳过当前数据。
-      IF L_NEG_COUNT > 0 THEN
+      IF L_MERGE_GROSS < 0 OR L_MERGE_REMAIN < 0 THEN
          X_RETURN_STATUS := 'E';
-         X_MSG_DATA      := '付款计划金额出现负数，不允许提交，INVOICE_ID=' || P_INVOICE_ID;
+         X_MSG_DATA      := '非冻结付款计划合并金额为负，不允许提交，INVOICE_ID=' ||
+                            P_INVOICE_ID || '，MERGE_GROSS=' || L_MERGE_GROSS ||
+                            '，MERGE_REMAIN=' || L_MERGE_REMAIN;
       END IF;
    -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
    EXCEPTION
@@ -792,7 +888,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
             AND CPS.UPDATE_FLAG = P_UPDATE_FLAG
             AND (P_LOCK_REQUEST_ID IS NULL OR
                 (CPS.OBJECT_VERSION_NUMBER = 2 AND
-                CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+                CPS.REQUEST_ID = P_LOCK_REQUEST_ID))
+          ORDER BY CPS.INTERFACE_ID;
       L_INVOICE_NUMBER            VARCHAR2(50);
       L_VENDOR_ID                 NUMBER;
       L_SHORT_CODE                NUMBER;
@@ -818,7 +915,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       L_DEBUG_MSG                 VARCHAR2(4000);
       L_SAFE_STATUS               VARCHAR2(1);
       L_SAFE_MSG                  VARCHAR2(4000);
+      L_MERGE_AMOUNT              NUMBER;
+      L_MERGE_ATTR2               VARCHAR2(4000);
+      L_MERGE_DUE_DATE            DATE;
+      L_MERGE_METHOD              VARCHAR2(30);
+      L_MERGE_PRIORITY            NUMBER;
+      L_MERGE_REQUEST_NO          VARCHAR2(240);
+      L_MERGE_COUNT               NUMBER;
+      L_MERGE_HAS                 BOOLEAN;
+      L_LINE_METHOD               VARCHAR2(30);
+      L_INVOICE_TYPE_LOOKUP_CODE  AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE%TYPE;
       L_EXCEPTION EXCEPTION;
+      -- APS.ATTRIBUTE2 标准长度上限，合并 SOURCE_ID 超长时整组失败不截断。
+      G_APS_ATTR2_MAX    CONSTANT PLS_INTEGER := 150;
    -- CREATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       X_RETURN_STATUS := 'S';
@@ -965,81 +1074,187 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                  FROM AP_PAYMENT_SCHEDULES_ALL APS
                 WHERE APS.INVOICE_ID = L_INVOICE_ID;
 
+               -- 3. V1.1 2026-07-16 echizen_hua: 非冻结未处理行先合并金额/SOURCE_ID，再写 1 条标准付款计划；
+               --    冻结行仍逐条写入。ATTRIBUTE2=SOURCE_ID 以 - 拼接（INTERFACE_ID 升序）。
+               L_MERGE_AMOUNT     := 0;
+               L_MERGE_ATTR2      := NULL;
+               L_MERGE_DUE_DATE   := NULL;
+               L_MERGE_METHOD     := NULL;
+               L_MERGE_PRIORITY   := NULL;
+               L_MERGE_REQUEST_NO := NULL;
+               L_MERGE_COUNT      := 0;
+               L_MERGE_HAS        := FALSE;
+
+               SELECT MAX(AIA.INVOICE_TYPE_LOOKUP_CODE)
+                 INTO L_INVOICE_TYPE_LOOKUP_CODE
+                 FROM AP_INVOICES_ALL AIA
+                WHERE AIA.INVOICE_ID = L_INVOICE_ID;
+
+               -- 3.1 第一遍：校验付款方式，并累计非冻结行合并字段；冻结行本遍不写 APS。
                FOR REC_INS_SCHEDULE_LINES IN CUR_INS_SCHEDULE_LINES(P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
                                                                     P_VENDOR_ID      => L_VENDOR_ID,
                                                                     P_SHORT_CODE     => L_SHORT_CODE,
                                                                     P_UPDATE_FLAG    => L_UPDATE_FLAG)
                LOOP
-                  -- 3. 按 HEC 付款计划明细逐条插入 AP 付款计划，保留计划 ID 和付款申请号便于资金侧追溯。
                   BEGIN
-                     --检查付款方式
+                     L_LINE_METHOD := NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK');
+                     L_DEBUG_MSG   := '校验付款方式，INVOICE_ID=' || L_INVOICE_ID ||
+                                      '，INTERFACE_ID=' || REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                      '，PAYMENT_METHOD=' || L_LINE_METHOD ||
+                                      '，PAYMENT_AMOUNT=' || REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                      '，FROZEN_FLAG=' || NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
+                                      '，SOURCE_ID=' || NVL(REC_INS_SCHEDULE_LINES.SOURCE_ID, '<NULL>');
+                     LOG_PAY_SCHEDULE(L_DEBUG_MSG);
                      BEGIN
-                        L_DEBUG_MSG := '校验付款方式，INVOICE_ID=' || L_INVOICE_ID ||
-                                       '，INTERFACE_ID=' || REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
-                                       '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
-                                       '，PAYMENT_METHOD=' ||
-                                       NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
-                                       '，PAYMENT_AMOUNT=' ||
-                                       REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
-                                       '，FROZEN_FLAG=' ||
-                                       NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
-                                       '，DUE_DATE=' ||
-                                       TO_CHAR(REC_INS_SCHEDULE_LINES.DUE_DATE,
-                                               'YYYY-MM-DD');
-                        LOG_PAY_SCHEDULE(L_DEBUG_MSG);
                         SELECT PM.PAYMENT_METHOD_NAME
                           INTO L_PAYMENT_METHOD_NAME
                           FROM IBY_PAYMENT_METHODS_VL PM
                          WHERE PM.INACTIVE_DATE IS NULL
-                           AND PM.PAYMENT_METHOD_CODE =
-                               NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK');
-                      EXCEPTION
-                         WHEN OTHERS THEN
-                            L_MSG       := '付款方式错误，INTERFACE_ID=' ||
-                                           REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
-                                           '，PAYMENT_METHOD=' ||
-                                           NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
-                                               'CHECK') ||
-                                           '，SQLCODE=' || SQLCODE ||
-                                           '，SQLERRM=' || SUBSTR(SQLERRM, 1, 300) ||
-                                           '，Backtrace=' ||
-                                           DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
-                            LOG_PAY_SCHEDULE(L_MSG);
-                            X_ERR_COUNT := X_ERR_COUNT + 1;
-                            RAISE L_EXCEPTION;
-                      END;
-                      --进行创建
-                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_CREATE',
+                           AND PM.PAYMENT_METHOD_CODE = L_LINE_METHOD;
+                     EXCEPTION
+                        WHEN OTHERS THEN
+                           L_MSG       := '付款方式错误，INTERFACE_ID=' ||
+                                          REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                          '，PAYMENT_METHOD=' || L_LINE_METHOD ||
+                                          '，SQLCODE=' || SQLCODE ||
+                                          '，SQLERRM=' || SUBSTR(SQLERRM, 1, 300);
+                           LOG_PAY_SCHEDULE(L_MSG);
+                           X_ERR_COUNT := X_ERR_COUNT + 1;
+                           RAISE L_EXCEPTION;
+                     END;
+
+                     IF NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'Y' THEN
+                        NULL; -- 冻结行第二遍单独插入
+                     ELSE
+                        -- 3.1.1 非冻结行并入合并金额
+                        L_MERGE_HAS    := TRUE;
+                        L_MERGE_COUNT  := L_MERGE_COUNT + 1;
+                        L_MERGE_AMOUNT := NVL(L_MERGE_AMOUNT, 0) +
+                                          NVL(REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT, 0);
+
+                        -- 3.1.2 SOURCE_ID 按 INTERFACE_ID 游标顺序以 - 拼接
+                        IF REC_INS_SCHEDULE_LINES.SOURCE_ID IS NOT NULL THEN
+                           IF L_MERGE_ATTR2 IS NULL THEN
+                              L_MERGE_ATTR2 := REC_INS_SCHEDULE_LINES.SOURCE_ID;
+                           ELSE
+                              L_MERGE_ATTR2 := L_MERGE_ATTR2 || '-' ||
+                                               REC_INS_SCHEDULE_LINES.SOURCE_ID;
+                           END IF;
+                        END IF;
+
+                        -- 3.1.3 DUE_DATE 取最小到期日
+                        IF L_MERGE_DUE_DATE IS NULL
+                           OR REC_INS_SCHEDULE_LINES.DUE_DATE < L_MERGE_DUE_DATE THEN
+                           L_MERGE_DUE_DATE := REC_INS_SCHEDULE_LINES.DUE_DATE;
+                        END IF;
+
+                        -- 3.1.4 付款方式必须一致，否则拒绝合并
+                        IF L_MERGE_METHOD IS NULL THEN
+                           L_MERGE_METHOD := L_LINE_METHOD;
+                        ELSIF L_MERGE_METHOD <> L_LINE_METHOD THEN
+                           L_MSG       := '非冻结付款计划行付款方式不一致，不允许合并，发票号=' ||
+                                          REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                          '，METHOD1=' || L_MERGE_METHOD ||
+                                          '，METHOD2=' || L_LINE_METHOD;
+                           LOG_PAY_SCHEDULE(L_MSG);
+                           X_ERR_COUNT := X_ERR_COUNT + 1;
+                           RAISE L_EXCEPTION;
+                        END IF;
+
+                        -- 3.1.5 优先级取最小；付款申请号取首个非空
+                        IF L_MERGE_PRIORITY IS NULL
+                           OR NVL(REC_INS_SCHEDULE_LINES.PAYMENT_PRIORITY, 99) < L_MERGE_PRIORITY THEN
+                           L_MERGE_PRIORITY := NVL(REC_INS_SCHEDULE_LINES.PAYMENT_PRIORITY, 99);
+                        END IF;
+                        IF L_MERGE_REQUEST_NO IS NULL
+                           AND REC_INS_SCHEDULE_LINES.REQUEST_NO IS NOT NULL THEN
+                           L_MERGE_REQUEST_NO := REC_INS_SCHEDULE_LINES.REQUEST_NO;
+                        END IF;
+                     END IF;
+                  EXCEPTION
+                     WHEN L_EXCEPTION THEN
+                        RAISE;
+                     WHEN OTHERS THEN
+                        L_MSG        := SUBSTR('创建付款计划合并累计异常，INVOICE_ID=' ||
+                                               L_INVOICE_ID ||
+                                               '，INTERFACE_ID=' ||
+                                               REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
+                                               '，SQLERRM=' || SUBSTR(SQLERRM, 1, 500),
+                                               1,
+                                               500);
+                        LOG_PAY_SCHEDULE(L_MSG);
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
+                        RAISE L_EXCEPTION;
+                  END;
+               END LOOP;
+
+               -- 3.2 非冻结合并行：符号校验 + ATTRIBUTE2 长度校验 + 写 1 条 APS
+               IF L_MERGE_HAS THEN
+                  IF L_MERGE_ATTR2 IS NULL THEN
+                     L_MSG       := '非冻结付款计划合并失败：SOURCE_ID 全部为空，发票号=' ||
+                                    REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM;
+                     LOG_PAY_SCHEDULE(L_MSG);
+                     X_ERR_COUNT := X_ERR_COUNT + 1;
+                     RAISE L_EXCEPTION;
+                  END IF;
+
+                  IF LENGTH(L_MERGE_ATTR2) > G_APS_ATTR2_MAX THEN
+                     L_MSG       := '非冻结付款计划合并 ATTRIBUTE2 超长，不允许截断，发票号=' ||
+                                    REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                    '，LENGTH=' || LENGTH(L_MERGE_ATTR2) ||
+                                    '，MAX=' || G_APS_ATTR2_MAX ||
+                                    '，ATTR2=' || SUBSTR(L_MERGE_ATTR2, 1, 200);
+                     LOG_PAY_SCHEDULE(L_MSG);
+                     X_ERR_COUNT := X_ERR_COUNT + 1;
+                     RAISE L_EXCEPTION;
+                  END IF;
+
+                  -- 非 CREDIT：合并金额方向须与发票未付金额方向一致；合并为 0 且未付非 0 则失败
+                  IF NVL(L_INVOICE_TYPE_LOOKUP_CODE, '#') <> 'CREDIT' THEN
+                     IF ROUND(NVL(L_MERGE_AMOUNT, 0), 2) = 0
+                        AND ROUND(NVL(L_INVOICE_REMAIN_AMOUNT, 0), 2) <> 0 THEN
+                        L_MSG       := '非冻结付款计划合并金额为 0，与发票未付金额不一致，发票号=' ||
+                                       REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                       '，MERGE_AMOUNT=' || L_MERGE_AMOUNT ||
+                                       '，INVOICE_REMAIN=' || L_INVOICE_REMAIN_AMOUNT;
+                        LOG_PAY_SCHEDULE(L_MSG);
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
+                        RAISE L_EXCEPTION;
+                     END IF;
+
+                     IF ROUND(NVL(L_MERGE_AMOUNT, 0), 2) <> 0
+                        AND ROUND(NVL(L_INVOICE_REMAIN_AMOUNT, 0), 2) <> 0
+                        AND SIGN(ROUND(L_MERGE_AMOUNT, 2)) <>
+                            SIGN(ROUND(L_INVOICE_REMAIN_AMOUNT, 2)) THEN
+                        L_MSG       := '非冻结付款计划合并金额方向与发票未付方向不一致，发票号=' ||
+                                       REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                       '，MERGE_AMOUNT=' || L_MERGE_AMOUNT ||
+                                       '，INVOICE_REMAIN=' || L_INVOICE_REMAIN_AMOUNT;
+                        LOG_PAY_SCHEDULE(L_MSG);
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
+                        RAISE L_EXCEPTION;
+                     END IF;
+                  END IF;
+
+                  LOG_PAY_SCHEDULE('合并非冻结付款计划，INVOICE_ID=' || L_INVOICE_ID ||
+                                   '，LINE_COUNT=' || L_MERGE_COUNT ||
+                                   '，MERGE_AMOUNT=' || L_MERGE_AMOUNT ||
+                                   '，ATTRIBUTE2=' || L_MERGE_ATTR2 ||
+                                   '，DUE_DATE=' || TO_CHAR(L_MERGE_DUE_DATE, 'YYYY-MM-DD') ||
+                                   '，PAYMENT_METHOD=' || L_MERGE_METHOD);
+
+                  BEGIN
+                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_CREATE_MERGED',
                                           P_INVOICE_ID  => L_INVOICE_ID,
                                           P_PAYMENT_NUM => L_PAYMENT_NUM,
-                                          P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                          P_AMOUNT      => L_MERGE_AMOUNT,
                                           P_CONTEXT     => 'CREATE_PAY_SCHEDULE');
-                     L_DEBUG_MSG := '插入付款计划前准备快照，INVOICE_ID=' || L_INVOICE_ID ||
-                                    '，INTERFACE_ID=' ||
-                                    REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
-                                    '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
-                                    '，PAYMENT_AMOUNT=' ||
-                                    REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
-                                    '，FROZEN_FLAG=' ||
-                                    NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') ||
-                                    '，PAYMENT_METHOD=' ||
-                                    NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK') ||
-                                    '，REQUEST_NO=' ||
-                                    NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO, '<NULL>') ||
-                                    '，PLANNED_PAYMENT_ID=' ||
-                                    NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
-                                        '<NULL>');
-                     LOG_PAY_SCHEDULE(L_DEBUG_MSG);
-                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_CREATE',
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_CREATE_MERGED',
                                                     P_CONTEXT     => 'CREATE_PAY_SCHEDULE',
                                                     P_INVOICE_ID  => L_INVOICE_ID,
                                                     P_PAYMENT_NUM => L_PAYMENT_NUM,
-                                                    P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT);
-                     LOG_PAY_SCHEDULE('插入付款计划前快照成功，INVOICE_ID=' || L_INVOICE_ID ||
-                                      '，INTERFACE_ID=' ||
-                                      REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
-                                      '，PAYMENT_NUM=' || L_PAYMENT_NUM);
-                      INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                                                    P_AMOUNT      => L_MERGE_AMOUNT);
+                     INSERT INTO AP_PAYMENT_SCHEDULES_ALL
                         (INVOICE_ID,
                          PAYMENT_NUM,
                          DUE_DATE,
@@ -1078,7 +1293,125 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                          ATTRIBUTE3)
                      VALUES
                         (L_INVOICE_ID,
-                         L_PAYMENT_NUM, --取当前发票计划的最大值
+                         L_PAYMENT_NUM,
+                         L_MERGE_DUE_DATE,
+                         NULL,
+                         NULL,
+                         NULL,
+                         SYSDATE,
+                         FND_GLOBAL.USER_ID,
+                         FND_GLOBAL.LOGIN_ID,
+                         SYSDATE,
+                         FND_GLOBAL.USER_ID,
+                         1,
+                         L_MERGE_AMOUNT,
+                         L_MERGE_AMOUNT,
+                         NULL,
+                         NULL,
+                         NULL,
+                         L_MERGE_AMOUNT,
+                         0,
+                         NVL(L_MERGE_PRIORITY, 99),
+                         'N',
+                         'N',
+                         L_BATCH_ID,
+                         NVL(L_MERGE_METHOD, 'CHECK'),
+                         L_EXTERNAL_BANK_ACCOUNT_ID,
+                         REC_INS_SCHEDULE_HEADERS.ORG_ID,
+                         L_REMITTANCE_MESSAGE1,
+                         L_REMITTANCE_MESSAGE2,
+                         L_REMITTANCE_MESSAGE3,
+                         L_REMIT_TO_SUPPLIER_NAME,
+                         L_REMIT_TO_SUPPLIER_ID,
+                         L_REMIT_TO_SUPPLIER_SITE,
+                         L_REMIT_TO_SUPPLIER_SITE_ID,
+                         L_RELATIONSHIP_ID,
+                         L_MERGE_ATTR2,
+                         L_MERGE_REQUEST_NO);
+                     LOG_PAY_SCHEDULE('合并付款计划插入完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                      '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                      '，ATTRIBUTE2=' || L_MERGE_ATTR2 ||
+                                      '，AMOUNT=' || L_MERGE_AMOUNT);
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_CREATE_MERGED',
+                                                    P_CONTEXT        => 'CREATE_PAY_SCHEDULE',
+                                                    P_INVOICE_ID     => L_INVOICE_ID,
+                                                    P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                    P_AMOUNT         => L_MERGE_AMOUNT,
+                                                    P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+                     L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
+                  EXCEPTION
+                     WHEN OTHERS THEN
+                        L_MSG        := SUBSTR('合并付款计划插入异常，INVOICE_ID=' ||
+                                               L_INVOICE_ID ||
+                                               '，ATTRIBUTE2=' || L_MERGE_ATTR2 ||
+                                               '，AMOUNT=' || L_MERGE_AMOUNT ||
+                                               '，SQLERRM=' || SUBSTR(SQLERRM, 1, 500),
+                                               1,
+                                               500);
+                        LOG_PAY_SCHEDULE(L_MSG);
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
+                        RAISE L_EXCEPTION;
+                  END;
+               END IF;
+
+               -- 3.3 第二遍：冻结行仍逐条插入标准付款计划
+               FOR REC_INS_SCHEDULE_LINES IN CUR_INS_SCHEDULE_LINES(P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
+                                                                    P_VENDOR_ID      => L_VENDOR_ID,
+                                                                    P_SHORT_CODE     => L_SHORT_CODE,
+                                                                    P_UPDATE_FLAG    => L_UPDATE_FLAG)
+               LOOP
+                  IF NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'Y' THEN
+                  BEGIN
+                     LOG_PAY_SCHEDULE_DML(P_ACTION      => 'INSERT_CREATE_FROZEN',
+                                          P_INVOICE_ID  => L_INVOICE_ID,
+                                          P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                          P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                          P_CONTEXT     => 'CREATE_PAY_SCHEDULE');
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'INSERT_CREATE_FROZEN',
+                                                    P_CONTEXT     => 'CREATE_PAY_SCHEDULE',
+                                                    P_INVOICE_ID  => L_INVOICE_ID,
+                                                    P_PAYMENT_NUM => L_PAYMENT_NUM,
+                                                    P_AMOUNT      => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                     INSERT INTO AP_PAYMENT_SCHEDULES_ALL
+                        (INVOICE_ID,
+                         PAYMENT_NUM,
+                         DUE_DATE,
+                         DISCOUNT_DATE,
+                         SECOND_DISCOUNT_DATE,
+                         THIRD_DISCOUNT_DATE,
+                         LAST_UPDATE_DATE,
+                         LAST_UPDATED_BY,
+                         LAST_UPDATE_LOGIN,
+                         CREATION_DATE,
+                         CREATED_BY,
+                         PAYMENT_CROSS_RATE,
+                         GROSS_AMOUNT,
+                         INV_CURR_GROSS_AMOUNT,
+                         DISCOUNT_AMOUNT_AVAILABLE,
+                         SECOND_DISC_AMT_AVAILABLE,
+                         THIRD_DISC_AMT_AVAILABLE,
+                         AMOUNT_REMAINING,
+                         DISCOUNT_AMOUNT_REMAINING,
+                         PAYMENT_PRIORITY,
+                         HOLD_FLAG,
+                         PAYMENT_STATUS_FLAG,
+                         BATCH_ID,
+                         PAYMENT_METHOD_CODE,
+                         EXTERNAL_BANK_ACCOUNT_ID,
+                         ORG_ID,
+                         REMITTANCE_MESSAGE1,
+                         REMITTANCE_MESSAGE2,
+                         REMITTANCE_MESSAGE3,
+                         REMIT_TO_SUPPLIER_NAME,
+                         REMIT_TO_SUPPLIER_ID,
+                         REMIT_TO_SUPPLIER_SITE,
+                         REMIT_TO_SUPPLIER_SITE_ID,
+                         RELATIONSHIP_ID,
+                         ATTRIBUTE2,
+                         ATTRIBUTE3)
+                     VALUES
+                        (L_INVOICE_ID,
+                         L_PAYMENT_NUM,
                          REC_INS_SCHEDULE_LINES.DUE_DATE,
                          NULL,
                          NULL,
@@ -1097,7 +1430,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                          REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
                          0,
                          NVL(REC_INS_SCHEDULE_LINES.PAYMENT_PRIORITY, 99),
-                         NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG, 'N'),
+                         'Y',
                          'N',
                          L_BATCH_ID,
                          NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD, 'CHECK'),
@@ -1110,55 +1443,34 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                          L_REMIT_TO_SUPPLIER_ID,
                          L_REMIT_TO_SUPPLIER_SITE,
                          L_REMIT_TO_SUPPLIER_SITE_ID,
-                          L_RELATIONSHIP_ID,
-                          REC_INS_SCHEDULE_LINES.SOURCE_ID,
-                          REC_INS_SCHEDULE_LINES.REQUEST_NO);
-                      LOG_PAY_SCHEDULE('插入付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
-                                       '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
-                                       '，影响行数=' || SQL%ROWCOUNT);
-                      -- V1.2 2026-05-09 echizen_hua: INSERT 成功后补记结构化快照，
-                      -- 闭合新增付款计划行的 REQUEST_ID/ACTION_CODE 回滚链路。
-                      BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_CREATE',
-                                                     P_CONTEXT        => 'CREATE_PAY_SCHEDULE',
-                                                     P_INVOICE_ID     => L_INVOICE_ID,
-                                                     P_PAYMENT_NUM    => L_PAYMENT_NUM,
-                                                     P_AMOUNT         => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
-                                                     P_SNAPSHOT_STAGE => 'AFTER_INSERT');
-
-                       L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
+                         L_RELATIONSHIP_ID,
+                         REC_INS_SCHEDULE_LINES.SOURCE_ID,
+                         REC_INS_SCHEDULE_LINES.REQUEST_NO);
+                     LOG_PAY_SCHEDULE('冻结付款计划插入完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                      '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
+                                      '，SOURCE_ID=' || REC_INS_SCHEDULE_LINES.SOURCE_ID ||
+                                      '，AMOUNT=' || REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT);
+                     BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION         => 'INSERT_CREATE_FROZEN',
+                                                    P_CONTEXT        => 'CREATE_PAY_SCHEDULE',
+                                                    P_INVOICE_ID     => L_INVOICE_ID,
+                                                    P_PAYMENT_NUM    => L_PAYMENT_NUM,
+                                                    P_AMOUNT         => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
+                                                    P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+                     L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
                   EXCEPTION
                      WHEN OTHERS THEN
-                        L_MSG        := SUBSTR('创建付款计划插入阶段异常，INVOICE_ID=' ||
+                        L_MSG        := SUBSTR('冻结付款计划插入异常，INVOICE_ID=' ||
                                                L_INVOICE_ID ||
                                                '，INTERFACE_ID=' ||
                                                REC_INS_SCHEDULE_LINES.INTERFACE_ID ||
-                                               '，PAYMENT_NUM=' || L_PAYMENT_NUM ||
-                                               '，PAYMENT_AMOUNT=' ||
-                                               REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT ||
-                                               '，FROZEN_FLAG=' ||
-                                               NVL(REC_INS_SCHEDULE_LINES.FROZEN_FLAG,
-                                                   'N') ||
-                                               '，PAYMENT_METHOD=' ||
-                                               NVL(REC_INS_SCHEDULE_LINES.PAYMENT_METHOD,
-                                                   'CHECK') ||
-                                               '，REQUEST_NO=' ||
-                                               NVL(REC_INS_SCHEDULE_LINES.REQUEST_NO,
-                                                   '<NULL>') ||
-                                               '，PLANNED_PAYMENT_ID=' ||
-                                               NVL(TO_CHAR(REC_INS_SCHEDULE_LINES.PLANNED_PAYMENT_ID),
-                                                   '<NULL>') ||
-                                               '，SQLCODE=' || SQLCODE ||
-                                               '，SQLERRM=' ||
-                                               SUBSTR(SQLERRM, 1, 500) ||
-                                               '，Backtrace=' ||
-                                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                               '，SQLERRM=' || SUBSTR(SQLERRM, 1, 500),
                                                1,
                                                500);
                         LOG_PAY_SCHEDULE(L_MSG);
-                        X_RETURN_MSG := X_RETURN_MSG || SQLERRM || SQLCODE;
-                        X_ERR_COUNT  := X_ERR_COUNT + 1;
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
                         RAISE L_EXCEPTION;
                   END;
+                  END IF;
                END LOOP;
             END IF;
 

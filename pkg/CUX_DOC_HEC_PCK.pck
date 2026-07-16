@@ -5537,27 +5537,8 @@ END CUX_DOC_HEC_PCK;
          RAISE FND_API.G_EXC_ERROR;
       END IF;
 
-      -- 3.1 接收阶段校验金额方向，防止正数总额传入负数付款金额等异常报文落表。
-      FOR I IN 1 .. L_SCHEDULE_COUNT LOOP
-         IF ROUND(NVL(L_SCHEDULE_TBL(I).GROSS_AMOUNT, 0), 2) <> 0
-            AND ROUND(NVL(L_SCHEDULE_TBL(I).PAYMENT_AMOUNT, 0), 2) <> 0
-            AND SIGN(ROUND(NVL(L_SCHEDULE_TBL(I).GROSS_AMOUNT, 0), 2)) <>
-                SIGN(ROUND(NVL(L_SCHEDULE_TBL(I).PAYMENT_AMOUNT, 0), 2)) THEN
-            APPEND_RETURN_MSG('第' || L_SCHEDULE_ROW_NO_MAP(I) ||
-                              '行.GROSS_AMOUNT与PAYMENT_AMOUNT符号不一致，GROSS_AMOUNT=' ||
-                              TO_CHAR(L_SCHEDULE_TBL(I).GROSS_AMOUNT) ||
-                              '，PAYMENT_AMOUNT=' ||
-                              TO_CHAR(L_SCHEDULE_TBL(I).PAYMENT_AMOUNT) || ';',
-                              L_BATCH_MESG);
-            LOG_MSG('付款计划第' || L_SCHEDULE_ROW_NO_MAP(I) ||
-                    '行金额符号不一致，GROSS_AMOUNT=' ||
-                    L_SCHEDULE_TBL(I).GROSS_AMOUNT ||
-                    '，PAYMENT_AMOUNT=' ||
-                    L_SCHEDULE_TBL(I).PAYMENT_AMOUNT,
-                    L_API_NAME);
-         END IF;
-      END LOOP;
-
+      -- 3.1 V1.x 2026-07-16 echizen_hua: 接收阶段不再强制 GROSS_AMOUNT 与 PAYMENT_AMOUNT 符号一致，
+      -- 允许同票正负行拆分落表；金额正确性改由分组合计与处理侧合并校验承接。
       -- 3.2 按 EXPENSE_DOC_NUM + ORG_ID + VENDOR_ID + UPDATE_FLAG 分组校验付款金额合计。
       FOR I IN 1 .. L_SCHEDULE_COUNT LOOP
          L_AMOUNT_GROUP_KEY := NVL(L_SCHEDULE_TBL(I).EXPENSE_DOC_NUM, '#NULL#') || '|' ||
