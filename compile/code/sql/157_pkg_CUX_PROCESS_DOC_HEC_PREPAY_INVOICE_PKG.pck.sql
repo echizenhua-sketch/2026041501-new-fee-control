@@ -14,6 +14,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出预付款发票流程。
+   *     V1.1     2026-07-16  echizen_hua      预付款发票已导入后批控制清空失败不阻断，对齐应付发票口径，终态仍回写 COMPLETE。
    *===============================================================*/
 
 /*===============================================================
@@ -335,6 +336,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
       L_VENDOR_SITE_ID        NUMBER;
       L_PREPAY_CREATED_BY     NUMBER;          -- AP 接口 CREATED_BY，按预付款头 ERP_USER_ID 解析
       L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
+      L_BATCH_CONTROL_WARN    VARCHAR2(1000);  -- AP 发票已导入后批控制清空失败提示，不阻断后续流程
       ERROR1_EXP EXCEPTION;
 
       -- CUX_CHECKS_REQUEST_H.ORG_ID 保存 HR_OPERATING_UNITS.SHORT_CODE；
@@ -1210,7 +1212,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                  '，DUE_DATE=' || TO_CHAR(V_AP_INVOICE_DATE, 'YYYY-MM-DD') ||
                  '，更新行数=' || SQL%ROWCOUNT, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
-         -- 清空批控制数量和金额，避免标准导入生成的批控制值影响后续人工维护。
+         -- 16. 清空批控制数量和金额，避免标准导入生成的批控制值影响后续人工维护。
+         -- 16.1 AP 发票已创建成功后，批控制清理失败只记录提示，不阻断后续 AP 验证、付款计划与 COMPLETE 回写。
+         --      口径对齐 CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG 应付发票处理。
+         L_BATCH_CONTROL_WARN := NULL;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.CLEAR_AP_BATCH_CONTROL(P_BATCH_NAME    => P_BATCH_NAME,
                                 P_ORG_ID        => P_ORG_ID,
                                 P_BATCH_ID      => V_AP_BATCH_ID,
@@ -1218,10 +1223,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                                 X_RETURN_STATUS => X_RETURN_STATUS,
                                 X_MSG_DATA      => X_RETURN_MSG);
          IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-            V_RETCODE    := G_STATUS_ERROR;
-            V_ERROR_CODE := '1029';
-            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 250);
-            RAISE ERROR1_EXP;
+            L_BATCH_CONTROL_WARN := SUBSTRB('AP批控制清空失败，继续执行发票验证和付款计划处理，错误：' ||
+                                            NVL(X_RETURN_MSG, '未知错误'),
+                                            1,
+                                            1000);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => L_BATCH_CONTROL_WARN,
+                                                 P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => L_BATCH_CONTROL_WARN,
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+            X_RETURN_MSG    := NULL;
          END IF;
 
          -- 调用 AP 标准验证，预付款发票验证通过后应处于 UNPAID 且无挂起。
@@ -1250,9 +1262,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
          IF V_HOLDS_COUNT = 0 AND V_APPROVAL_STATUS = 'UNPAID' THEN
             V_RETCODE    := G_STATUS_COMPLETE;
             V_ERROR_CODE := '0';
-            V_ERROR_MSG  := '预付款发票处理完成，付款申请编号=' ||
-                            R_PREPAY_H.CHECK_REQUEST_NUMBER ||
-                            '，AP发票ID=' || V_AP_INVOICE_ID;
+            -- 17.1 终态使用库内 COMPLETE；若批控制仅提示失败，追加到 INT_MES 但不改变完成状态。
+            V_ERROR_MSG  := SUBSTRB('预付款发票处理完成，付款申请编号=' ||
+                                    R_PREPAY_H.CHECK_REQUEST_NUMBER ||
+                                    '，AP发票ID=' || V_AP_INVOICE_ID ||
+                                    CASE
+                                       WHEN L_BATCH_CONTROL_WARN IS NOT NULL THEN
+                                        '；后续处理提示：' || L_BATCH_CONTROL_WARN
+                                       ELSE
+                                        NULL
+                                    END,
+                                    1,
+                                    1000);
 
             -- 19.1 标准预付款发票生成并验证成功后，复用应付发票后置付款计划链路创建 AP 付款计划行。
             --      AP 发票号使用 EMS_CHECK_NUM；付款计划接口单号使用 CHECK_REQUEST_NUMBER。
