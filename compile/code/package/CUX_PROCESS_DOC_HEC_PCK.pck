@@ -1,27 +1,27 @@
 CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    /*===============================================================
-             Copyright (C) Alpha Technology Co., Ltd.
-                            AllRights Reserved
-   *===============================================================
-   *    Program Name:   CUX_PROCESS_DOC_HEC_PCK
-   *    Author      :   echizen_hua
-   *    Date        :   2026-05-06
-   *    Purpose     :   处理 HEC 接收后的 ERP 单据，并调用 EBS 标准 API 生成业务单据
-   *
-   *    Update History
-   *    Version     Date          Name            Description
-   *    --------  ----------  ---------------  --------------------
-   *     V1.0     2026-05-06  echizen_hua      Created
-*     V2.2     2026-07-15  liguanhua        阶段二：SYNC_PAYMENT_CONFIRM 下沉独立包
-   *     V2.0     2026-05-28  vinsion          新增 PROCESS_PREPAY_UNAPPLY 取消核销方法，调用 AP_PREPAY_PKG.UNAPPLY_PREPAY
-*     V2.1     2026-07-15  liguanhua        阶段一：公共能力下沉 UTIL，入口保留兼容包装
-*     V2.2     2026-07-15  liguanhua        阶段二：付款确认业务流下沉 PAY_CONFIRM_PKG，入口保留兼容包装
-*     V2.3     2026-07-15  liguanhua        阶段二：0 金额付款业务流下沉 CREDIT_ZERO_PKG，入口保留兼容包装
-*     V2.4     2026-07-15  liguanhua        阶段二：取消核销业务流下沉 PREPAY_UNAPPLY_PKG，入口保留兼容包装
-*     V2.8     2026-07-15  liguanhua        阶段二：应付发票业务流下沉 REIMB_INVOICE_PKG，入口保留兼容包装
-*     V2.9     2026-07-15  liguanhua        阶段三：删除无调用的 FREEZE/PROCESS_ONE/UPDATE/RELEASE 兼容包装
-*     V3.0     2026-07-15  liguanhua        阶段三：删除入口包剩余无调用 UTIL/付款计划/GET_PREPAY_REMAIN 兼容方法
-   *===============================================================*/
+                Copyright (C) Alpha Technology Co., Ltd.
+                               AllRights Reserved
+      *===============================================================
+      *    Program Name:   CUX_PROCESS_DOC_HEC_PCK
+      *    Author      :   echizen_hua
+      *    Date        :   2026-05-06
+      *    Purpose     :   处理 HEC 接收后的 ERP 单据，并调用 EBS 标准 API 生成业务单据
+      *
+      *    Update History
+      *    Version     Date          Name            Description
+      *    --------  ----------  ---------------  --------------------
+      *     V1.0     2026-05-06  echizen_hua      Created
+   *     V2.2     2026-07-15  liguanhua        阶段二：SYNC_PAYMENT_CONFIRM 下沉独立包
+      *     V2.0     2026-05-28  vinsion          新增 PROCESS_PREPAY_UNAPPLY 取消核销方法，调用 AP_PREPAY_PKG.UNAPPLY_PREPAY
+   *     V2.1     2026-07-15  liguanhua        阶段一：公共能力下沉 UTIL，入口保留兼容包装
+   *     V2.2     2026-07-15  liguanhua        阶段二：付款确认业务流下沉 PAY_CONFIRM_PKG，入口保留兼容包装
+   *     V2.3     2026-07-15  liguanhua        阶段二：0 金额付款业务流下沉 CREDIT_ZERO_PKG，入口保留兼容包装
+   *     V2.4     2026-07-15  liguanhua        阶段二：取消核销业务流下沉 PREPAY_UNAPPLY_PKG，入口保留兼容包装
+   *     V2.8     2026-07-15  liguanhua        阶段二：应付发票业务流下沉 REIMB_INVOICE_PKG，入口保留兼容包装
+   *     V2.9     2026-07-15  liguanhua        阶段三：删除无调用的 FREEZE/PROCESS_ONE/UPDATE/RELEASE 兼容包装
+   *     V3.0     2026-07-15  liguanhua        阶段三：删除入口包剩余无调用 UTIL/付款计划/GET_PREPAY_REMAIN 兼容方法
+      *===============================================================*/
 
    /*===============================================================
    *    Program Name:   PROCESS_REIMB_INVOICE
@@ -40,12 +40,12 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06   echizen_hua     Creation
      ===============================================================*/
-   PROCEDURE PROCESS_REIMB_INVOICE(ERRBUF       OUT NOCOPY VARCHAR2,
-                                   RETCODE      OUT NOCOPY VARCHAR2,
+   PROCEDURE PROCESS_REIMB_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
+                                   RETCODE        OUT NOCOPY VARCHAR2,
                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                   P_BATCH_NAME IN VARCHAR2 DEFAULT NULL,
-                                   P_GROUP_ID   IN VARCHAR2 DEFAULT NULL,
-                                   P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL);
+                                   P_BATCH_NAME   IN VARCHAR2 DEFAULT NULL,
+                                   P_GROUP_ID     IN VARCHAR2 DEFAULT NULL,
+                                   P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   PROCESS_PREPAY_INVOICE
@@ -64,11 +64,11 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06   echizen_hua     Creation
      ===============================================================*/
-   PROCEDURE PROCESS_PREPAY_INVOICE(ERRBUF       OUT NOCOPY VARCHAR2,
-                                    RETCODE      OUT NOCOPY VARCHAR2,
-                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_BATCH_NAME IN VARCHAR2 DEFAULT NULL,
-                                    P_EMS_NAME   IN VARCHAR2 DEFAULT NULL,
+   PROCEDURE PROCESS_PREPAY_INVOICE(ERRBUF                 OUT NOCOPY VARCHAR2,
+                                    RETCODE                OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE         IN VARCHAR2 DEFAULT NULL,
+                                    P_BATCH_NAME           IN VARCHAR2 DEFAULT NULL,
+                                    P_EMS_NAME             IN VARCHAR2 DEFAULT NULL,
                                     P_CHECK_REQUEST_NUMBER IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
@@ -86,10 +86,10 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-07   echizen_hua     参考 CUX_EMS_AP_INTERFACE_PKG.PREPAY_APPLY_MAIN 迁移
      ===============================================================*/
-   PROCEDURE PROCESS_PREPAY_APPLY(ERRBUF       OUT NOCOPY VARCHAR2,
-                                  RETCODE      OUT NOCOPY VARCHAR2,
+   PROCEDURE PROCESS_PREPAY_APPLY(ERRBUF         OUT NOCOPY VARCHAR2,
+                                  RETCODE        OUT NOCOPY VARCHAR2,
                                   P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                  P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
+                                  P_APPLY_NUM    IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   PROCESS_PAYMENT_SCHEDULE
@@ -107,13 +107,13 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-07   echizen_hua     参考 CUX_AP_PAYMENT_SCHEDULE_PKG.MAIN 迁移
      ===============================================================*/
-   PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
-                                       RETCODE      OUT NOCOPY VARCHAR2,
-                                       P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                       P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
-                                       P_USER        IN VARCHAR2 DEFAULT NULL,
-                                       P_ALLOW_FULL_RUN IN VARCHAR2 DEFAULT 'N',
-                                       P_MAX_ROWS    IN NUMBER DEFAULT NULL);
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF           OUT NOCOPY VARCHAR2,
+                                      RETCODE          OUT NOCOPY VARCHAR2,
+                                      P_COMPANY_CODE   IN VARCHAR2 DEFAULT NULL,
+                                      P_INVOICE_NUM    IN VARCHAR2 DEFAULT NULL,
+                                      P_USER           IN VARCHAR2 DEFAULT NULL,
+                                      P_ALLOW_FULL_RUN IN VARCHAR2 DEFAULT 'N',
+                                      P_MAX_ROWS       IN NUMBER DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   PROCESS_PAYMENT_SCHEDULE_CP
@@ -131,11 +131,11 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-08   echizen_hua     处理 EBS SRS CHR(0) 空参数传递
      ===============================================================*/
-   PROCEDURE PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF       OUT NOCOPY VARCHAR2,
-                                          RETCODE      OUT NOCOPY VARCHAR2,
-                                          P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                          P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
-                                          P_USER        IN VARCHAR2 DEFAULT NULL);
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF         OUT NOCOPY VARCHAR2,
+                                         RETCODE        OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
+                                         P_USER         IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   SYNC_PAYMENT_CONFIRM
@@ -151,9 +151,9 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.0     2026-05-21   vinsion     Creation
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
-                                  RETCODE          OUT NOCOPY VARCHAR2,
-                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL);
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF          OUT NOCOPY VARCHAR2,
+                                  RETCODE         OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   PROCESS_PREPAY_UNAPPLY
@@ -170,10 +170,10 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-28   vinsion         Creation
      ===============================================================*/
-   PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF       OUT NOCOPY VARCHAR2,
-                                     RETCODE      OUT NOCOPY VARCHAR2,
-                                     P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                     P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL);
+   PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF         OUT NOCOPY VARCHAR2,
+                                    RETCODE        OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                    P_APPLY_NUM    IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
      Program Name:   PROCESS_CREDIT_ZERO_PAYMENT
@@ -216,19 +216,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06  echizen_hua      Created
    *===============================================================*/
-      PROCEDURE PROCESS_PREPAY_APPLY(ERRBUF       OUT NOCOPY VARCHAR2,
-                                  RETCODE      OUT NOCOPY VARCHAR2,
+   PROCEDURE PROCESS_PREPAY_APPLY(ERRBUF         OUT NOCOPY VARCHAR2,
+                                  RETCODE        OUT NOCOPY VARCHAR2,
                                   P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                  P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL) IS
-   -- 1. 阶段二：预付款核销业务流已迁移到独立包，入口包只做签名兼容转发。
+                                  P_APPLY_NUM    IN VARCHAR2 DEFAULT NULL) IS
+      -- 1. 阶段二：预付款核销业务流已迁移到独立包，入口包只做签名兼容转发。
    BEGIN
       CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.PROCESS_PREPAY_APPLY(ERRBUF         => ERRBUF,
                                                                 RETCODE        => RETCODE,
                                                                 P_COMPANY_CODE => P_COMPANY_CODE,
                                                                 P_APPLY_NUM    => P_APPLY_NUM);
    END PROCESS_PREPAY_APPLY;
-
-   
 
    /* ===============================================================
    *    Program Name:   PROCESS_PREPAY_INVOICE
@@ -246,16 +244,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06   echizen_hua     Creation
      ===============================================================*/
-      PROCEDURE PROCESS_PREPAY_INVOICE(ERRBUF OUT NOCOPY VARCHAR2, RETCODE OUT NOCOPY VARCHAR2, P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL, P_BATCH_NAME IN VARCHAR2 DEFAULT NULL, P_EMS_NAME IN VARCHAR2 DEFAULT NULL, P_CHECK_REQUEST_NUMBER IN VARCHAR2 DEFAULT NULL) IS
-   -- 1. 阶段二：预付款发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
+   PROCEDURE PROCESS_PREPAY_INVOICE(ERRBUF                 OUT NOCOPY VARCHAR2,
+                                    RETCODE                OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE         IN VARCHAR2 DEFAULT NULL,
+                                    P_BATCH_NAME           IN VARCHAR2 DEFAULT NULL,
+                                    P_EMS_NAME             IN VARCHAR2 DEFAULT NULL,
+                                    P_CHECK_REQUEST_NUMBER IN VARCHAR2 DEFAULT NULL) IS
+      -- 1. 阶段二：预付款发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
    BEGIN
-      CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG.PROCESS_PREPAY_INVOICE(
-                                                                        ERRBUF => ERRBUF,
-                                                                        RETCODE => RETCODE,
-                                                                        P_COMPANY_CODE => P_COMPANY_CODE,
-                                                                        P_BATCH_NAME => P_BATCH_NAME,
-                                                                        P_EMS_NAME => P_EMS_NAME,
-                                                                        P_CHECK_REQUEST_NUMBER => P_CHECK_REQUEST_NUMBER);
+      CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG.PROCESS_PREPAY_INVOICE(ERRBUF                 => ERRBUF,
+                                                                    RETCODE                => RETCODE,
+                                                                    P_COMPANY_CODE         => P_COMPANY_CODE,
+                                                                    P_BATCH_NAME           => P_BATCH_NAME,
+                                                                    P_EMS_NAME             => P_EMS_NAME,
+                                                                    P_CHECK_REQUEST_NUMBER => P_CHECK_REQUEST_NUMBER);
    END PROCESS_PREPAY_INVOICE;
 
    /* ===============================================================
@@ -275,16 +277,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-06   echizen_hua     Creation
      ===============================================================*/
-      PROCEDURE PROCESS_REIMB_INVOICE(ERRBUF OUT NOCOPY VARCHAR2, RETCODE OUT NOCOPY VARCHAR2, P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL, P_BATCH_NAME IN VARCHAR2 DEFAULT NULL, P_GROUP_ID IN VARCHAR2 DEFAULT NULL, P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL) IS
-   -- 1. 阶段二：应付发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
+   PROCEDURE PROCESS_REIMB_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
+                                   RETCODE        OUT NOCOPY VARCHAR2,
+                                   P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                   P_BATCH_NAME   IN VARCHAR2 DEFAULT NULL,
+                                   P_GROUP_ID     IN VARCHAR2 DEFAULT NULL,
+                                   P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL) IS
+      -- 1. 阶段二：应付发票相关逻辑已迁移到独立包，入口包仅做签名兼容转发。
    BEGIN
-      CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.PROCESS_REIMB_INVOICE(
-                                                                        ERRBUF => ERRBUF,
-                                                                        RETCODE => RETCODE,
-                                                                        P_COMPANY_CODE => P_COMPANY_CODE,
-                                                                        P_BATCH_NAME => P_BATCH_NAME,
-                                                                        P_GROUP_ID => P_GROUP_ID,
-                                                                        P_INVOICE_NUM => P_INVOICE_NUM);
+      CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.PROCESS_REIMB_INVOICE(ERRBUF         => ERRBUF,
+                                                                  RETCODE        => RETCODE,
+                                                                  P_COMPANY_CODE => P_COMPANY_CODE,
+                                                                  P_BATCH_NAME   => P_BATCH_NAME,
+                                                                  P_GROUP_ID     => P_GROUP_ID,
+                                                                  P_INVOICE_NUM  => P_INVOICE_NUM);
    END PROCESS_REIMB_INVOICE;
 
    /*===============================================================
@@ -303,14 +309,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-07   echizen_hua     从原 CUX_AP_PAYMENT_SCHEDULE_PKG.MAIN 迁移独立付款计划入口
      ===============================================================*/
-      PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
-                                       RETCODE      OUT NOCOPY VARCHAR2,
-                                       P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                       P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
-                                       P_USER        IN VARCHAR2 DEFAULT NULL,
-                                       P_ALLOW_FULL_RUN IN VARCHAR2 DEFAULT 'N',
-                                       P_MAX_ROWS    IN NUMBER DEFAULT NULL) IS
-   -- 1. 阶段二：付款计划业务流已迁移到独立包，入口包只做签名兼容转发。
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF           OUT NOCOPY VARCHAR2,
+                                      RETCODE          OUT NOCOPY VARCHAR2,
+                                      P_COMPANY_CODE   IN VARCHAR2 DEFAULT NULL,
+                                      P_INVOICE_NUM    IN VARCHAR2 DEFAULT NULL,
+                                      P_USER           IN VARCHAR2 DEFAULT NULL,
+                                      P_ALLOW_FULL_RUN IN VARCHAR2 DEFAULT 'N',
+                                      P_MAX_ROWS       IN NUMBER DEFAULT NULL) IS
+      -- 1. 阶段二：付款计划业务流已迁移到独立包，入口包只做签名兼容转发。
    BEGIN
       CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.PROCESS_PAYMENT_SCHEDULE(ERRBUF           => ERRBUF,
                                                                     RETCODE          => RETCODE,
@@ -332,12 +338,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    * @Author echizen_hua
    * @Date 2026-05-08
    ===============================================================*/
-      PROCEDURE PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF       OUT NOCOPY VARCHAR2,
-                                          RETCODE      OUT NOCOPY VARCHAR2,
-                                          P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                          P_INVOICE_NUM IN VARCHAR2 DEFAULT NULL,
-                                          P_USER        IN VARCHAR2 DEFAULT NULL) IS
-   -- 1. 阶段二：并发入口仍保留在本包，实际处理下沉到付款计划独立包。
+   PROCEDURE PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF         OUT NOCOPY VARCHAR2,
+                                         RETCODE        OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
+                                         P_USER         IN VARCHAR2 DEFAULT NULL) IS
+      -- 1. 阶段二：并发入口仍保留在本包，实际处理下沉到付款计划独立包。
    BEGIN
       CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.PROCESS_PAYMENT_SCHEDULE_CP(ERRBUF         => ERRBUF,
                                                                        RETCODE        => RETCODE,
@@ -359,10 +365,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.1     2026-05-22   vinsion         日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表
    *     V2.0     2026-07-15   liguanhua       阶段二：业务流下沉到付款确认独立包，本包仅保留入口包装
    ===============================================================*/
-   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
-                                  RETCODE          OUT NOCOPY VARCHAR2,
-                                  P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL) IS
-   -- 1. 阶段二：付款确认业务流已迁移到独立包，入口包只做签名兼容转发。
+   PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF          OUT NOCOPY VARCHAR2,
+                                  RETCODE         OUT NOCOPY VARCHAR2,
+                                  P_BUSINESS_CODE IN VARCHAR2 DEFAULT NULL) IS
+      -- 1. 阶段二：付款确认业务流已迁移到独立包，入口包只做签名兼容转发。
    BEGIN
       CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG.SYNC_PAYMENT_CONFIRM(ERRBUF          => ERRBUF,
                                                                RETCODE         => RETCODE,
@@ -381,11 +387,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V1.0     2026-05-28   vinsion         Creation
    *     V2.0     2026-07-15   liguanhua       阶段二：业务流下沉到取消核销独立包，本包仅保留入口包装
    ===============================================================*/
-   PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF       OUT NOCOPY VARCHAR2,
-                                    RETCODE      OUT NOCOPY VARCHAR2,
+   PROCEDURE PROCESS_PREPAY_UNAPPLY(ERRBUF         OUT NOCOPY VARCHAR2,
+                                    RETCODE        OUT NOCOPY VARCHAR2,
                                     P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_APPLY_NUM  IN VARCHAR2 DEFAULT NULL) IS
-   -- 1. 阶段二：取消核销业务流已迁移到独立包，入口包只做签名兼容转发。
+                                    P_APPLY_NUM    IN VARCHAR2 DEFAULT NULL) IS
+      -- 1. 阶段二：取消核销业务流已迁移到独立包，入口包只做签名兼容转发。
    BEGIN
       CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.PROCESS_PREPAY_UNAPPLY(ERRBUF         => ERRBUF,
                                                                     RETCODE        => RETCODE,
@@ -417,7 +423,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                          RETCODE        OUT NOCOPY VARCHAR2,
                                          P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
                                          P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL) IS
-   -- 1. 阶段二：0 金额付款业务流已迁移到独立包，入口包只做签名兼容转发。
+      -- 1. 阶段二：0 金额付款业务流已迁移到独立包，入口包只做签名兼容转发。
    BEGIN
       CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG.PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         => ERRBUF,
                                                                       RETCODE        => RETCODE,
