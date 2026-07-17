@@ -163,6 +163,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-07-16   echizen_hua       预付款 REMARK 去分行并按字节截断
+     V1.2      2026-07-17   echizen_hua       付款计划 DESCRIPTION 等字段去分行并按字节截断
    ===============================================================*/
 
    G_PKG_NAME   CONSTANT VARCHAR2(30) := 'CUX_DOC_HEC_PCK';
@@ -171,6 +172,17 @@ END CUX_DOC_HEC_PCK;
    G_MAX_RETURN_MSG_LEN CONSTANT PLS_INTEGER := 3500;
    -- 2026-07-16 echizen_hua: 预付款备注 REMARK 表字段 VARCHAR2(240 BYTE)，统一按字节清洗截断。
    G_REMARK_MAX_BYTES CONSTANT PLS_INTEGER := 240;
+   -- 2026-07-17 echizen_hua: 付款计划字符串字段按 CUX_PAYMENT_SCHEDULES 列字节上限清洗截断。
+   G_PS_SOURCE_CODE_MAX_BYTES    CONSTANT PLS_INTEGER := 30;
+   G_PS_SOURCE_ID_MAX_BYTES      CONSTANT PLS_INTEGER := 50;
+   G_PS_EXPENSE_DOC_NUM_MAX_BYTES CONSTANT PLS_INTEGER := 200;
+   G_PS_DESCRIPTION_MAX_BYTES    CONSTANT PLS_INTEGER := 240;
+   G_PS_CURRENCY_CODE_MAX_BYTES  CONSTANT PLS_INTEGER := 15;
+   G_PS_FLAG_MAX_BYTES           CONSTANT PLS_INTEGER := 2;
+   G_PS_INT_STATUS_MAX_BYTES     CONSTANT PLS_INTEGER := 50;
+   G_PS_PAYMENT_METHOD_MAX_BYTES CONSTANT PLS_INTEGER := 25;
+   G_PS_ATTRIBUTE_MAX_BYTES      CONSTANT PLS_INTEGER := 150;
+   G_PS_INT_MES_MAX_BYTES        CONSTANT PLS_INTEGER := 500;
    -- vinsion@2026-05-21 重构：日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表，
    --     移除 G_LOG_ID，接口级别日志统一通过 CUX_ERP_2_HEC_LOG 表记录。
    G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
@@ -4638,6 +4650,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-05-21   vinsion           新增 CURRENT_PAY_AMOUNT 字段解析
+     V1.2      2026-07-17   echizen_hua       字符串字段去分行并按表字节上限截断
    ===============================================================*/
    PROCEDURE PARSE_PAYMENT_SCHEDULES(P_JSON_DATA    IN JSON,
                                      X_SCHEDULE_REC IN OUT CUX_PAYMENT_SCHEDULES%ROWTYPE) IS
@@ -4646,40 +4659,119 @@ END CUX_DOC_HEC_PCK;
 
       X_SCHEDULE_REC.INTERFACE_ID       := EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL;
       -- 1.1 付款计划来源默认按 HEC 接收来源写入，供后续处理包限定来源范围。
-      X_SCHEDULE_REC.SOURCE_CODE        := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_CODE'), G_SOURCE);
-      X_SCHEDULE_REC.SOURCE_ID          := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID');
-      X_SCHEDULE_REC.EXPENSE_DOC_NUM    := JSON_EXT.GET_STRING(P_JSON_DATA, 'EXPENSE_DOC_NUM');
+      -- 1.2 字符串字段统一去分行并按 CUX_PAYMENT_SCHEDULES 列字节上限截断，
+      --     避免超长中文直接赋 %ROWTYPE 触发 ORA-06502 buffer too small。
+      X_SCHEDULE_REC.SOURCE_CODE        := NVL(NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_CODE'),
+                                                                        G_PS_SOURCE_CODE_MAX_BYTES,
+                                                                        'SOURCE_CODE',
+                                                                        'PARSE_PAYMENT_SCHEDULES'),
+                                               G_SOURCE);
+      X_SCHEDULE_REC.SOURCE_ID          := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_ID'),
+                                                                    G_PS_SOURCE_ID_MAX_BYTES,
+                                                                    'SOURCE_ID',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.EXPENSE_DOC_NUM    := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'EXPENSE_DOC_NUM'),
+                                                                    G_PS_EXPENSE_DOC_NUM_MAX_BYTES,
+                                                                    'EXPENSE_DOC_NUM',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
       X_SCHEDULE_REC.PLANNED_PAYMENT_ID := GET_NUMBER_VALUE(P_JSON_DATA, 'PLANNED_PAYMENT_ID');
-      X_SCHEDULE_REC.DESCRIPTION        := JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION');
-      X_SCHEDULE_REC.CURRENCY_CODE      := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
+      X_SCHEDULE_REC.DESCRIPTION        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION'),
+                                                                    G_PS_DESCRIPTION_MAX_BYTES,
+                                                                    'DESCRIPTION',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.CURRENCY_CODE      := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE'),
+                                                                    G_PS_CURRENCY_CODE_MAX_BYTES,
+                                                                    'CURRENCY_CODE',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
       X_SCHEDULE_REC.DUE_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'DUE_DATE');
       X_SCHEDULE_REC.GROSS_AMOUNT       := GET_NUMBER_VALUE(P_JSON_DATA, 'GROSS_AMOUNT');
       X_SCHEDULE_REC.PAYMENT_AMOUNT     := GET_NUMBER_VALUE(P_JSON_DATA, 'PAYMENT_AMOUNT');
       -- vinsion@2026-05-21 新增：解析本次支付金额
       X_SCHEDULE_REC.CURRENT_PAY_AMOUNT := GET_NUMBER_VALUE(P_JSON_DATA, 'CURRENT_PAY_AMOUNT');
-      X_SCHEDULE_REC.FROZEN_FLAG        := JSON_EXT.GET_STRING(P_JSON_DATA, 'FROZEN_FLAG');
-      X_SCHEDULE_REC.UPDATE_FLAG        := JSON_EXT.GET_STRING(P_JSON_DATA, 'UPDATE_FLAG');
-      X_SCHEDULE_REC.INT_STATUS         := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_STATUS'), G_NEW_STATUS);
+      X_SCHEDULE_REC.FROZEN_FLAG        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'FROZEN_FLAG'),
+                                                                    G_PS_FLAG_MAX_BYTES,
+                                                                    'FROZEN_FLAG',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.UPDATE_FLAG        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'UPDATE_FLAG'),
+                                                                    G_PS_FLAG_MAX_BYTES,
+                                                                    'UPDATE_FLAG',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.INT_STATUS         := NVL(NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_STATUS'),
+                                                                        G_PS_INT_STATUS_MAX_BYTES,
+                                                                        'INT_STATUS',
+                                                                        'PARSE_PAYMENT_SCHEDULES'),
+                                               G_NEW_STATUS);
       X_SCHEDULE_REC.PAYMENT_PRIORITY   := GET_NUMBER_VALUE(P_JSON_DATA, 'PAYMENT_PRIORITY');
-      X_SCHEDULE_REC.PAYMENT_METHOD     := JSON_EXT.GET_STRING(P_JSON_DATA, 'PAYMENT_METHOD');
-      X_SCHEDULE_REC.ATTRIBUTE1         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1');
-      X_SCHEDULE_REC.ATTRIBUTE2         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2');
-      X_SCHEDULE_REC.ATTRIBUTE3         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3');
-      X_SCHEDULE_REC.ATTRIBUTE4         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE4');
-      X_SCHEDULE_REC.ATTRIBUTE5         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE5');
-      X_SCHEDULE_REC.ATTRIBUTE6         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE6');
-      X_SCHEDULE_REC.ATTRIBUTE7         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE7');
-      X_SCHEDULE_REC.ATTRIBUTE8         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE8');
-      X_SCHEDULE_REC.ATTRIBUTE9         := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9');
-      X_SCHEDULE_REC.ATTRIBUTE10        := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10');
-      X_SCHEDULE_REC.ATTRIBUTE11        := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11');
-      X_SCHEDULE_REC.ATTRIBUTE12        := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12');
-      X_SCHEDULE_REC.ATTRIBUTE13        := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13');
-      X_SCHEDULE_REC.ATTRIBUTE14        := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14');
-      X_SCHEDULE_REC.ATTRIBUTE15        := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15');
+      X_SCHEDULE_REC.PAYMENT_METHOD     := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'PAYMENT_METHOD'),
+                                                                    G_PS_PAYMENT_METHOD_MAX_BYTES,
+                                                                    'PAYMENT_METHOD',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE1         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE1',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE2         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE2',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE3         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE3',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE4         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE4'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE4',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE5         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE5'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE5',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE6         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE6'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE6',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE7         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE7'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE7',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE8         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE8'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE8',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE9         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE9',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE10        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE10',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE11        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE11',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE12        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE12',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE13        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE13',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE14        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE14',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
+      X_SCHEDULE_REC.ATTRIBUTE15        := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15'),
+                                                                    G_PS_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE15',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
       X_SCHEDULE_REC.VENDOR_ID          := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_ID');
       X_SCHEDULE_REC.ORG_ID             := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
-      X_SCHEDULE_REC.INT_MES            := JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_MES');
+      X_SCHEDULE_REC.INT_MES            := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'INT_MES'),
+                                                                    G_PS_INT_MES_MAX_BYTES,
+                                                                    'INT_MES',
+                                                                    'PARSE_PAYMENT_SCHEDULES');
       X_SCHEDULE_REC.VENDOR_SITE_ID     := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
 
       X_SCHEDULE_REC.CREATION_DATE     := SYSDATE;
