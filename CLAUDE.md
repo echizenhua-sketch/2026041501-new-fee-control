@@ -205,6 +205,10 @@ CREATE OR REPLACE PACKAGE BODY "<SCHEMA>"."<PACKAGE_NAME>" IS
 ### 8.6 EBS PROD 编译必须使用 Skill
 
 - 任何把 `.pck`、`.sql`、`.pls`、`.pks`、`.pkb` 编译、执行或发布到 EBS PROD 的操作，必须先使用 `$ebs-prod-compile` skill，并按该 skill 的 Git gate、Target gate、Precheck、执行、验证和清理流程执行。
+- Skill 路径（`skills-custom` / customer skill 目录，不在默认 `~/.codex/skills`）：
+  - `C:\Users\liguanghua\.codex\skills-custom\ebs-prod-compile\SKILL.md`
+  - 使用前必须先读取该 `SKILL.md` 全文，再执行 PROD 编译。
+  - 若当前会话 skills 列表未暴露该 skill，仍按上述绝对路径打开并遵循其流程，禁止因“列表里没有”而跳过。
 - 使用 `mcp__oracle_ebs_prod` 访问 PROD 时，默认必须通过 `@to_ebs_prod_apps` DBLink 查询或执行；执行前必须确认目标为 `PROD.AULDEY.COM / PRODCDB / APPS`。
 - 禁止在未确认连接上下文为 PROD 的情况下，直接使用 `mcp__oracle_ebs_prod.compile_staged_file` 编译 PROD 包；当前项目该工具可能落在 UAT 本地连接。
 - PROD 编译后必须查询 `ALL_OBJECTS@to_ebs_prod_apps` 和 `ALL_ERRORS@to_ebs_prod_apps` 验证结果；如临时创建辅助对象，必须在收尾时删除并复查无残留。
