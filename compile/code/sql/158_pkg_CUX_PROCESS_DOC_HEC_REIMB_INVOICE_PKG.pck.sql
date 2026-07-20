@@ -16,6 +16,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出应付发票流程。
    *     V1.1     2026-07-16  echizen_hua      自动核销 FREEZE/RELEASE 传入统一 LOCK_REQUEST_ID
    *     V1.2     2026-07-20  echizen_hua      费用类 PO 行(LINE_TYPE_ID=1020)按 ATTRIBUTE7 取 SKU 匹配接收
+   *     V1.3     2026-07-20  echizen_hua      费用类 PO 匹配成功后写 AP 接口不回写物料ID，仅回写物料描述
    *===============================================================*/
 
 /*===============================================================
@@ -280,19 +281,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 PS.MATCHING_BASIS,
                 SH.RECEIPT_NUM            RECEIPT_NUMBER,
                 PS.SHIP_TO_LOCATION_ID,
-                -- 1.1 有效物料 ID：标准行取 ITEM_ID；费用行(LINE_TYPE_ID=1020)优先 ITEM_ID，为空取 ATTRIBUTE7
-                CASE
-                   WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
-                      NVL(PL.ITEM_ID,
-                          CASE
-                             WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
-                                TO_NUMBER(TRIM(PL.ATTRIBUTE7))
-                             ELSE
-                                NULL
-                          END)
-                   ELSE
-                      PL.ITEM_ID
-                END                       INVENTORY_ITEM_ID,
+                -- 1.1 回写 AP 接口的物料 ID：始终取 PO 行 ITEM_ID。
+                --     费用行 ITEM_ID 通常为空，只传物料描述，避免 AP 导入 INCONSISTENT PO LINE INFO。
+                --     匹配过滤仍用下方 JOIN 的有效物料（ATTRIBUTE7）。
+                PL.ITEM_ID                INVENTORY_ITEM_ID,
                 PL.ITEM_DESCRIPTION,
                 NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE
            FROM RCV_TRANSACTIONS             RT,
@@ -1552,6 +1544,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   END IF;
 
                   -- 12.A.2.3 写入 AP 发票行开放接口（MATCH_OPTION='R'）。
+                  --         费用类 PO 行 INVENTORY_ITEM_ID 为空，仅传 ITEM_DESCRIPTION。
                   L_VALID_RT_COUNT := L_VALID_RT_COUNT + 1;
                   V_LINE_NO        := V_LINE_NO + 1;
                   BEGIN
