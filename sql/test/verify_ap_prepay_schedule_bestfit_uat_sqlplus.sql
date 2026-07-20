@@ -1,5 +1,5 @@
 -- ============================================================================
--- 功能：UAT 真实造数验证 AP_PREPAY_PKG.Update_Payment_Schedule APPLICATION best-fit
+-- 功能：UAT 真实造数验证 AP_PREPAY_PKG.Update_Payment_Schedule APPLICATION smallest-remaining-first
 -- 作者：echizen_hua
 -- 日期：2026-07-20
 -- 说明：
@@ -17,7 +17,7 @@ SET VERIFY OFF
 SET DEFINE OFF
 
 PROMPT ============================================================
-PROMPT UAT verify Update_Payment_Schedule APPLICATION best-fit
+PROMPT UAT verify Update_Payment_Schedule APPLICATION smallest-remaining-first
 PROMPT ============================================================
 
 DECLARE
@@ -304,22 +304,20 @@ BEGIN
   RUN_CASE('T1_same_due_hit_small', 4000, 1000,
            V_PN, V_GROSS, V_REMAIN, V_ST, V_HOLD, V_DUE, V_EXP_R, V_EXP_S, TRUE);
 
-  -- T2: best-fit prefers a single sufficient line over sequential small-line drain
-  -- apply 2500, lines 1000/3000 => only pn2 sufficient, pn2=500, pn1 untouched
+  -- T2: always reduce smaller remaining first, then chain
+  -- apply 2500, lines 1000/3000 => pn1=0, pn2=3000-1500=1500
   A2(V_PN, 1, 2); A2(V_GROSS, 1000, 3000); A2(V_REMAIN, 1000, 3000);
   S2(V_ST, 'N', 'N'); S2(V_HOLD, 'N', 'N'); A2(V_DUE, 0, 0);
-  A2(V_EXP_R, 1000, 500); S2(V_EXP_S, 'N', 'P');
-  RUN_CASE('T2_prefer_sufficient_line', 4000, 2500,
+  A2(V_EXP_R, 0, 1500); S2(V_EXP_S, 'Y', 'P');
+  RUN_CASE('T2_small_first_then_chain', 4000, 2500,
            V_PN, V_GROSS, V_REMAIN, V_ST, V_HOLD, V_DUE, V_EXP_R, V_EXP_S, TRUE);
 
-  -- T2B: no single line sufficient => chain by payment_num among insufficient
-  -- apply 3500, lines 1000/2000 => pn1=0, pn2=0? wait 1000+2000=3000 < 3500, need larger
-  -- use 1000/3000 apply 3500: both? 1000 insufficient, 3000 insufficient, chain
-  -- pn1 case2 ->0 remain_apply=2500; pn2 case1 3000-2500=500
+  -- T2B: no single line covers full amount => continue chain
+  -- apply 3500, lines 1000/3000 => pn1=0, pn2=3000-2500=500
   A2(V_PN, 1, 2); A2(V_GROSS, 1000, 3000); A2(V_REMAIN, 1000, 3000);
   S2(V_ST, 'N', 'N'); S2(V_HOLD, 'N', 'N'); A2(V_DUE, 0, 0);
   A2(V_EXP_R, 0, 500); S2(V_EXP_S, 'Y', 'P');
-  RUN_CASE('T2B_chain_when_no_single_fit', 4000, 3500,
+  RUN_CASE('T2B_chain_when_small_not_enough', 4000, 3500,
            V_PN, V_GROSS, V_REMAIN, V_ST, V_HOLD, V_DUE, V_EXP_R, V_EXP_S, TRUE);
 
   -- T3: single line
@@ -350,14 +348,14 @@ BEGIN
   RUN_CASE('T6_unapply_restore', 4000, 1200,
            V_PN, V_GROSS, V_REMAIN, V_ST, V_HOLD, V_DUE, V_EXP_R, V_EXP_S, TRUE);
 
-  -- T7: large first payment_num, best-fit still hits exact small line
+  -- T7: large first payment_num, smallest remaining still hits small line first
   A2(V_PN, 1, 2); A2(V_GROSS, 3000, 1000); A2(V_REMAIN, 3000, 1000);
   S2(V_ST, 'N', 'N'); S2(V_HOLD, 'N', 'N'); A2(V_DUE, 0, 0);
   A2(V_EXP_R, 3000, 0); S2(V_EXP_S, 'N', 'Y');
   RUN_CASE('T7_bestfit_not_payment_num', 4000, 1000,
            V_PN, V_GROSS, V_REMAIN, V_ST, V_HOLD, V_DUE, V_EXP_R, V_EXP_S, TRUE);
 
-  -- T8: status P preferred over N before best-fit
+  -- T8: status P preferred over N before remaining sort
   A2(V_PN, 1, 2); A2(V_GROSS, 2000, 3000); A2(V_REMAIN, 2000, 2000);
   S2(V_ST, 'N', 'P'); S2(V_HOLD, 'N', 'N'); A2(V_DUE, 0, 0);
   A2(V_EXP_R, 2000, 1500); S2(V_EXP_S, 'N', 'P');
@@ -369,7 +367,7 @@ BEGIN
   LOG_MSG('============================================================');
 
   IF G_FAIL > 0 THEN
-    RAISE_APPLICATION_ERROR(-20002, 'best-fit UAT failed, fail_count=' || G_FAIL);
+    RAISE_APPLICATION_ERROR(-20002, 'smallest-remaining UAT failed, fail_count=' || G_FAIL);
   END IF;
 END;
 /

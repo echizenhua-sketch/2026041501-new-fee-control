@@ -5040,11 +5040,11 @@ END Update_PO_Receipt_Info;
   Author      :   echizen_hua
   Created     :   2026-07-20
   Purpose     :   Update payment schedule remaining after prepay apply/unapply
-  Description :   APPLICATION order adds best-fit and payment_num determinism
+  Description :   APPLICATION order adds smallest-remaining-first and payment_num determinism
   Update History
   Version    Date         Name             Description
   --------  ----------   ---------------   --------------------
-  V1.0      2026-07-20   echizen_hua       APPLICATION best-fit sort
+  V1.0      2026-07-20   echizen_hua       APPLICATION smallest-remaining-first sort
 ===============================================================*/
 FUNCTION Update_Payment_Schedule(
           p_invoice_id              IN      NUMBER,
@@ -5073,9 +5073,9 @@ RETURN BOOLEAN IS
 
 /*----------------------------------------------------------------------------
   1. Schedules cursor selects updatable payment schedule lines by appl type
-  2. APPLICATION order keeps standard hold/due/status, then best-fit:
-     prefer smallest remaining among lines with remaining >= apply amount,
-     avoid undeterministic hit on larger line when due_date ties (BG260700607)
+  2. APPLICATION order keeps standard hold/due/status, then smallest remaining first:
+     always reduce smaller amount_remaining lines first; if not enough, chain to next
+     (BG260700607: avoid undeterministic hit on larger line when due_date ties)
   3. APPLICATION final key payment_num ASC for reproducibility
   4. UNAPPLICATION order remains Oracle standard
 ----------------------------------------------------------------------------*/
@@ -5103,15 +5103,9 @@ SELECT  aps.payment_num,
           DECODE(p_appl_type,
                  'UNAPPLICATION', DECODE(aps.hold_flag,'N',1,'Y',2,3),
                   DECODE(NVL(aps.payment_status_flag,'N'),'P',1,'N',2,3)),
-          -- echizen_hua@2026-07-20: APPLICATION best-fit, smallest sufficient line first
+          -- echizen_hua@2026-07-20: APPLICATION always smaller remaining first, then chain
           DECODE(p_appl_type,
-                 'APPLICATION',
-                 CASE
-                   WHEN aps.amount_remaining >= p_apply_amount THEN
-                     aps.amount_remaining
-                   ELSE
-                     999999999999999
-                 END,
+                 'APPLICATION', aps.amount_remaining,
                  NULL),
           -- echizen_hua@2026-07-20: APPLICATION tie-break by payment_num ASC
           DECODE(p_appl_type,
