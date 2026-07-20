@@ -14,6 +14,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出应付发票流程。
+   *     V1.1     2026-07-16  echizen_hua      自动核销 FREEZE/RELEASE 传入统一 LOCK_REQUEST_ID
+   *     V1.2     2026-07-20  echizen_hua      费用类 PO 行(LINE_TYPE_ID=1020)按 ATTRIBUTE7 取 SKU 匹配接收
    *===============================================================*/
 
 /*===============================================================
@@ -78,6 +80,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    G_FK_PROXY_CODE  CONSTANT VARCHAR2(20) := 'N_HEC';
    G_PS_PROXY_CODE  CONSTANT VARCHAR2(20) := 'PS';
    G_RMA_PROXY_CODE CONSTANT VARCHAR2(20) := 'OM_RMA';
+   -- 费用类 PO 行类型：该类型行 ITEM_ID 常为空，SKU 物料 ID 存于 ATTRIBUTE7。
+   G_EXPENSE_LINE_TYPE_ID CONSTANT NUMBER := 1020;
 
    TYPE T_RECEIPT_LINE_REC IS RECORD(
       RCV_TRANSACTION_ID    NUMBER,
@@ -263,6 +267,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
 
       -- 1. 候选接收事务查询：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 第 1182 行过滤口径一致，
       --    通过可选 PO 号 + 可选物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
+      -- 1.0 V1.2 2026-07-20：费用类 PO 行(LINE_TYPE_ID=1020) ITEM_ID 为空时，用 ATTRIBUTE7 作为 SKU 物料 ID。
       FOR R IN (
          SELECT RT.TRANSACTION_ID         RCV_TRANSACTION_ID,
                 RT.PO_HEADER_ID,
@@ -275,7 +280,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 PS.MATCHING_BASIS,
                 SH.RECEIPT_NUM            RECEIPT_NUMBER,
                 PS.SHIP_TO_LOCATION_ID,
-                PL.ITEM_ID                INVENTORY_ITEM_ID,
+                -- 1.1 有效物料 ID：标准行取 ITEM_ID；费用行(LINE_TYPE_ID=1020)优先 ITEM_ID，为空取 ATTRIBUTE7
+                CASE
+                   WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
+                      NVL(PL.ITEM_ID,
+                          CASE
+                             WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
+                                TO_NUMBER(TRIM(PL.ATTRIBUTE7))
+                             ELSE
+                                NULL
+                          END)
+                   ELSE
+                      PL.ITEM_ID
+                END                       INVENTORY_ITEM_ID,
                 PL.ITEM_DESCRIPTION,
                 NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE
            FROM RCV_TRANSACTIONS             RT,
@@ -289,7 +306,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             AND RT.PO_HEADER_ID          = PH.PO_HEADER_ID
             AND RT.PO_LINE_ID            = PL.PO_LINE_ID
             AND RT.PO_LINE_LOCATION_ID   = PS.LINE_LOCATION_ID
-            AND PL.ITEM_ID               = MSI.INVENTORY_ITEM_ID
+            -- 1.2 物料关联改为有效物料 ID，支持费用类 PO 行 ATTRIBUTE7 存 SKU
+            AND MSI.INVENTORY_ITEM_ID    =
+                CASE
+                   WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
+                      NVL(PL.ITEM_ID,
+                          CASE
+                             WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
+                                TO_NUMBER(TRIM(PL.ATTRIBUTE7))
+                             ELSE
+                                NULL
+                          END)
+                   ELSE
+                      PL.ITEM_ID
+                END
             AND PS.SHIP_TO_ORGANIZATION_ID = MP.ORGANIZATION_ID
             -- 物料走主组织 SEGMENT1：与项目内 CUX_AP_INVOICE_MATCH_PVT 一致
             AND MSI.ORGANIZATION_ID      = MP.MASTER_ORGANIZATION_ID
@@ -333,6 +363,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       END LOOP;
 
       -- 3. 仅记录命中数量到日志，由调用方根据 COUNT=0 抛错（错误码 1042）。
+      -- 3.1 记录命中数量与关键过滤条件；费用行有效物料来自 ITEM_ID/ATTRIBUTE7。
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
          P_MSG => 'GET_PO_RECEIPT_LINES 命中候选接收事务数=' || L_IDX ||
                   '，PO_NUMBER=' || P_PO_NUMBER ||
@@ -341,6 +372,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   '，VENDOR_SITE_ID=' || P_VENDOR_SITE_ID ||
                   '，ORG_ID=' || P_ORG_ID ||
                   '，CURRENCY=' || P_CURRENCY_CODE ||
+                  '，EXPENSE_LINE_TYPE_ID=' || G_EXPENSE_LINE_TYPE_ID ||
                   '，DATE=' || TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') ||
                   '~' || TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD'),
          P_MODULE => 'GET_PO_RECEIPT_LINES',
@@ -2196,12 +2228,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          -- V1.1 2026-05-07 echizen_hua: 自动核销也统一使用 OBJECT_VERSION_NUMBER/REQUEST_ID 锁单，
          -- 避免应付发票请求与独立预付款核销请求并发时重复处理同一核销关系。
          -- 18.1 应付发票重跑时允许重新锁定 ERROR/UNPROCESS/VALIDATE_FAILED/FAILED 等可重试核销关系。
+         -- V1.1 2026-07-16 echizen_hua: FREEZE/PROCESS_ONE/RELEASE 统一传入应付包锁请求号，
+         -- 避免核销包首次加载时 CONC_REQUEST_ID 已漂移导致只锁定不处理。
          CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.FREEZE_PREPAY_APPLY_DATA(X_RETURN_STATUS => L_PREPAY_LOCK_STATUS,
                                   X_MSG_DATA      => L_PREPAY_LOCK_MSG,
                                   X_LOCK_COUNT    => L_PREPAY_LOCK_COUNT,
                                   P_COMPANY_CODE  => R_INVOICES_H.SHORT_CODE,
                                   P_APPLY_NUM     => V_INVOICE_NUMBER,
-                                  P_ONLY_NEW      => 'N');
+                                  P_ONLY_NEW      => 'N',
+                                  P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
 
          IF L_PREPAY_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
             APPEND_POST_PROCESS_MSG('发票核销锁定失败，请到ERP系统手工提交核销请求.发票编码：' ||
@@ -2219,11 +2254,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                         P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
 
                CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                         P_RELEASE_MSG  => '应付发票自动核销结束，释放本请求锁定');
+                                         P_RELEASE_MSG  => '应付发票自动核销结束，释放本请求锁定',
+                                         P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
             EXCEPTION
                WHEN OTHERS THEN
                   CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG.RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                            P_RELEASE_MSG  => '应付发票自动核销异常，释放本请求锁定');
+                                            P_RELEASE_MSG  => '应付发票自动核销异常，释放本请求锁定',
+                                            P_LOCK_REQUEST_ID => L_PREPAY_LOCK_REQUEST_ID);
                   L_PREPAY_RETCODE := '2';
                   L_PREPAY_ERRBUF  := '应付发票自动核销异常：' || SQLCODE || SQLERRM;
             END;
