@@ -16,6 +16,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" IS
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出预付款发票流程。
    *     V1.1     2026-07-16  echizen_hua      预付款发票已导入后批控制清空失败不阻断，对齐应付发票口径，终态仍回写 COMPLETE。
    *     V1.2     2026-07-16  echizen_hua      AP发票导入成功即回写 COMPLETE；验证/付款计划仅后置，失败只记提示不回落状态。
+   *     V1.3     2026-07-21  echizen_hua      后置创建付款计划传入统一 LOCK_REQUEST_ID
    *===============================================================*/
 
 /*===============================================================
@@ -1299,13 +1300,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
 
          -- 17.3 后置创建/关联付款计划行；失败只记提示，不改变 COMPLETE。
          --      AP 发票号使用 EMS_CHECK_NUM；付款计划接口单号使用 CHECK_REQUEST_NUMBER。
+         -- V1.3 2026-07-21 echizen_hua: 与核销/应付一致，传入预付包锁请求号，避免付款计划包锁号漂移写负 SID
          CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.PROCESS_REIMB_PAYMENT_SCHEDULE(X_RETURN_STATUS    => X_RETURN_STATUS,
                                         X_RETURN_MSG       => X_RETURN_MSG,
                                         X_ERR_COUNT        => X_ERR_COUNT,
                                         P_COMPANY_CODE     => R_PREPAY_H.SHORT_CODE,
                                         P_ORG_ID           => P_ORG_ID,
                                         P_INVOICE_NUM      => R_PREPAY_H.EMS_CHECK_NUM,
-                                        P_PAY_SCHEDULE_NUM => R_PREPAY_H.CHECK_REQUEST_NUMBER);
+                                        P_PAY_SCHEDULE_NUM => R_PREPAY_H.CHECK_REQUEST_NUMBER,
+                                        P_LOCK_REQUEST_ID  => P_LOCK_REQUEST_ID);
          IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS OR NVL(X_ERR_COUNT, 0) > 0 THEN
             V_ERROR_MSG := SUBSTRB(V_ERROR_MSG ||
                                    '；付款计划后置处理失败：' ||

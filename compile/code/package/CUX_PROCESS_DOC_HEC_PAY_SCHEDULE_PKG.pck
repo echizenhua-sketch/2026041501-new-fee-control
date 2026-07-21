@@ -15,6 +15,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出付款计划流程。
    *     V1.1     2026-07-16  echizen_hua      CREATE 非冻结行物理合并；汇总校验改合并金额。
+   *     V1.2     2026-07-21  echizen_hua      FREEZE/RELEASE/后置创建支持传入 LOCK_REQUEST_ID；锁号优先实时 CONC_REQUEST_ID。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -36,7 +37,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                             P_ORG_ID        IN NUMBER,
                                             P_INVOICE_NUM   IN VARCHAR2,
                                             P_USER          IN VARCHAR2 DEFAULT NULL,
-                                            P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL);
+                                            P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL,
+                                            P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
    PROCEDURE CREATE_PAY_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                              X_RETURN_MSG    OUT VARCHAR2,
                              X_ERR_COUNT     OUT NUMBER,
@@ -66,9 +68,11 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                        P_COMPANY_CODE  IN NUMBER,
                                        P_INVOICE_NUM   IN VARCHAR2,
                                        P_USER          IN VARCHAR2,
-                                       P_MAX_ROWS      IN NUMBER DEFAULT NULL);
+                                       P_MAX_ROWS      IN NUMBER DEFAULT NULL,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
    PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2);
+                                       P_RELEASE_MSG  IN VARCHAR2,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
 
 END CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG;
 /
@@ -107,12 +111,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          NULL;
    END LOG_PAY_SCHEDULE;
    FUNCTION GET_PAY_SCHED_LOCK_REQUEST_ID RETURN NUMBER IS
-      L_REQUEST_ID NUMBER;
+      L_REQUEST_ID           NUMBER;
+      L_LIVE_CONC_REQUEST_ID NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
    BEGIN
-      -- 并发程序运行时统一使用包级请求 ID，确保锁定、处理、释放三段链路使用同一请求号。
-      IF NVL(G_REQUEST_ID, -1) >= 0 THEN
+      -- 1. 优先实时并发请求号，避免包级 CONSTANT 在会话复用/跨包加载时冻结为 -1。
+      IF NVL(L_LIVE_CONC_REQUEST_ID, -1) >= 0 THEN
+         L_REQUEST_ID := L_LIVE_CONC_REQUEST_ID;
+      -- 2. 回退包级请求 ID（首次加载时的并发号）。
+      ELSIF NVL(G_REQUEST_ID, -1) >= 0 THEN
          L_REQUEST_ID := G_REQUEST_ID;
-      -- 本地脚本或手工调试没有并发请求号时，使用负 SID 避免与真实请求号冲突。
+      -- 3. 本地脚本或手工调试没有并发请求号时，使用负 SID 避免与真实请求号冲突。
       ELSE
          L_REQUEST_ID := -1 * TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'));
       END IF;
@@ -623,11 +631,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                        P_COMPANY_CODE  IN NUMBER,
                                        P_INVOICE_NUM   IN VARCHAR2,
                                        P_USER          IN VARCHAR2,
-                                       P_MAX_ROWS      IN NUMBER DEFAULT NULL) IS
+                                       P_MAX_ROWS      IN NUMBER DEFAULT NULL,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
        TYPE T_INTERFACE_ID_TBL IS TABLE OF CUX_PAYMENT_SCHEDULES.INTERFACE_ID%TYPE INDEX BY PLS_INTEGER;
 
        L_INTERFACE_IDS   T_INTERFACE_ID_TBL;
-       L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+       -- V1.2 2026-07-21 echizen_hua: 允许调用方传入锁请求号，避免跨包首次加载时 CONC_REQUEST_ID 漂移
+       L_LOCK_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PAY_SCHED_LOCK_REQUEST_ID);
        L_LOCK_ARRAY_SIZE NUMBER := 200;
        L_LOCK_LOOP_BOOL  BOOLEAN;
        L_FETCH_LIMIT     NUMBER;
@@ -772,8 +782,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'FREEZE_PAY_SCHEDULE_DATA', P_PACKAGE_NAME => G_PKG_NAME);
    END FREEZE_PAY_SCHEDULE_DATA;
    PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2) IS
-      L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+                                       P_RELEASE_MSG  IN VARCHAR2,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+      -- V1.2 2026-07-21 echizen_hua: 与 FREEZE 使用同一传入锁请求号，防止跨包锁号不一致导致无法释放
+      L_LOCK_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PAY_SCHED_LOCK_REQUEST_ID);
       PRAGMA AUTONOMOUS_TRANSACTION;
    -- RELEASE_PAY_SCHEDULE_LOCK 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -2920,11 +2932,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                             P_ORG_ID        IN NUMBER,
                                             P_INVOICE_NUM   IN VARCHAR2,
                                             P_USER          IN VARCHAR2 DEFAULT NULL,
-                                            P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL) IS
+                                            P_PAY_SCHEDULE_NUM IN VARCHAR2 DEFAULT NULL,
+                                            P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
       L_LOCK_STATUS     VARCHAR2(1);
       L_LOCK_MSG        VARCHAR2(4000);
       L_LOCK_COUNT      NUMBER := 0;
-      L_LOCK_REQUEST_ID NUMBER := GET_PAY_SCHED_LOCK_REQUEST_ID;
+      -- V1.2 2026-07-21 echizen_hua: 优先使用应付/预付发票包传入的统一锁请求号
+      L_LOCK_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PAY_SCHED_LOCK_REQUEST_ID);
       L_PAY_SCHEDULE_NUM VARCHAR2(240) := NVL(P_PAY_SCHEDULE_NUM, P_INVOICE_NUM);
    -- PROCESS_REIMB_PAYMENT_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -2937,6 +2951,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
               '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
               '，P_PAY_SCHEDULE_NUM=' || L_PAY_SCHEDULE_NUM ||
               '，P_USER=' || P_USER ||
+              '，P_LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE') ||
               '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
 
       -- 1. 先锁定当前发票对应的付款计划中间表行，避免独立付款计划请求同时处理同一张发票。
@@ -2946,7 +2961,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                X_LOCK_COUNT    => L_LOCK_COUNT,
                                P_COMPANY_CODE  => P_COMPANY_CODE,
                                P_INVOICE_NUM   => L_PAY_SCHEDULE_NUM,
-                               P_USER          => P_USER);
+                               P_USER          => P_USER,
+                               P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
 
       IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
          X_RETURN_STATUS := 'E';
@@ -2974,12 +2990,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
 
       -- 3. 正常出口释放当前请求锁；SUCCESS/FAILED 的业务结果由 CREATE_PAY_SCHEDULE 已经回写，不在解锁时覆盖。
       RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
-                                P_RELEASE_MSG  => '应付发票后置付款计划创建结束，释放本请求锁定');
+                                P_RELEASE_MSG  => '应付发票后置付款计划创建结束，释放本请求锁定',
+                                P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
 
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票后置创建付款计划结束，P_INVOICE_NUM=' || P_INVOICE_NUM ||
               '，P_PAY_SCHEDULE_NUM=' || L_PAY_SCHEDULE_NUM ||
               '，X_RETURN_STATUS=' || X_RETURN_STATUS ||
               '，X_ERR_COUNT=' || X_ERR_COUNT ||
+              '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID ||
               '，X_RETURN_MSG=' || X_RETURN_MSG, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
    EXCEPTION
       WHEN OTHERS THEN
@@ -2991,7 +3009,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_RETURN_MSG, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
          -- 4. 异常出口也释放本请求锁，防止付款计划中间表长期保留 OBJECT_VERSION_NUMBER=2。
          RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
-                                   P_RELEASE_MSG  => X_RETURN_MSG);
+                                   P_RELEASE_MSG  => X_RETURN_MSG,
+                                   P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
    END PROCESS_REIMB_PAYMENT_SCHEDULE;
    PROCEDURE VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       IN VARCHAR2,
                                               P_DOC_TYPE      IN VARCHAR2,
@@ -3177,13 +3196,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                P_COMPANY_CODE  => L_COMPANY_CODE,
                                P_INVOICE_NUM   => P_INVOICE_NUM,
                                P_USER          => P_USER,
-                               P_MAX_ROWS      => P_MAX_ROWS);
+                               P_MAX_ROWS      => P_MAX_ROWS,
+                               P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
 
       IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
          RETCODE := '2';
          ERRBUF  := L_LOCK_MSG;
          RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
-                                   P_RELEASE_MSG  => 'HEC 付款计划锁定失败，释放本请求锁定');
+                                   P_RELEASE_MSG  => 'HEC 付款计划锁定失败，释放本请求锁定',
+                                   P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
          -- 返回当前计算或处理结果，供上层流程继续判断。
          RETURN;
@@ -3349,7 +3370,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       END IF;
 
       RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
-                                P_RELEASE_MSG  => 'HEC 付款计划流程结束，释放本请求锁定');
+                                P_RELEASE_MSG  => 'HEC 付款计划流程结束，释放本请求锁定',
+                                P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
       CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
    EXCEPTION
@@ -3364,7 +3386,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          -- 8. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
          BEGIN
             RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID => NULL,
-                                      P_RELEASE_MSG  => ERRBUF);
+                                      P_RELEASE_MSG  => ERRBUF,
+                                      P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
          EXCEPTION
             WHEN OTHERS THEN
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '异常退出时释放 HEC 付款计划锁失败：' || SQLCODE || SQLERRM, P_MODULE => 'PROCESS_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
