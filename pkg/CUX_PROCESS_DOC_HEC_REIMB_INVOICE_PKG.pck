@@ -18,6 +18,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V1.2     2026-07-20  echizen_hua      费用类 PO 行(LINE_TYPE_ID=1020)按 ATTRIBUTE7 取 SKU 匹配接收
    *     V1.3     2026-07-20  echizen_hua      费用类 PO 匹配成功后写 AP 接口不回写物料ID，仅回写物料描述
    *     V1.4     2026-07-21  echizen_hua      后置创建付款计划传入统一 LOCK_REQUEST_ID
+   *     V1.5     2026-07-21  echizen_hua      匹配接收允许已取消发运行上的未开票接收
    *===============================================================*/
 
 /*===============================================================
@@ -321,10 +322,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             AND SH.RECEIPT_SOURCE_CODE   = 'VENDOR'
             AND PH.TYPE_LOOKUP_CODE      = 'STANDARD'
             AND PS.APPROVED_FLAG         = 'Y'
-            -- 排除已关闭/取消的 PO 头与发运行
+            -- 排除已关闭的 PO 头与发运行
+            -- 1.3 V1.5 2026-07-21 echizen_hua: 放开发运行 CANCEL_FLAG 限制。
+            --     发运行取消剩余未交数量后，已接收未开票事务仍挂在原发运行上，需允许匹配开票
+            --     （如 BG260701521 / PO 26051800025）。仍排除 CLOSED / CLOSED FOR INVOICE / FINALLY CLOSED。
             AND NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED')
             AND NVL(PS.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'CLOSED FOR INVOICE', 'FINALLY CLOSED')
-            AND NVL(PS.CANCEL_FLAG, 'N')    = 'N'
             -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
             AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
