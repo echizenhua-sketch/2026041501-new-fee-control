@@ -33,6 +33,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.4     2026-07-16   echizen_hua 付款确认游标单次推送上限 ROWNUM 5 -> 100
    *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
    *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
+   *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -180,6 +181,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.7     2026-07-16   echizen_hua 付款确认游标按发票号+公司编码对齐，避免 ATTRIBUTE2 串票
    *     V1.8     2026-07-16   echizen_hua PAYMENT_TIME 改为取 AC.LAST_UPDATE_DATE
    *     V1.9     2026-07-16   echizen_hua ATTRIBUTE2 支持 SOURCE_ID 以-拼接匹配
+   *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -237,11 +239,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                     AND AIP.CHECK_ID = AC.CHECK_ID
                     -- 1.1 CREDIT 贷项通知单不回传费控
                     AND NVL(AI.INVOICE_TYPE_LOOKUP_CODE, '#') <> 'CREDIT'
-                    -- 1.2 贷项发票(REIMB.ATTRIBUTE3=反冲发票号)及其反冲发票都不回传费控
+                    -- 1.2 仅 CREDIT 贷项接口发票的 ATTRIBUTE3 反冲关系排除，避免未结初始化等业务 ATTRIBUTE3 误伤
+                    -- 1.2.1 V1.10 2026-07-22 echizen_hua: 增加 INVOICE_TYPE_LOOKUP_CODE='CREDIT' 限定
                     AND NOT EXISTS
                   (SELECT 1
                            FROM CUX_REIMB_INVOICE_H RH
                           WHERE RH.SOURCE = G_DOC_SOURCE
+                            AND NVL(RH.INVOICE_TYPE_LOOKUP_CODE, '#') = 'CREDIT'
                             AND NVL(RH.ATTRIBUTE3, '#') <> '#'
                             AND (RH.INVOICE_NUM = AI.INVOICE_NUM OR
                                 RH.INVOICE_NUM =
