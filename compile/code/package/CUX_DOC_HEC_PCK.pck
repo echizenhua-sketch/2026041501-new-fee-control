@@ -709,6 +709,35 @@ END CUX_DOC_HEC_PCK;
       RETURN L_RESULT;
    END NORMALIZE_VARCHAR2_FIELD;
 
+
+   /*===============================================================
+     Program Name:   IS_YT_DOC_NUM
+     Author      :   echizen_hua
+     Created     :   2026-07-22
+     Purpose     :   判断单据号是否为 YT 前缀
+     Parameters  :
+                  in   P_DOC_NUM           -- 发票号/费用单号
+
+     Return      :   BOOLEAN               -- TRUE=YT 前缀单据
+     Description :
+                  按 UPPER(TRIM(单号)) LIKE YT% 识别；空值返回 FALSE。
+                  仅用于接收层对 YT 发票的局部口径例外，不改变非 YT 逻辑。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-22   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION IS_YT_DOC_NUM(P_DOC_NUM IN VARCHAR2) RETURN BOOLEAN IS
+   BEGIN
+      -- 1. 空单号不视为 YT，避免误跳过必填校验。
+      IF P_DOC_NUM IS NULL OR TRIM(P_DOC_NUM) IS NULL THEN
+         RETURN FALSE;
+      END IF;
+
+      -- 1.1 去空格后按 YT 前缀匹配，大小写不敏感。
+      RETURN UPPER(TRIM(P_DOC_NUM)) LIKE 'YT%';
+   END IS_YT_DOC_NUM;
    /*===============================================================
      Program Name:   GET_DATE_VALUE
      Author      :   echizen_hua
@@ -920,6 +949,7 @@ END CUX_DOC_HEC_PCK;
      V1.3      2026-07-08   echizen_hua       银行分行按支行编码校验，不依赖银行账号主数据
      V1.4      2026-07-09   echizen_hua       供应商收款方户名必填，支行号不再必填
      V1.5      2026-07-10   echizen_hua       对私发票未回填银行 Party ID 时拒绝接收
+     V1.6      2026-07-22   echizen_hua       YT 前缀发票不强制 OPP 收款方字段
    ===============================================================*/
    PROCEDURE VALIDATE_REIMB_INVOICE_MASTER(P_HEADER_REC  IN CUX_REIMB_INVOICE_H%ROWTYPE,
                                            X_RETURN_MESG IN OUT VARCHAR2) IS
@@ -949,10 +979,17 @@ END CUX_DOC_HEC_PCK;
       ELSIF NVL(TRIM(P_HEADER_REC.ATTRIBUTE12), '#') = '1' THEN
          ADD_REQUIRED_MSG(P_HEADER_REC.VENDOR_NUM, 'VENDOR_NUM', X_RETURN_MESG);
       END IF;
-      ADD_REQUIRED_MSG(P_HEADER_REC.OPP_NAME, 'OPP_NAME', X_RETURN_MESG);
-      IF NOT L_IS_EMPLOYEE_VENDOR THEN
-         ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_CODE, 'OPP_ACCOUNT_CODE', X_RETURN_MESG);
-         ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_NAME, 'OPP_ACCOUNT_NAME', X_RETURN_MESG);
+      -- 1.3 YT 前缀发票不强制收款方户名/账号，非 YT 保持原必填口径。
+      IF IS_YT_DOC_NUM(P_HEADER_REC.INVOICE_NUM) THEN
+         LOG_MSG('YT 前缀发票跳过 OPP_NAME/OPP_ACCOUNT_CODE/OPP_ACCOUNT_NAME 必填校验，INVOICE_NUM=' ||
+                 P_HEADER_REC.INVOICE_NUM,
+                 'VALIDATE_REIMB_INVOICE_MASTER');
+      ELSE
+         ADD_REQUIRED_MSG(P_HEADER_REC.OPP_NAME, 'OPP_NAME', X_RETURN_MESG);
+         IF NOT L_IS_EMPLOYEE_VENDOR THEN
+            ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_CODE, 'OPP_ACCOUNT_CODE', X_RETURN_MESG);
+            ADD_REQUIRED_MSG(P_HEADER_REC.OPP_ACCOUNT_NAME, 'OPP_ACCOUNT_NAME', X_RETURN_MESG);
+         END IF;
       END IF;
 
       -- 2. 校验发票类型白名单，口径限定为 HEC 当前允许接收的三类 AP 发票类型。
