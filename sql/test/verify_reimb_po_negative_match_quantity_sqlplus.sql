@@ -12,12 +12,12 @@
 --   7. 源码静态检查：MATCH_QUANTITY=0 拦截，负数不再 <=0 直接跳过
 -- ============================================================================
 
-SET SERVEROUTPUT ON SIZE UNLIMITED;
-SET LINESIZE 220;
-SET PAGESIZE 1000;
-SET VERIFY OFF;
-WHENEVER OSERROR EXIT FAILURE;
-WHENEVER SQLERROR EXIT SQL.SQLCODE;
+SET SERVEROUTPUT ON SIZE 1000000
+SET LINESIZE 220
+SET PAGESIZE 1000
+SET VERIFY OFF
+WHENEVER OSERROR EXIT FAILURE
+WHENEVER SQLERROR EXIT SQL.SQLCODE
 
 PROMPT ============================================================
 PROMPT HEC PO 负数量匹配验证
@@ -30,6 +30,28 @@ PROMPT ============================================================
 
 COLUMN STATUS FORMAT A12
 COLUMN ERROR_MSG FORMAT A80
+COLUMN SEARCH_CONDITION_VC FORMAT A80
+
+PROMPT
+PROMPT 0. 约束前置检查：RESERVED_QTY 必须允许负数
+DECLARE
+   L_COND VARCHAR2(4000);
+BEGIN
+   SELECT SEARCH_CONDITION_VC
+     INTO L_COND
+     FROM USER_CONSTRAINTS
+    WHERE TABLE_NAME = 'CUX_HEC_PO_RCV_MATCH_QTY'
+      AND CONSTRAINT_NAME = 'CUX_HEC_PO_RCV_MATCH_QTY_C3';
+
+   IF INSTR(UPPER(REPLACE(NVL(L_COND, 'X'), ' ', '')), 'RESERVED_QTY<>0') = 0 THEN
+      RAISE_APPLICATION_ERROR(-20989,
+         '前置失败：请先执行 sql/release/alter_cux_hec_po_rcv_match_qty_reserved_qty_sign_sqlplus.sql，当前约束=' ||
+         L_COND);
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('[PASS] 约束前置检查：' || L_COND);
+END;
+/
 
 PROMPT
 PROMPT 1. 清理本脚本历史测试数据
@@ -152,14 +174,28 @@ BEGIN
                '正负互不影响后正预占 RESERVED=500 AVAILABLE=600，实际 RESERVED=' ||
                L_RESERVED_QTY || ' AVAILABLE=' || L_AVAILABLE_QTY);
 
-   -- 4) 负数量超额：剩余可冲减 500，期望 -600，应预占 0 且 SUCCESS 消息提示无剩余
+   -- 4) 负数量超额截断：剩余可冲减 500，期望 -600，按可用量截断预占 -500
+   RESERVE_QTY(P_REQUEST_ID => -991004,
+               P_INVOICE_ID => -991004,
+               P_LINE_ID    => -991014,
+               P_RCV_ID     => -991001,
+               P_ERP_QTY    => -800,
+               P_EXPECT_QTY => -600,
+               X_MATCH_ID   => L_MATCH_QTY_ID,
+               X_AVAILABLE  => L_AVAILABLE_QTY,
+               X_RESERVED   => L_RESERVED_QTY);
+   ASSERT_TRUE(L_RESERVED_QTY = -500 AND L_AVAILABLE_QTY = -500,
+               '负数量超额截断 RESERVED=-500 AVAILABLE=-500，实际 RESERVED=' ||
+               L_RESERVED_QTY || ' AVAILABLE=' || L_AVAILABLE_QTY);
+
+   -- 5) 负数量额度用尽：再期望 -100，应 RESERVED=0
    CUX_PROCESS_DOC_HEC_UTIL_PKG.RESERVE_PO_RCV_MATCH_QTY(
-      P_REQUEST_ID           => -991004,
-      P_INVOICE_INTERFACE_ID => -991004,
-      P_INVOICE_LINE_ID      => -991014,
-      P_INVOICE_NUM          => 'VERIFY_NEG_OVER',
-      P_SOURCE_ID            => 'VERIFY_NEG_OVER',
-      P_SOURCE_LINE_ID       => 'VERIFY_NEG_OVER_L',
+      P_REQUEST_ID           => -991005,
+      P_INVOICE_INTERFACE_ID => -991005,
+      P_INVOICE_LINE_ID      => -991015,
+      P_INVOICE_NUM          => 'VERIFY_NEG_EXHAUST',
+      P_SOURCE_ID            => 'VERIFY_NEG_EXHAUST',
+      P_SOURCE_LINE_ID       => 'VERIFY_NEG_EXHAUST_L',
       P_RCV_TRANSACTION_ID   => -991001,
       P_PO_HEADER_ID         => -1,
       P_PO_LINE_ID           => -1,
@@ -169,7 +205,7 @@ BEGIN
       P_VENDOR_ID            => -1,
       P_MATCHING_BASIS       => 'QUANTITY',
       P_ERP_AVAILABLE_QTY    => -800,
-      P_EXPECT_MATCH_QTY     => -600,
+      P_EXPECT_MATCH_QTY     => -100,
       P_UNIT_PRICE           => 2,
       X_MATCH_QTY_ID         => L_MATCH_QTY_ID,
       X_AVAILABLE_QTY        => L_AVAILABLE_QTY,
@@ -177,22 +213,8 @@ BEGIN
       X_RETURN_STATUS        => L_STATUS,
       X_RETURN_MSG           => L_MSG);
    ASSERT_TRUE(L_STATUS = FND_API.G_RET_STS_SUCCESS AND NVL(L_RESERVED_QTY, 0) = 0,
-               '负数量超额时 RESERVED=0，实际 STATUS=' || L_STATUS ||
+               '负数量额度用尽时 RESERVED=0，实际 STATUS=' || L_STATUS ||
                ' RESERVED=' || L_RESERVED_QTY || ' MSG=' || L_MSG);
-
-   -- 5) 负数量继续预占剩余 500
-   RESERVE_QTY(P_REQUEST_ID => -991005,
-               P_INVOICE_ID => -991005,
-               P_LINE_ID    => -991015,
-               P_RCV_ID     => -991001,
-               P_ERP_QTY    => -800,
-               P_EXPECT_QTY => -500,
-               X_MATCH_ID   => L_MATCH_QTY_ID,
-               X_AVAILABLE  => L_AVAILABLE_QTY,
-               X_RESERVED   => L_RESERVED_QTY);
-   ASSERT_TRUE(L_RESERVED_QTY = -500 AND L_AVAILABLE_QTY = -500,
-               '负数量继续预占 RESERVED=-500 AVAILABLE=-500，实际 RESERVED=' ||
-               L_RESERVED_QTY || ' AVAILABLE=' || L_AVAILABLE_QTY);
 
    -- 6) ERROR 释放后可再负预占
    UPDATE CUX_HEC_PO_RCV_MATCH_QTY Q
