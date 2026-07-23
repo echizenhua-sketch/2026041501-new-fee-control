@@ -188,9 +188,10 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                         out    X_RETURN_STATUS         -- 返回状态
                         out    X_RETURN_MSG            -- 返回消息
    *    Return      :   无
-   *    Description :   自治事务中按 RCV_TRANSACTION_ID 串行计算
-   *                    EBS 可开票数量 - NEW/有效 COMPLETED 已占用数量；
-   *                    有可用数量时写入 NEW 预占记录。
+   *    Description :   自治事务中按 RCV_TRANSACTION_ID 串行计算预占额度。
+   *                    正数量：EBS 可开票数量 - NEW/有效 COMPLETED 正预占；
+   *                    负数量：EBS 已开票数量 - NEW/有效 COMPLETED 负预占绝对值，
+   *                    写入 RESERVED_QTY 为负数，表示冲减已开票接收。
    *                    COMPLETED 有效性优先按 INVOICE_INTERFACE_ID 关联本单，
    *                    并兼容 AP 发票号原号与 原号-N 改号；关联到已取消/
    *                    discard 的 AP 时不再占用。
@@ -200,6 +201,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *    V1.0      2026-06-24   echizen_hua       Creation
    *    V1.1      2026-07-15   echizen_hua       COMPLETED 占用按接口头ID关联，
    *                                              兼容发票号改号后取消释放。
+   *    V1.2      2026-07-23   echizen_hua       支持负数量预占：冲减已开票接收数量。
      ===============================================================*/
    PROCEDURE RESERVE_PO_RCV_MATCH_QTY(P_REQUEST_ID           IN NUMBER,
                                       P_INVOICE_INTERFACE_ID IN NUMBER,
@@ -658,11 +660,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                                       X_RESERVED_QTY         OUT NUMBER,
                                       X_RETURN_STATUS        OUT VARCHAR2,
                                       X_RETURN_MSG           OUT VARCHAR2) IS
-      L_LOCKHANDLE      VARCHAR2(128);
-      L_LOCK_RESULT     NUMBER;
-      L_OCCUPIED_QTY    NUMBER := 0;
-      L_RELEASE_COUNT   NUMBER := 0;
-      L_RESERVED_AMOUNT NUMBER;
+      L_LOCKHANDLE        VARCHAR2(128);
+      L_LOCK_RESULT       NUMBER;
+      L_OCCUPIED_QTY      NUMBER := 0;
+      L_RELEASE_COUNT     NUMBER := 0;
+      L_RESERVED_AMOUNT   NUMBER;
+      L_IS_NEGATIVE       BOOLEAN := FALSE;
+      L_DIRECTION_FLAG    VARCHAR2(1) := 'P'; -- P=正数量占用可开票，N=负数量冲减已开票
+      L_EXPECT_ABS_QTY    NUMBER := 0;
+      L_ERP_ABS_QTY       NUMBER := 0;
+      L_AVAILABLE_ABS_QTY NUMBER := 0;
+      L_RESERVED_ABS_QTY  NUMBER := 0;
       PRAGMA AUTONOMOUS_TRANSACTION;
    BEGIN
       -- 1. 初始化返回值，仅处理 QUANTITY 数量匹配；AMOUNT 匹配保持原主流程逻辑。
@@ -686,13 +694,30 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
          RETURN;
       END IF;
 
-      IF NVL(P_ERP_AVAILABLE_QTY, 0) <= 0 OR
-         NVL(P_EXPECT_MATCH_QTY, 0) <= 0 THEN
+      -- 1.1 区分正负数量：正数预占可开票，负数预占可冲减（已开票）。
+      L_IS_NEGATIVE    := NVL(P_EXPECT_MATCH_QTY, 0) < 0;
+      L_DIRECTION_FLAG := CASE WHEN L_IS_NEGATIVE THEN 'N' ELSE 'P' END;
+      L_EXPECT_ABS_QTY := ABS(NVL(P_EXPECT_MATCH_QTY, 0));
+      L_ERP_ABS_QTY    := ABS(NVL(P_ERP_AVAILABLE_QTY, 0));
+
+      IF L_EXPECT_ABS_QTY <= 0 OR L_ERP_ABS_QTY <= 0 THEN
          X_RETURN_MSG := 'PO 接收数量无可预占数量，ERP_AVAILABLE_QTY=' ||
                          NVL(TO_CHAR(P_ERP_AVAILABLE_QTY), 'NULL') ||
                          '，EXPECT_MATCH_QTY=' ||
                          NVL(TO_CHAR(P_EXPECT_MATCH_QTY), 'NULL');
          COMMIT;
+         RETURN;
+      END IF;
+
+      -- 1.2 正/负方向必须一致，避免把已开票量当成可开票量使用。
+      IF (L_IS_NEGATIVE AND NVL(P_ERP_AVAILABLE_QTY, 0) > 0)
+         OR ((NOT L_IS_NEGATIVE) AND NVL(P_ERP_AVAILABLE_QTY, 0) < 0) THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MSG    := 'PO 接收数量预占方向不一致，ERP_AVAILABLE_QTY=' ||
+                            NVL(TO_CHAR(P_ERP_AVAILABLE_QTY), 'NULL') ||
+                            '，EXPECT_MATCH_QTY=' ||
+                            NVL(TO_CHAR(P_EXPECT_MATCH_QTY), 'NULL');
+         ROLLBACK;
          RETURN;
       END IF;
 
@@ -719,10 +744,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
       -- 3.1 COMPLETED 优先按 INVOICE_INTERFACE_ID 关联本单；发票号兼容原号与 原号-N 改号。
       -- 3.1.1 关联条件以接口头ID/发票号/RCV 为准，不强制 SOURCE，兼容历史手工取消样本。
       -- 3.2 关联到已取消/discard 的 AP 时不计入占用；完全找不到本单 AP 时保留占用防并发抢量。
+      -- 3.3 V1.2 按同号方向分别累计：正预占只占可开票，负预占只占可冲减。
       CLEAN_STALE_PO_RCV_MATCH_QTY(P_RCV_TRANSACTION_ID => P_RCV_TRANSACTION_ID,
                                    X_RELEASE_COUNT      => L_RELEASE_COUNT);
 
-      SELECT NVL(SUM(NVL(Q.RESERVED_QTY, 0)), 0)
+      SELECT NVL(SUM(CASE
+                        WHEN L_DIRECTION_FLAG = 'N' AND NVL(Q.RESERVED_QTY, 0) < 0 THEN
+                         ABS(Q.RESERVED_QTY)
+                        WHEN L_DIRECTION_FLAG = 'P' AND NVL(Q.RESERVED_QTY, 0) > 0 THEN
+                         Q.RESERVED_QTY
+                        ELSE
+                         0
+                     END),
+                 0)
         INTO L_OCCUPIED_QTY
         FROM CUX_HEC_PO_RCV_MATCH_QTY Q
        WHERE Q.RCV_TRANSACTION_ID = P_RCV_TRANSACTION_ID
@@ -761,19 +795,30 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                         AIA.INVOICE_NUM = Q.INVOICE_NUM OR
                         AIA.INVOICE_NUM LIKE Q.INVOICE_NUM || '-%')))));
 
-      X_AVAILABLE_QTY := GREATEST(NVL(P_ERP_AVAILABLE_QTY, 0) -
-                                  NVL(L_OCCUPIED_QTY, 0),
-                                  0);
-      X_RESERVED_QTY  := LEAST(X_AVAILABLE_QTY, P_EXPECT_MATCH_QTY);
+      L_AVAILABLE_ABS_QTY := GREATEST(L_ERP_ABS_QTY - NVL(L_OCCUPIED_QTY, 0), 0);
+      L_RESERVED_ABS_QTY  := LEAST(L_AVAILABLE_ABS_QTY, L_EXPECT_ABS_QTY);
 
-      IF NVL(X_RESERVED_QTY, 0) <= 0 THEN
-         X_RETURN_MSG := 'PO 接收数量已无剩余可预占数量，RCV_TRANSACTION_ID=' ||
-                         P_RCV_TRANSACTION_ID || '，ERP_AVAILABLE_QTY=' ||
-                         P_ERP_AVAILABLE_QTY || '，OCCUPIED_QTY=' ||
-                         L_OCCUPIED_QTY || '，释放超时NEW数量=' ||
-                         L_RELEASE_COUNT;
+      IF NVL(L_RESERVED_ABS_QTY, 0) <= 0 THEN
+         X_RETURN_MSG := CASE
+                            WHEN L_IS_NEGATIVE THEN
+                             'PO 接收数量已无剩余可冲减数量，RCV_TRANSACTION_ID='
+                            ELSE
+                             'PO 接收数量已无剩余可预占数量，RCV_TRANSACTION_ID='
+                         END || P_RCV_TRANSACTION_ID ||
+                         '，ERP_AVAILABLE_QTY=' || P_ERP_AVAILABLE_QTY ||
+                         '，OCCUPIED_QTY=' || L_OCCUPIED_QTY ||
+                         '，释放超时NEW数量=' || L_RELEASE_COUNT;
          COMMIT;
          RETURN;
+      END IF;
+
+      -- 3.4 返回值按调用方向保留符号：负数量预占返回负数。
+      IF L_IS_NEGATIVE THEN
+         X_AVAILABLE_QTY := -1 * L_AVAILABLE_ABS_QTY;
+         X_RESERVED_QTY  := -1 * L_RESERVED_ABS_QTY;
+      ELSE
+         X_AVAILABLE_QTY := L_AVAILABLE_ABS_QTY;
+         X_RESERVED_QTY  := L_RESERVED_ABS_QTY;
       END IF;
 
       -- 4. 写入 NEW 预占记录，COMMIT 后其它并发请求立即可见。
@@ -854,7 +899,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                       L_OCCUPIED_QTY || '，AVAILABLE_QTY=' ||
                       X_AVAILABLE_QTY || '，RESERVED_QTY=' ||
                       X_RESERVED_QTY || '，释放超时NEW数量=' ||
-                      L_RELEASE_COUNT;
+                      L_RELEASE_COUNT ||
+                      CASE
+                         WHEN L_IS_NEGATIVE THEN
+                          '，方向=冲减已开票'
+                         ELSE
+                          '，方向=占用可开票'
+                      END;
 
       LOG_MSG(P_MSG    => X_RETURN_MSG,
               P_MODULE => 'RESERVE_PO_RCV_MATCH_QTY');

@@ -19,6 +19,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V1.3     2026-07-20  echizen_hua      费用类 PO 匹配成功后写 AP 接口不回写物料ID，仅回写物料描述
    *     V1.4     2026-07-21  echizen_hua      后置创建付款计划传入统一 LOCK_REQUEST_ID
    *     V1.5     2026-07-21  echizen_hua      匹配接收允许已取消发运行上的未开票接收
+   *     V1.6     2026-07-23  echizen_hua      支持 MATCH_QUANTITY 负数冲减已开票接收
    *===============================================================*/
 
 /*===============================================================
@@ -469,6 +470,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_RCV_MATCH_RESERVED_QTY  NUMBER;        -- 本次实际预占的 PO 接收数量
       L_RCV_MATCH_STATUS      VARCHAR2(1);     -- PO 接收数量预占方法返回状态
       L_RCV_MATCH_MSG         VARCHAR2(2000);  -- PO 接收数量预占方法返回消息
+      L_IS_NEGATIVE_MATCH     BOOLEAN := FALSE; -- V1.6 MATCH_QUANTITY 是否为负数冲减
+      L_ERP_MATCH_AVAILABLE_QTY NUMBER;        -- 本次方向可用数量：正=可开票，负=可冲减已开票
       L_CREATED_BY            NUMBER;          -- AP 接口 CREATED_BY，按 HEC 头 GROUP_ID 解析
       L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
       ERROR1_EXP EXCEPTION;
@@ -1304,6 +1307,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             -- PO_NUMBER、ITEM_CODE、MATCH_QUANTITY 均为空且头上接收日期范围完整时，按接收日期范围匹配全部可开票接收记录，
             -- 一条 HEC 行可能展开为多条 AP 接口行（按命中 RCV_TRANSACTIONS 数量）；
             -- MATCH_QUANTITY 为空时匹配全部可开票接收记录，有正数时作为匹配数量上限；
+            -- MATCH_QUANTITY 为负数时按冲减已开票接收数量处理，生成负数量/负金额 AP 接口行；
             -- ITEM_CODE 为空且 MATCH_QUANTITY 为空时，按 PO 号匹配接收日期范围内全部可开票接收记录；
             -- 采购匹配信息不完整或无可匹配接收时仅跳过当前 PO 行并打印日志，后续统一判断是否允许生成发票。
             IF R_INVOICES_L.PO_NUMBER IS NOT NULL
@@ -1311,7 +1315,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                    AND R_INVOICES_L.MATCH_QUANTITY IS NULL
                    AND R_INVOICES_H.RECEIVE_START_DATE IS NOT NULL
                    AND R_INVOICES_H.RECEIVE_END_DATE IS NOT NULL) THEN
-               IF R_INVOICES_L.MATCH_QUANTITY <= 0
+               -- V1.6 2026-07-23: 仅拦截 MATCH_QUANTITY=0；负数走冲减路径，正数/空仍走原正向匹配。
+               -- ITEM_CODE 为空时仍禁止传 MATCH_QUANTITY（含负数），避免无法按 SKU 定位冲减对象。
+               IF R_INVOICES_L.MATCH_QUANTITY = 0
                   OR (R_INVOICES_L.ITEM_CODE IS NULL AND R_INVOICES_L.MATCH_QUANTITY IS NOT NULL) THEN
                   L_CURRENT_SKIP_MSG := SUBSTRB('PO 匹配信息不完整，行号=' ||
                                         R_INVOICES_L.LINE_NUMBER ||
@@ -1397,30 +1403,36 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   CONTINUE;
                END IF;
 
-               -- 12.A.2 遍历候选事务，按 MATCHING_BASIS 分支算 QTY/UNIT_PRICE/AMOUNT，
-               --        可开票数量/金额 <= 0 的事务跳过，其余生成 AP 接口行。
+               -- 12.A.2 遍历候选事务，按 MATCHING_BASIS 分支算 QTY/UNIT_PRICE/AMOUNT。
+               --        正数：可开票数量/金额 <= 0 的事务跳过；
+               --        负数：已开票数量/金额 <= 0 的事务跳过，生成负数量/负金额冲减行；
                --        MATCH_QUANTITY 为空时不设置剩余数量上限，匹配全部可开票接收事务。
                L_VALID_RT_COUNT := 0;
+               L_IS_NEGATIVE_MATCH := NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0;
                L_REMAIN_MATCH_QTY := CASE
                                         WHEN R_INVOICES_L.MATCH_QUANTITY > 0 THEN R_INVOICES_L.MATCH_QUANTITY
+                                        WHEN R_INVOICES_L.MATCH_QUANTITY < 0 THEN R_INVOICES_L.MATCH_QUANTITY
                                         ELSE NULL
                                       END;
                FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
                   -- 12.A.2.0 当前 HEC 行匹配数量已用完时，停止继续匹配后续接收事务。
+                  --          正数：剩余 <= 0 结束；负数：剩余 >= 0 结束。
                   IF L_REMAIN_MATCH_QTY IS NOT NULL
-                     AND L_REMAIN_MATCH_QTY <= 0 THEN
+                     AND ((NOT L_IS_NEGATIVE_MATCH AND L_REMAIN_MATCH_QTY <= 0)
+                          OR (L_IS_NEGATIVE_MATCH AND L_REMAIN_MATCH_QTY >= 0)) THEN
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                         P_MSG => 'HEC PO 行匹配数量已用完，停止继续匹配接收事务，行号=' ||
                                  R_INVOICES_L.LINE_NUMBER ||
                                  '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
                                  '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
-                                 '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY,
+                                 '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY ||
+                                 '，方向=' || CASE WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票' ELSE '占用可开票' END,
                         P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                         P_PACKAGE_NAME => G_PKG_NAME);
                      EXIT;
                   END IF;
 
-                  -- 12.A.2.1 调标准 API 取可开票净数量（含 OU 上下文切换 + 还原）
+                  -- 12.A.2.1 调标准 API 取可开票净数量与已开票数量（含 OU 上下文切换 + 还原）
                   GET_RCV_INVOICE_QTY(
                      P_ORG_ID                => P_ORG_ID,
                      P_RCV_TRANSACTION_ID    => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
@@ -1428,52 +1440,96 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      X_QTY_INVOICED          => L_QTY_INVOICED,
                      X_BILLED_TXN_QTY        => L_BILLED_QTY);
 
-                  -- 12.A.2.2 按 MATCHING_BASIS 分支：AMOUNT 用接收净金额，QUANTITY 用可开票数量 × 单价
+                  -- 12.A.2.2 按 MATCHING_BASIS 分支：AMOUNT 用接收净金额，QUANTITY 用数量 × 单价
                   IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
-                     -- AMOUNT 匹配：可开票净金额 = 接收金额 - 已开票金额
-                     L_AMOUNT_OUT := ROUND(
-                                       NVL(L_RECEIPT_LINES(I).RT_AMOUNT, 0)
-                                       - NVL(L_RECEIPT_LINES(I).RT_AMOUNT_BILLED, 0),
-                                       L_CCY_PRECISION);
+                     -- AMOUNT 匹配：
+                     --   正数 = 接收金额 - 已开票金额；
+                     --   负数 = -已开票金额（冲减），再按剩余 MATCH 绝对值截断。
+                     IF L_IS_NEGATIVE_MATCH THEN
+                        L_AMOUNT_OUT := ROUND(-1 * NVL(L_RECEIPT_LINES(I).RT_AMOUNT_BILLED, 0),
+                                              L_CCY_PRECISION);
+                        IF NVL(L_AMOUNT_OUT, 0) >= 0 THEN
+                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                              P_MSG => '跳过 AMOUNT 无可冲减金额事务，RT_ID=' ||
+                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                       '，已开票金额=' || L_RECEIPT_LINES(I).RT_AMOUNT_BILLED,
+                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                              P_PACKAGE_NAME => G_PKG_NAME);
+                           CONTINUE;
+                        END IF;
+                        -- 负金额路径暂不按 MATCH_QUANTITY 截断金额（MATCH_QUANTITY 以数量口径为主）
+                     ELSE
+                        L_AMOUNT_OUT := ROUND(
+                                          NVL(L_RECEIPT_LINES(I).RT_AMOUNT, 0)
+                                          - NVL(L_RECEIPT_LINES(I).RT_AMOUNT_BILLED, 0),
+                                          L_CCY_PRECISION);
+                        IF L_AMOUNT_OUT <= 0 THEN
+                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                              P_MSG => '跳过 AMOUNT 已全部开票事务，RT_ID=' ||
+                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                       '，可开票金额=' || L_AMOUNT_OUT,
+                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                              P_PACKAGE_NAME => G_PKG_NAME);
+                           CONTINUE;
+                        END IF;
+                     END IF;
                      L_QTY_INVOICED_OUT := NULL;
                      L_UNIT_PRICE_OUT   := NULL;
-
-                     IF L_AMOUNT_OUT <= 0 THEN
-                        CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                           P_MSG => '跳过 AMOUNT 已全部开票事务，RT_ID=' ||
-                                    L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                                    '，可开票金额=' || L_AMOUNT_OUT,
-                           P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-                           P_PACKAGE_NAME => G_PKG_NAME);
-                        CONTINUE;
-                     END IF;
                   ELSE
-                     -- QUANTITY 匹配：MATCH_QUANTITY 为空时匹配全部可开票数量；有值时按剩余数量截断，防止超额匹配。
-                     IF NVL(L_QTY_INVOICED, 0) <= 0 THEN
-                        CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                           P_MSG => '跳过 QTY 已全部开票事务，RT_ID=' ||
-                                    L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                                    '，QTY_INVOICED=' || L_QTY_INVOICED,
-                           P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-                           P_PACKAGE_NAME => G_PKG_NAME);
-                        CONTINUE;
-                     END IF;
-                     L_MATCH_QTY_OUT := CASE
-                                           WHEN L_REMAIN_MATCH_QTY IS NULL THEN L_QTY_INVOICED
-                                           ELSE LEAST(L_QTY_INVOICED, L_REMAIN_MATCH_QTY)
-                                        END;
-                     IF NVL(L_MATCH_QTY_OUT, 0) <= 0 THEN
-                        CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                           P_MSG => '跳过 QTY 匹配数量为 0 的事务，RT_ID=' ||
-                                    L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                                    '，QTY_INVOICED=' || L_QTY_INVOICED ||
-                                    '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
-                           P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-                           P_PACKAGE_NAME => G_PKG_NAME);
-                        CONTINUE;
+                     -- QUANTITY 匹配：
+                     --   正数：MATCH_QUANTITY 为空匹配全部可开票；有值按剩余正数截断；
+                     --   负数：按已开票数量冲减，MATCH_QUANTITY 为负上限，输出负数量/负金额。
+                     IF L_IS_NEGATIVE_MATCH THEN
+                        IF NVL(L_BILLED_QTY, 0) <= 0 THEN
+                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                              P_MSG => '跳过 QTY 无可冲减已开票事务，RT_ID=' ||
+                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                       '，BILLED_QTY=' || L_BILLED_QTY,
+                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                              P_PACKAGE_NAME => G_PKG_NAME);
+                           CONTINUE;
+                        END IF;
+                        -- 可冲减量取负号，与 MATCH_QUANTITY 同向
+                        L_ERP_MATCH_AVAILABLE_QTY := -1 * L_BILLED_QTY;
+                        L_MATCH_QTY_OUT := GREATEST(L_ERP_MATCH_AVAILABLE_QTY, L_REMAIN_MATCH_QTY);
+                        IF NVL(L_MATCH_QTY_OUT, 0) >= 0 THEN
+                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                              P_MSG => '跳过 QTY 冲减匹配数量为 0 的事务，RT_ID=' ||
+                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                       '，BILLED_QTY=' || L_BILLED_QTY ||
+                                       '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
+                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                              P_PACKAGE_NAME => G_PKG_NAME);
+                           CONTINUE;
+                        END IF;
+                     ELSE
+                        IF NVL(L_QTY_INVOICED, 0) <= 0 THEN
+                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                              P_MSG => '跳过 QTY 已全部开票事务，RT_ID=' ||
+                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                       '，QTY_INVOICED=' || L_QTY_INVOICED,
+                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                              P_PACKAGE_NAME => G_PKG_NAME);
+                           CONTINUE;
+                        END IF;
+                        L_ERP_MATCH_AVAILABLE_QTY := L_QTY_INVOICED;
+                        L_MATCH_QTY_OUT := CASE
+                                              WHEN L_REMAIN_MATCH_QTY IS NULL THEN L_QTY_INVOICED
+                                              ELSE LEAST(L_QTY_INVOICED, L_REMAIN_MATCH_QTY)
+                                           END;
+                        IF NVL(L_MATCH_QTY_OUT, 0) <= 0 THEN
+                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                              P_MSG => '跳过 QTY 匹配数量为 0 的事务，RT_ID=' ||
+                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                       '，QTY_INVOICED=' || L_QTY_INVOICED ||
+                                       '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
+                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                              P_PACKAGE_NAME => G_PKG_NAME);
+                           CONTINUE;
+                        END IF;
                      END IF;
 
-                     -- 12.A.2.2.1 QUANTITY 匹配写接口行前，先按接收事务预占可开票数量，防止并发或多行重复占用。
+                     -- 12.A.2.2.1 QUANTITY 匹配写接口行前，先按接收事务预占（正=可开票，负=可冲减）。
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.RESERVE_PO_RCV_MATCH_QTY(
                         P_REQUEST_ID           => P_LOCK_REQUEST_ID,
                         P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
@@ -1489,7 +1545,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                         P_ORG_ID               => P_ORG_ID,
                         P_VENDOR_ID            => L_VENDOR_ID,
                         P_MATCHING_BASIS       => L_RECEIPT_LINES(I).MATCHING_BASIS,
-                        P_ERP_AVAILABLE_QTY    => L_QTY_INVOICED,
+                        P_ERP_AVAILABLE_QTY    => L_ERP_MATCH_AVAILABLE_QTY,
                         P_EXPECT_MATCH_QTY     => L_MATCH_QTY_OUT,
                         P_UNIT_PRICE           => L_RECEIPT_LINES(I).UNIT_PRICE,
                         X_MATCH_QTY_ID         => L_RCV_MATCH_QTY_ID,
@@ -1513,13 +1569,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                         RAISE ERROR1_EXP;
                      END IF;
 
-                     IF NVL(L_RCV_MATCH_RESERVED_QTY, 0) <= 0 THEN
+                     IF (L_IS_NEGATIVE_MATCH AND NVL(L_RCV_MATCH_RESERVED_QTY, 0) >= 0)
+                        OR ((NOT L_IS_NEGATIVE_MATCH) AND NVL(L_RCV_MATCH_RESERVED_QTY, 0) <= 0) THEN
                         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                            P_MSG => '跳过 QTY 预占后无剩余数量的事务，RT_ID=' ||
                                     L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                                    '，标准可开票数量=' || L_QTY_INVOICED ||
+                                    '，标准可用数量=' || L_ERP_MATCH_AVAILABLE_QTY ||
                                     '，预占后可用数量=' || L_RCV_MATCH_AVAILABLE_QTY ||
                                     '，期望匹配数量=' || L_MATCH_QTY_OUT ||
+                                    '，方向=' || CASE WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票' ELSE '占用可开票' END ||
                                     '，说明=' || L_RCV_MATCH_MSG,
                            P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                            P_PACKAGE_NAME => G_PKG_NAME);
@@ -1531,16 +1589,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED_OUT * L_RECEIPT_LINES(I).UNIT_PRICE,
                                                  L_CCY_PRECISION);
                      IF L_REMAIN_MATCH_QTY IS NOT NULL THEN
+                        -- 正数：剩余 = 剩余 - 本次正预占；负数：剩余 = 剩余 - 本次负预占（代数相减）。
                         L_REMAIN_MATCH_QTY := L_REMAIN_MATCH_QTY - L_QTY_INVOICED_OUT;
                      END IF;
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                         P_MSG => 'PO 接收事务匹配数量确认，RT_ID=' ||
                                  L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
                                  '，可开票数量=' || L_QTY_INVOICED ||
+                                 '，已开票数量=' || L_BILLED_QTY ||
                                  '，预占后可用数量=' || L_RCV_MATCH_AVAILABLE_QTY ||
                                  '，预占记录ID=' || L_RCV_MATCH_QTY_ID ||
                                  '，本次匹配数量=' || L_QTY_INVOICED_OUT ||
                                  '，剩余 MATCH_QUANTITY=' || NVL(TO_CHAR(L_REMAIN_MATCH_QTY), '未限制') ||
+                                 '，方向=' || CASE WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票' ELSE '占用可开票' END ||
                                  '，单价=' || L_UNIT_PRICE_OUT ||
                                  '，金额=' || L_AMOUNT_OUT,
                         P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
@@ -1635,12 +1696,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   V_LINE_AMOUNT_TOTAL := V_LINE_AMOUNT_TOTAL + L_AMOUNT_OUT;
                END LOOP;
 
-               -- 12.A.3 候选接收事务均不可开票时仅跳过当前 PO 行，等待其它行继续生成。
+               -- 12.A.3 候选接收事务均不可匹配时仅跳过当前 PO 行，等待其它行继续生成。
                IF L_VALID_RT_COUNT = 0 THEN
-                  L_CURRENT_SKIP_MSG := SUBSTRB('候选接收事务均已全部开票或无可开票数量金额，行号=' ||
+                  L_CURRENT_SKIP_MSG := SUBSTRB(
+                                        CASE
+                                           WHEN L_IS_NEGATIVE_MATCH THEN
+                                            '候选接收事务均无可冲减已开票数量金额，行号='
+                                           ELSE
+                                            '候选接收事务均已全部开票或无可开票数量金额，行号='
+                                        END ||
                                         R_INVOICES_L.LINE_NUMBER ||
                                         '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE, 1, 1000);
+                                        '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                        '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY, 1, 1000);
                   L_SKIPPED_PO_LINE_COUNT := L_SKIPPED_PO_LINE_COUNT + 1;
                   L_SKIPPED_PO_LINE_MSG := SUBSTRB(L_SKIPPED_PO_LINE_MSG || CASE
                                                   WHEN L_SKIPPED_PO_LINE_MSG IS NULL THEN NULL
