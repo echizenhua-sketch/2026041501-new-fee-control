@@ -70,6 +70,7 @@ DECLARE
    L_AP_CNT           NUMBER;
    L_AP_ID            NUMBER;
    L_AP_NUM           VARCHAR2(50);
+   L_AP_TYPE          VARCHAR2(25);
    L_AP_NEG_QTY       NUMBER;
    L_AP_NEG_AMT       NUMBER;
    L_AP_LINE_CNT      NUMBER;
@@ -157,7 +158,7 @@ BEGIN
    VALUES
       (L_HEAD_ID,
        L_INVOICE_NUM,
-       'CREDIT',
+       'CREDIT', -- HEC 故意传 CREDIT；有 PO 匹配成功行时应被处理包强制为 MIXED
        NULL,
        C_COMPANY_CODE,
        TRUNC(SYSDATE),
@@ -334,8 +335,9 @@ BEGIN
                         ' RESERVED_QTY_SUM=' || L_MATCH_QTY_SUM);
 
    -- 8. AP 结果
-   SELECT COUNT(*), MAX(AIA.INVOICE_ID), MAX(AIA.INVOICE_NUM)
-     INTO L_AP_CNT, L_AP_ID, L_AP_NUM
+   SELECT COUNT(*), MAX(AIA.INVOICE_ID), MAX(AIA.INVOICE_NUM),
+          MAX(AIA.INVOICE_TYPE_LOOKUP_CODE)
+     INTO L_AP_CNT, L_AP_ID, L_AP_NUM, L_AP_TYPE
      FROM AP_INVOICES_ALL AIA
     WHERE AIA.INVOICE_NUM = L_INVOICE_NUM
        OR AIA.INVOICE_NUM LIKE L_INVOICE_NUM || '-%';
@@ -360,6 +362,7 @@ BEGIN
    DBMS_OUTPUT.PUT_LINE('AP_CNT=' || L_AP_CNT ||
                         ' AP_ID=' || NVL(TO_CHAR(L_AP_ID), 'NULL') ||
                         ' AP_NUM=' || NVL(L_AP_NUM, 'NULL') ||
+                        ' AP_TYPE=' || NVL(L_AP_TYPE, 'NULL') ||
                         ' AP_LINE_CNT=' || L_AP_LINE_CNT ||
                         ' AP_QTY_SUM=' || NVL(TO_CHAR(L_AP_NEG_QTY), 'NULL') ||
                         ' AP_AMT_SUM=' || NVL(TO_CHAR(L_AP_NEG_AMT), 'NULL'));
@@ -389,6 +392,10 @@ BEGIN
 
    ASSERT_TRUE(L_AP_CNT > 0 AND L_AP_ID IS NOT NULL,
                '应生成 AP 发票，实际 AP_CNT=' || L_AP_CNT);
+
+   ASSERT_TRUE(NVL(L_AP_TYPE, '#NULL#') = 'MIXED',
+               '有 PO 匹配成功行时 AP 类型应为 MIXED，实际=' || NVL(L_AP_TYPE, 'NULL') ||
+               '（HEC 传入 CREDIT 应被覆盖）');
 
    ASSERT_TRUE(L_AP_LINE_CNT >= 1,
                '应至少生成 1 条匹配 ITEM 行，实际=' || L_AP_LINE_CNT);

@@ -21,6 +21,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V1.5     2026-07-21  echizen_hua      匹配接收允许已取消发运行上的未开票接收
    *     V1.6     2026-07-23  echizen_hua      支持 MATCH_QUANTITY 负数冲减已开票接收
    *     V1.7     2026-07-23  echizen_hua      同 PO+物料按 MATCH_QUANTITY 绝对值从小到大匹配
+   *     V1.8     2026-07-23  echizen_hua      存在 PO 匹配成功行时发票类型强制 MIXED
    *===============================================================*/
 
 /*===============================================================
@@ -473,6 +474,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_RCV_MATCH_MSG         VARCHAR2(2000);  -- PO 接收数量预占方法返回消息
       L_IS_NEGATIVE_MATCH     BOOLEAN := FALSE; -- V1.6 MATCH_QUANTITY 是否为负数冲减
       L_ERP_MATCH_AVAILABLE_QTY NUMBER;        -- 本次方向可用数量：正=可开票，负=可冲减已开票
+      L_INVOICE_TYPE_LOOKUP_CODE VARCHAR2(25); -- 写入 AP 接口的发票类型
       L_CREATED_BY            NUMBER;          -- AP 接口 CREATED_BY，按 HEC 头 GROUP_ID 解析
       L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
       ERROR1_EXP EXCEPTION;
@@ -1964,6 +1966,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          V_BUDGET_DETAIL_PROFILE := NVL(R_INVOICES_H.ATTRIBUTE1, 'N');
 
          -- 12. 写入 AP 发票头开放接口；GROUP_ID 使用 HEC 头接口 ID，确保后续导入只处理当前发票。
+         -- V1.8 2026-07-23 echizen_hua:
+         -- 只要本单存在 PO 匹配成功生成的接口行，AP 发票类型统一强制为 MIXED（混合发票），
+         -- 覆盖 HEC 传入的 CREDIT/STANDARD 等；无 PO 匹配成功行时仍沿用 HEC 传入值。
+         L_INVOICE_TYPE_LOOKUP_CODE := NVL(R_INVOICES_H.INVOICE_TYPE_LOOKUP_CODE, 'EXPENSE REPORT');
+         IF L_SUCCESS_PO_LINE_COUNT > 0 THEN
+            IF NVL(L_INVOICE_TYPE_LOOKUP_CODE, '#NULL#') <> 'MIXED' THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '存在 PO 匹配成功行，发票类型强制 MIXED，' ||
+                           'INVOICE_INTERFACE_ID=' || R_INVOICES_H.INVOICE_INTERFACE_ID ||
+                           '，HEC 原类型=' || NVL(R_INVOICES_H.INVOICE_TYPE_LOOKUP_CODE, 'NULL') ||
+                           '，PO成功行数=' || L_SUCCESS_PO_LINE_COUNT,
+                  P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
+            END IF;
+            L_INVOICE_TYPE_LOOKUP_CODE := 'MIXED';
+         END IF;
+
          BEGIN
             INSERT INTO AP_INVOICES_INTERFACE
                (INVOICE_ID,
@@ -2014,7 +2033,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             VALUES
                (V_IFACE_INVOICE_ID,
                 R_INVOICES_H.INVOICE_NUM,
-                NVL(R_INVOICES_H.INVOICE_TYPE_LOOKUP_CODE, 'EXPENSE REPORT'),
+                L_INVOICE_TYPE_LOOKUP_CODE,
                 R_INVOICES_H.INVOICE_DATE,
                 L_VENDOR_ID,
                 V_VENDOR_CODE,
