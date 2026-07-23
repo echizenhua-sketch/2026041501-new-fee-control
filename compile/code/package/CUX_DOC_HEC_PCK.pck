@@ -172,6 +172,8 @@ END CUX_DOC_HEC_PCK;
    G_MAX_RETURN_MSG_LEN CONSTANT PLS_INTEGER := 3500;
    -- 2026-07-16 echizen_hua: 预付款备注 REMARK 表字段 VARCHAR2(240 BYTE)，统一按字节清洗截断。
    G_REMARK_MAX_BYTES CONSTANT PLS_INTEGER := 240;
+   -- 2026-07-23 echizen_hua: 核销/取消核销 BILL_TYPE 扩到 150 字节，兼容 HEC 单据类型+流程名。
+   G_BILL_TYPE_MAX_BYTES CONSTANT PLS_INTEGER := 150;
    -- 2026-07-17 echizen_hua: 付款计划字符串字段按 CUX_PAYMENT_SCHEDULES 列字节上限清洗截断。
    G_PS_SOURCE_CODE_MAX_BYTES    CONSTANT PLS_INTEGER := 30;
    G_PS_SOURCE_ID_MAX_BYTES      CONSTANT PLS_INTEGER := 50;
@@ -4184,6 +4186,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-07-06   echizen_hua       Distinguish private/public BILL_TYPE vendor handling
+     V1.2      2026-07-23   echizen_hua       BILL_TYPE 按 150 字节清洗；对公/对私改前缀匹配
    ===============================================================*/
    PROCEDURE PARSE_PREPAY_NUM_APPLY(P_JSON_DATA IN JSON,
                                     X_APPLY_REC IN OUT CUX_ERP_PREPAY_NUM_APPLY%ROWTYPE) IS
@@ -4197,15 +4200,24 @@ END CUX_DOC_HEC_PCK;
       X_APPLY_REC.PROXY_USER           := JSON_EXT.GET_STRING(P_JSON_DATA, 'PROXY_USER');
       X_APPLY_REC.ORG_ID               := GET_NUMBER_VALUE(P_JSON_DATA, 'ORG_ID');
       X_APPLY_REC.APPLY_DATE           := GET_DATE_VALUE(P_JSON_DATA, 'APPLY_DATE');
-      X_APPLY_REC.BILL_TYPE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'BILL_TYPE');
+      -- 1.0 BILL_TYPE 按表字段 150 字节清洗截断，兼容 HEC 单据类型+流程名长描述。
+      X_APPLY_REC.BILL_TYPE            := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'BILL_TYPE'),
+                                                                   G_BILL_TYPE_MAX_BYTES,
+                                                                   'BILL_TYPE',
+                                                                   'PARSE_PREPAY_NUM_APPLY');
       L_VENDOR_CODE                    := JSON_EXT.GET_STRING(P_JSON_DATA, 'VENDOR_ID');
-      -- 1.1 VENDOR_ID 入参按 BILL_TYPE 区分处理：对私单据忽略入参置空，对公单据按供应商编码 vendor_number 反查校验。
-      IF X_APPLY_REC.BILL_TYPE IN ('报销单', '借款单', '还款单') THEN
+      -- 1.1 VENDOR_ID 入参按 BILL_TYPE 前缀区分：对私忽略入参置空，对公按供应商编码 vendor_number 反查。
+      --     HEC 可能传扩展描述，不能再要求精确等于短码。
+      IF X_APPLY_REC.BILL_TYPE LIKE '报销单%'
+         OR X_APPLY_REC.BILL_TYPE LIKE '借款单%'
+         OR X_APPLY_REC.BILL_TYPE LIKE '还款单%' THEN
          X_APPLY_REC.VENDOR_ID := NULL;
          LOG_MSG('BILL_TYPE=' || X_APPLY_REC.BILL_TYPE ||
                  ' 为对私单据，接收侧忽略 VENDOR_ID 入参并置空',
                  'PARSE_PREPAY_NUM_APPLY');
-      ELSIF X_APPLY_REC.BILL_TYPE IN ('对公支付单', '对公收款单', '预提单')
+      ELSIF (X_APPLY_REC.BILL_TYPE LIKE '对公支付单%'
+             OR X_APPLY_REC.BILL_TYPE LIKE '对公收款单%'
+             OR X_APPLY_REC.BILL_TYPE LIKE '预提单%')
             AND L_VENDOR_CODE IS NOT NULL THEN
          LOG_MSG('VENDOR_ID 入参按供应商编码回填，BILL_TYPE=' || X_APPLY_REC.BILL_TYPE ||
                  ', VENDOR_NUMBER=' || L_VENDOR_CODE,
@@ -5012,7 +5024,11 @@ END CUX_DOC_HEC_PCK;
       X_UPAPPLY_REC.ATTRIBUTE_CATEGORY   := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY');
       X_UPAPPLY_REC.VENDOR_SITE_ID       := GET_NUMBER_VALUE(P_JSON_DATA, 'VENDOR_SITE_ID');
       X_UPAPPLY_REC.CHECK_REQUEST_NUMBER := JSON_EXT.GET_STRING(P_JSON_DATA, 'CHECK_REQUEST_NUMBER');
-      X_UPAPPLY_REC.BILL_TYPE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'BILL_TYPE');
+      -- 1.0 BILL_TYPE 按表字段 150 字节清洗截断，兼容 HEC 单据类型+流程名长描述。
+      X_UPAPPLY_REC.BILL_TYPE            := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'BILL_TYPE'),
+                                                                    G_BILL_TYPE_MAX_BYTES,
+                                                                    'BILL_TYPE',
+                                                                    'PARSE_PREPAY_NUM_UPAPPLY');
       -- 1.1 内部关联 ID 不接收外部入参，保留为空由后续内部链路处理。
       X_UPAPPLY_REC.CHECK_REQUEST_ID := NULL;
       X_UPAPPLY_REC.FEE_LOAN_ID      := NULL;

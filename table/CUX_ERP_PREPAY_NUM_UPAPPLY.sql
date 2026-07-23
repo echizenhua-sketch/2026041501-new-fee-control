@@ -54,7 +54,7 @@ CREATE TABLE CUX_ERP_PREPAY_NUM_UPAPPLY
     CHECK_REQUEST_NUMBER  VARCHAR2(120),                 -- 付款申请单号
     FEE_LOAN_ID           NUMBER,                        -- 借款/预付款明细
     REPAY_INFO_L_ID       NUMBER,                        -- 还款确认明细ID
-    BILL_TYPE             VARCHAR2(30),                  -- 取消核销类型
+    BILL_TYPE             VARCHAR2(150),                 -- 取消核销类型/流程名
     MES_INTERFACE_ID      NUMBER,                        -- MES接口表INTERFACE_ID
     SOURCE_ID             VARCHAR2(50),                  -- 来源系统核销记录ID，新接口必填，历史数据不回填
     OBJECT_VERSION_NUMBER NUMBER DEFAULT 1,              -- 锁定版本号，1=未锁定，2=处理中锁定
