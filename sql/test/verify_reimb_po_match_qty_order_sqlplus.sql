@@ -1,0 +1,190 @@
+-- ============================================================================
+-- 功能：验证同 PO+ITEM 多行按 MATCH_QUANTITY 绝对值从小到大处理
+-- 作者：echizen_hua
+-- 日期：2026-07-23
+-- 场景：BG260701838 同类问题 —— 大数量行先占光接收量导致小数量行失败
+-- ============================================================================
+
+SET SERVEROUTPUT ON SIZE 1000000
+SET LINESIZE 220
+SET PAGESIZE 100
+SET FEEDBACK ON
+SET VERIFY OFF
+WHENEVER OSERROR EXIT FAILURE
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+PROMPT ============================================================
+PROMPT 验证 PO 匹配行处理顺序：同 PO+ITEM 小数量优先
+PROMPT ============================================================
+
+SELECT SYS_CONTEXT('USERENV','DB_NAME') || ' / ' ||
+       SYS_CONTEXT('USERENV','SERVICE_NAME') || ' / ' ||
+       SYS_CONTEXT('USERENV','CURRENT_USER') AS ENV_INFO
+  FROM DUAL;
+
+PROMPT
+PROMPT 1. 源码静态检查
+DECLARE
+   L_CNT_ORDER NUMBER;
+   L_CNT_ABS   NUMBER;
+   L_CNT_V17   NUMBER;
+BEGIN
+   SELECT COUNT(*)
+     INTO L_CNT_ORDER
+     FROM ALL_SOURCE
+    WHERE OWNER = 'APPS'
+      AND NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
+      AND TYPE = 'PACKAGE BODY'
+      AND UPPER(TEXT) LIKE '%ORDER BY%';
+
+   SELECT COUNT(*)
+     INTO L_CNT_ABS
+     FROM ALL_SOURCE
+    WHERE OWNER = 'APPS'
+      AND NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
+      AND TYPE = 'PACKAGE BODY'
+      AND TEXT LIKE '%ABS(NVL(L.MATCH_QUANTITY, 0))%';
+
+   SELECT COUNT(*)
+     INTO L_CNT_V17
+     FROM ALL_SOURCE
+    WHERE OWNER = 'APPS'
+      AND NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
+      AND TEXT LIKE '%同 PO+物料按 MATCH_QUANTITY 绝对值从小到大匹配%';
+
+   IF L_CNT_ABS = 0 THEN
+      RAISE_APPLICATION_ERROR(-20901, '源码未找到 ABS(MATCH_QUANTITY) 排序');
+   END IF;
+   IF L_CNT_V17 = 0 THEN
+      RAISE_APPLICATION_ERROR(-20902, '源码未找到 V1.7 小数量优先说明');
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('[PASS] 源码静态检查 ABS_ORDER=' || L_CNT_ABS ||
+                        ' V17=' || L_CNT_V17 || ' ORDERBY_LINES=' || L_CNT_ORDER);
+END;
+/
+
+PROMPT
+PROMPT 2. 逻辑顺序契约：同 PO+ITEM 时小数量行应先于大数量行
+DECLARE
+   TYPE T_REC IS RECORD(
+      LINE_NUMBER    NUMBER,
+      PO_NUMBER      VARCHAR2(50),
+      ITEM_CODE      VARCHAR2(50),
+      MATCH_QUANTITY NUMBER
+   );
+   TYPE T_TBL IS TABLE OF T_REC INDEX BY PLS_INTEGER;
+   L_SRC T_TBL;
+   L_OUT T_TBL;
+   I     PLS_INTEGER;
+   J     PLS_INTEGER;
+   L_TMP T_REC;
+
+   PROCEDURE ASSERT_TRUE(P_COND IN BOOLEAN, P_MSG IN VARCHAR2) IS
+   BEGIN
+      IF NOT P_COND THEN
+         RAISE_APPLICATION_ERROR(-20910, P_MSG);
+      END IF;
+      DBMS_OUTPUT.PUT_LINE('[PASS] ' || P_MSG);
+   END ASSERT_TRUE;
+BEGIN
+   -- 模拟 BG260701838 同类行：行24=8700 先出现，行102=1600 后出现
+   L_SRC(1).LINE_NUMBER := 24;
+   L_SRC(1).PO_NUMBER := '26052600012';
+   L_SRC(1).ITEM_CODE := 'RSADGAY6261011GN';
+   L_SRC(1).MATCH_QUANTITY := 8700;
+
+   L_SRC(2).LINE_NUMBER := 102;
+   L_SRC(2).PO_NUMBER := '26052600012';
+   L_SRC(2).ITEM_CODE := 'RSADGAY6261011GN';
+   L_SRC(2).MATCH_QUANTITY := 1600;
+
+   L_SRC(3).LINE_NUMBER := 10;
+   L_SRC(3).PO_NUMBER := '26052600012';
+   L_SRC(3).ITEM_CODE := 'OTHER_ITEM';
+   L_SRC(3).MATCH_QUANTITY := 100;
+
+   L_SRC(4).LINE_NUMBER := 200;
+   L_SRC(4).PO_NUMBER := NULL;
+   L_SRC(4).ITEM_CODE := NULL;
+   L_SRC(4).MATCH_QUANTITY := NULL;
+
+   L_SRC(5).LINE_NUMBER := 50;
+   L_SRC(5).PO_NUMBER := '26052600012';
+   L_SRC(5).ITEM_CODE := 'RSADGAY6261011GN';
+   L_SRC(5).MATCH_QUANTITY := -500;
+
+   -- 用 SQL 复现包内 ORDER BY（与 C_INVOICES_L 排序一致）
+   SELECT LINE_NUMBER, PO_NUMBER, ITEM_CODE, MATCH_QUANTITY
+     BULK COLLECT
+     INTO L_OUT
+     FROM (SELECT 24 AS LINE_NUMBER,
+                  '26052600012' AS PO_NUMBER,
+                  'RSADGAY6261011GN' AS ITEM_CODE,
+                  8700 AS MATCH_QUANTITY
+             FROM DUAL
+           UNION ALL
+           SELECT 102, '26052600012', 'RSADGAY6261011GN', 1600 FROM DUAL
+           UNION ALL
+           SELECT 10, '26052600012', 'OTHER_ITEM', 100 FROM DUAL
+           UNION ALL
+           SELECT 200, NULL, NULL, NULL FROM DUAL
+           UNION ALL
+           SELECT 50, '26052600012', 'RSADGAY6261011GN', -500 FROM DUAL) D
+    ORDER BY CASE
+                WHEN D.PO_NUMBER IS NULL THEN 1
+                ELSE 0
+             END,
+             NVL(D.PO_NUMBER, CHR(255)),
+             NVL(D.ITEM_CODE, CHR(255)),
+             CASE
+                WHEN D.MATCH_QUANTITY IS NULL THEN 1
+                ELSE 0
+             END,
+             ABS(NVL(D.MATCH_QUANTITY, 0)),
+             NVL(D.MATCH_QUANTITY, 0),
+             D.LINE_NUMBER;
+
+   DBMS_OUTPUT.PUT_LINE('排序结果：');
+   FOR I IN 1 .. L_OUT.COUNT LOOP
+      DBMS_OUTPUT.PUT_LINE('  #' || I ||
+                           ' LINE=' || L_OUT(I).LINE_NUMBER ||
+                           ' PO=' || NVL(L_OUT(I).PO_NUMBER, 'NULL') ||
+                           ' ITEM=' || NVL(L_OUT(I).ITEM_CODE, 'NULL') ||
+                           ' QTY=' || NVL(TO_CHAR(L_OUT(I).MATCH_QUANTITY), 'NULL'));
+   END LOOP;
+
+   -- 同 PO+ITEM=RSADGAY6261011GN 期望顺序：-500, 1600, 8700
+   ASSERT_TRUE(L_OUT(1).MATCH_QUANTITY = -500 AND L_OUT(1).ITEM_CODE = 'RSADGAY6261011GN',
+               '同物料第一优先应为 |qty| 最小的 -500');
+   ASSERT_TRUE(L_OUT(2).MATCH_QUANTITY = 1600 AND L_OUT(2).LINE_NUMBER = 102,
+               '同物料第二优先应为 1600（原行102）');
+   ASSERT_TRUE(L_OUT(3).MATCH_QUANTITY = 8700 AND L_OUT(3).LINE_NUMBER = 24,
+               '同物料第三优先应为 8700（原行24）');
+   ASSERT_TRUE(L_OUT(4).ITEM_CODE = 'OTHER_ITEM' AND L_OUT(4).MATCH_QUANTITY = 100,
+               '其它物料按 PO 组内自身数量排序');
+   ASSERT_TRUE(L_OUT(5).PO_NUMBER IS NULL,
+               '无 PO 费用行应排在最后');
+
+   DBMS_OUTPUT.PUT_LINE('[PASS] 同 PO+ITEM 小数量优先排序契约通过');
+END;
+/
+
+PROMPT
+PROMPT 3. 对象状态
+SELECT OBJECT_NAME, OBJECT_TYPE, STATUS,
+       TO_CHAR(LAST_DDL_TIME, 'YYYY-MM-DD HH24:MI:SS') LAST_DDL
+  FROM USER_OBJECTS
+ WHERE OBJECT_NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
+ ORDER BY OBJECT_TYPE;
+
+SELECT NAME, TYPE, LINE, TEXT
+  FROM USER_ERRORS
+ WHERE NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
+ ORDER BY SEQUENCE;
+
+PROMPT ============================================================
+PROMPT 验证完成
+PROMPT ============================================================
+
+EXIT;

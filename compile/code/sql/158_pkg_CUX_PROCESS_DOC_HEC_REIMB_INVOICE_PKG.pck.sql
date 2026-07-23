@@ -20,6 +20,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V1.4     2026-07-21  echizen_hua      后置创建付款计划传入统一 LOCK_REQUEST_ID
    *     V1.5     2026-07-21  echizen_hua      匹配接收允许已取消发运行上的未开票接收
    *     V1.6     2026-07-23  echizen_hua      支持 MATCH_QUANTITY 负数冲减已开票接收
+   *     V1.7     2026-07-23  echizen_hua      同 PO+物料按 MATCH_QUANTITY 绝对值从小到大匹配
    *===============================================================*/
 
 /*===============================================================
@@ -548,50 +549,107 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          ORDER BY CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_SORT_DATE(H.ATTRIBUTE2),
                   H.INVOICE_NUM;
 
+      -- V1.7 2026-07-23 echizen_hua:
+      -- 同 PO_NUMBER + ITEM_CODE 多行时，按 MATCH_QUANTITY 绝对值从小到大处理，
+      -- 避免大数量行先占光日期范围内接收量，导致小数量行失败（如 BG260701838 行24/102）。
+      -- MATCH_QUANTITY 为空的行放同组最后；无 PO 的费用行排在有 PO 行之后。
       CURSOR C_INVOICES_L(P_INVOICE_INTERFACE_ID NUMBER) IS
          SELECT ROWNUM NO,
-                L.INVOICE_INTERFACE_ID,
-                L.INVOICE_LINE_ID,
-                L.LINE_NUMBER,
-                L.DESCRIPTION,
-                L.ENTERED_AMOUNT,
-                L.ATTRIBUTE1,
-                L.ATTRIBUTE2,
-                L.ATTRIBUTE3,
-                L.ATTRIBUTE4,
-                L.ATTRIBUTE5,
-                L.ATTRIBUTE6,
-                L.ATTRIBUTE7,
-                L.ATTRIBUTE8,
-                L.ATTRIBUTE9,
-                L.ATTRIBUTE10,
-                L.ATTRIBUTE11,
-                L.ATTRIBUTE12,
-                L.ATTRIBUTE13,
-                L.ATTRIBUTE14,
-                L.ATTRIBUTE15,
-                L.CODE_COMBINATION_ID,
-                L.SEGMENT1,
-                L.SEGMENT2,
-                L.SEGMENT3,
-                L.SEGMENT4,
-                L.SEGMENT5,
-                L.SEGMENT6,
-                L.SEGMENT7,
-                L.SEGMENT8,
-                L.SEGMENT9,
-                L.SEGMENT10,
-                L.SEGMENT11,
-                L.SEGMENT12,
-                L.SEGMENT13,
-                L.SEGMENT14,
-                L.SEGMENT15,
+                X.INVOICE_INTERFACE_ID,
+                X.INVOICE_LINE_ID,
+                X.LINE_NUMBER,
+                X.DESCRIPTION,
+                X.ENTERED_AMOUNT,
+                X.ATTRIBUTE1,
+                X.ATTRIBUTE2,
+                X.ATTRIBUTE3,
+                X.ATTRIBUTE4,
+                X.ATTRIBUTE5,
+                X.ATTRIBUTE6,
+                X.ATTRIBUTE7,
+                X.ATTRIBUTE8,
+                X.ATTRIBUTE9,
+                X.ATTRIBUTE10,
+                X.ATTRIBUTE11,
+                X.ATTRIBUTE12,
+                X.ATTRIBUTE13,
+                X.ATTRIBUTE14,
+                X.ATTRIBUTE15,
+                X.CODE_COMBINATION_ID,
+                X.SEGMENT1,
+                X.SEGMENT2,
+                X.SEGMENT3,
+                X.SEGMENT4,
+                X.SEGMENT5,
+                X.SEGMENT6,
+                X.SEGMENT7,
+                X.SEGMENT8,
+                X.SEGMENT9,
+                X.SEGMENT10,
+                X.SEGMENT11,
+                X.SEGMENT12,
+                X.SEGMENT13,
+                X.SEGMENT14,
+                X.SEGMENT15,
                 -- V1.5 2026-05-19 echizen_hua: PO 接收匹配新增字段，行上同时存在 PO_NUMBER 与 ITEM_CODE 时走 PO 匹配路径
-                L.PO_NUMBER,
-                L.ITEM_CODE,
-                L.MATCH_QUANTITY
-           FROM CUX_REIMB_INVOICE_L L
-         WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
+                X.PO_NUMBER,
+                X.ITEM_CODE,
+                X.MATCH_QUANTITY
+           FROM (SELECT L.INVOICE_INTERFACE_ID,
+                        L.INVOICE_LINE_ID,
+                        L.LINE_NUMBER,
+                        L.DESCRIPTION,
+                        L.ENTERED_AMOUNT,
+                        L.ATTRIBUTE1,
+                        L.ATTRIBUTE2,
+                        L.ATTRIBUTE3,
+                        L.ATTRIBUTE4,
+                        L.ATTRIBUTE5,
+                        L.ATTRIBUTE6,
+                        L.ATTRIBUTE7,
+                        L.ATTRIBUTE8,
+                        L.ATTRIBUTE9,
+                        L.ATTRIBUTE10,
+                        L.ATTRIBUTE11,
+                        L.ATTRIBUTE12,
+                        L.ATTRIBUTE13,
+                        L.ATTRIBUTE14,
+                        L.ATTRIBUTE15,
+                        L.CODE_COMBINATION_ID,
+                        L.SEGMENT1,
+                        L.SEGMENT2,
+                        L.SEGMENT3,
+                        L.SEGMENT4,
+                        L.SEGMENT5,
+                        L.SEGMENT6,
+                        L.SEGMENT7,
+                        L.SEGMENT8,
+                        L.SEGMENT9,
+                        L.SEGMENT10,
+                        L.SEGMENT11,
+                        L.SEGMENT12,
+                        L.SEGMENT13,
+                        L.SEGMENT14,
+                        L.SEGMENT15,
+                        L.PO_NUMBER,
+                        L.ITEM_CODE,
+                        L.MATCH_QUANTITY
+                   FROM CUX_REIMB_INVOICE_L L
+                  WHERE L.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID
+                  ORDER BY CASE
+                              WHEN L.PO_NUMBER IS NULL THEN 1
+                              ELSE 0
+                           END,
+                           NVL(L.PO_NUMBER, CHR(255)),
+                           NVL(L.ITEM_CODE, CHR(255)),
+                           CASE
+                              WHEN L.MATCH_QUANTITY IS NULL THEN 1
+                              ELSE 0
+                           END,
+                           ABS(NVL(L.MATCH_QUANTITY, 0)),
+                           NVL(L.MATCH_QUANTITY, 0),
+                           L.LINE_NUMBER,
+                           L.INVOICE_LINE_ID) X;
 
       /*===============================================================
         Program Name:   APPEND_POST_PROCESS_MSG
