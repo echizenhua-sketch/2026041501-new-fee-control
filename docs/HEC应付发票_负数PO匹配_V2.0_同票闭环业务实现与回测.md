@@ -1,10 +1,13 @@
 # HEC 应付发票负数 PO 匹配（V2.0 同票闭环）
 
-**文档版本**：V2.0  
-**日期**：2026-07-24  
-**作者**：echizen_hua  
-**项目**：2026041501-新费控系统项目  
-**涉及包**：`APPS.CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG`  
+**文档版本**：V2.0
+**日期**：2026-07-24
+**作者**：echizen_hua
+**项目**：2026041501-新费控系统项目
+**涉及包**：`APPS.CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG`
+**Git 提交**：8a48781（已推送 origin/main）
+**UAT 编译**：PACKAGE / PACKAGE BODY **VALID**（2026-07-24 13:16:50，DB=UAT/APPS，ALL_ERRORS=0）
+**源码关键字**：POS_EFFECTIVE / L_SESSION_DELTA / 1047 / 同票闭环 已命中
 **取代**：V1.9 仅看 ERP `BILLED` 的方案 A（`docs/HEC应付发票_负数PO匹配预检_V1.9_业务实现与回测.md`）
 
 ---
@@ -30,14 +33,14 @@ V1.9 `PRECHECK_NEGATIVE_PO_MATCH` 只校验：
 SUM(ERP.BILLED of candidate RTs) >= |MATCH_QUANTITY|
 ```
 
-同票无历史 billed 时，即便有足够正行可开票，预检也会 **1045**。  
-仅改排序「先正后负」也不够：写接口 ≠ 更新 ERP BILLED。  
+同票无历史 billed 时，即便有足够正行可开票，预检也会 **1045**。
+仅改排序「先正后负」也不够：写接口 ≠ 更新 ERP BILLED。
 
 V2.0 必须同时具备：
 
-1. **合并预检**（`POS_EFFECTIVE`）  
-2. **先正后负排序**  
-3. **会话拟开账本**（按 RT 累计本票正匹配成功量）  
+1. **合并预检**（`POS_EFFECTIVE`）
+2. **先正后负排序**
+3. **会话拟开账本**（按 RT 累计本票正匹配成功量）
 4. **负向冲满硬失败**（1047）
 
 ---
@@ -160,6 +163,6 @@ $env:NLS_LANG='SIMPLIFIED CHINESE_CHINA.AL32UTF8'
 
 ## 10. 残留风险
 
-1. 预检按 **组池** 汇总；实处理按 **RT 顺序** 分配。多 RT 极端分配不齐时预检可能过、实处理 1047（宁可失败，不半成功）。  
-2. 会话账本只在本发票处理会话内有效，不写表。  
+1. 预检按 **组池** 汇总；实处理按 **RT 顺序** 分配。多 RT 极端分配不齐时预检可能过、实处理 1047（宁可失败，不半成功）。
+2. 会话账本只在本发票处理会话内有效，不写表。
 3. 正数 AMOUNT 匹配不计入会话数量账本（负向只支持 QUANTITY）。
