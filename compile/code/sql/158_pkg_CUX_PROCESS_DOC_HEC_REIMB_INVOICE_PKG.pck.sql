@@ -23,6 +23,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V1.7     2026-07-23  echizen_hua      同 PO+物料按 MATCH_QUANTITY 绝对值从小到大匹配
    *     V1.8     2026-07-23  echizen_hua      存在 PO 匹配成功行时发票类型强制 MIXED
    *     V1.9     2026-07-23  echizen_hua      方案A：负数PO行写接口前预检，已开票量不足则整单失败(1045)
+   *     V1.10    2026-07-24  echizen_hua      ATTRIBUTE1 预算开关归一化 Y/N，避免长中文触发 ORA-06502
    *===============================================================*/
 
 /*===============================================================
@@ -590,7 +591,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                        P_INVOICE_INTERFACE_ID IN NUMBER,
                                        P_BATCH_NAME           IN VARCHAR2,
                                        P_LOCK_REQUEST_ID      IN NUMBER DEFAULT NULL) IS
-      V_BUDGET_DETAIL_PROFILE VARCHAR2(50);
+      -- V1.10 2026-07-24：放宽长度对齐中间表 ATTRIBUTE1(150)，赋值时归一化为 Y/N，避免长中文 ORA-06502
+      V_BUDGET_DETAIL_PROFILE VARCHAR2(150);
       V_SET_OF_BOOKS_ID       NUMBER;
       V_CHART_OF_ACCOUNTS_ID  NUMBER;
       V_BASE_CURRENCY_CODE    VARCHAR2(15);
@@ -2188,7 +2190,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
-         V_BUDGET_DETAIL_PROFILE := NVL(R_INVOICES_H.ATTRIBUTE1, 'N');
+         -- V1.10 2026-07-24：ATTRIBUTE1 仅作预算明细开关；非精确 Y 一律按 N，避免流程名等长串塞爆变量或误判
+         V_BUDGET_DETAIL_PROFILE := CASE
+                                       WHEN UPPER(TRIM(NVL(R_INVOICES_H.ATTRIBUTE1, 'N'))) = 'Y' THEN 'Y'
+                                       ELSE 'N'
+                                    END;
 
          -- 12. 写入 AP 发票头开放接口；GROUP_ID 使用 HEC 头接口 ID，确保后续导入只处理当前发票。
          -- V1.8 2026-07-23 echizen_hua:
