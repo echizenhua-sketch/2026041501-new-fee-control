@@ -532,14 +532,15 @@ BEGIN
                'T5-neg AP type forced MIXED, actual=' || NVL(L_AP_TYPE, 'NULL'));
 
    -- ------------------------------------------------------------------
-   -- 13. T7：预检通过，但正行实处理被可开票量截断，导致负向冲不满 → 1047。
-   --     构造方法：同票 +N / -N，其中 N = ERP 可开票量，令
-   --        预检按 ERP 口径可过（POS_AVAIL + ERP_BILLED >= NEG_DECLARED），
-   --        但正行实际可预占 < N（CUX 侧已被前面用例占用），
-   --        负行 EFFECTIVE_BILLED 随之不足 → REMAIN_MATCH_QTY < 0 → 1047。
-   --     预检不扣 CUX 预占（缺陷 D1）正是本用例能构造出来的原因。
+   -- 13. T7：申报量超过"扣除在途预占后的真实可用量"时必须整单失败且无半成功。
+   --     构造方法：同票 +N / -N，其中 N = ERP 可开票量（未扣 CUX 预占），
+   --        而 CUX 侧已被前面用例占用部分额度，故真实可用 < N。
+   --     期望错误码随 D1 修复状态变化：
+   --        D1 修复前（V2.1）：预检按 ERP 口径通过 → 正行被截断 → 负向冲不满 → 1047
+   --        D1 修复后（V2.2）：预检已扣 CUX 预占 → 直接 1045，不再进入行循环
+   --     两种情况都必须满足"禁止半成功"：无 AP、无残留接口行、无残留 NEW 预占。
    -- ------------------------------------------------------------------
-   LOG('=== T7 precheck pass but positive truncated -> 1047 ===');
+   LOG('=== T7 declared qty exceeds reservable -> 1045 (V2.2) / 1047 (V2.1) ===');
    PROBE_RT(C_RT_A, L_RT_QTY, L_RT_BILLED, L_CUX_OCC_POS, L_CUX_OCC_NEG);
    LOG('PROBE before T7: RT_A QTY=' || L_RT_QTY || ' ERP_BILLED=' || L_RT_BILLED ||
        ' CUX_OCC_POS=' || L_CUX_OCC_POS || ' CUX_OCC_NEG=' || L_CUX_OCC_NEG ||
@@ -576,12 +577,17 @@ BEGIN
          X_AP_TYPE     => L_AP_TYPE,
          X_AP_QTY_SUM  => L_AP_QTY);
 
-      -- 13.2 核心断言：整单失败且必须是实处理阶段的 1047（不是预检 1045）
+      -- 13.2 核心断言：整单必须失败，错误码只允许 1045（V2.2 预检拦截）或 1047（V2.1 实处理拦截）
       ASSERT_TRUE(NVL(L_INT_STATUS, '#') = 'ERROR',
                   'T7 head ERROR, actual=' || NVL(L_INT_STATUS, 'NULL'));
-      ASSERT_TRUE(NVL(L_INT_CODE, '#') = '1047',
-                  'T7 INT_CODE=1047 from process stage, actual=' || NVL(L_INT_CODE, 'NULL') ||
-                  ' mes=' || SUBSTRB(NVL(L_INT_MES, ''), 1, 250));
+      ASSERT_TRUE(NVL(L_INT_CODE, '#') IN ('1045', '1047'),
+                  'T7 INT_CODE 1045(V2.2 precheck) or 1047(V2.1 process), actual=' ||
+                  NVL(L_INT_CODE, 'NULL') || ' mes=' || SUBSTRB(NVL(L_INT_MES, ''), 1, 250));
+
+      -- 13.2.1 D1 修复后必须在预检阶段拦下，不应再浪费一轮行循环
+      ASSERT_TRUE(NVL(L_INT_CODE, '#') = '1045',
+                  'T7 D1 fixed: precheck must deduct in-flight CUX reservation and fail as 1045, actual=' ||
+                  NVL(L_INT_CODE, 'NULL'));
 
       -- 13.3 禁止半成功：AP 发票不得生成，正行接口行必须被回滚
       ASSERT_TRUE(L_AP_CNT = 0,
@@ -603,12 +609,19 @@ BEGIN
       ASSERT_TRUE(L_NEW_RESERVE_CNT = 0,
                   'T7 no leftover NEW reservation (released to ERROR), cnt=' || L_NEW_RESERVE_CNT);
 
-      -- 13.5 失败原因必须落到负行，并带 1047 文案
+      -- 13.5 失败原因必须落到负行，并带"未完整冲减/无法完整冲减"文案
       ASSERT_TRUE(NVL(L_L2_STATUS, '#') = 'ERROR',
                   'T7 negative line marked ERROR, actual=' || NVL(L_L2_STATUS, 'NULL'));
-      ASSERT_TRUE(INSTR(NVL(L_L2_MSG, '') || NVL(L_INT_MES, ''), '未完整冲减') > 0,
-                  'T7 message states negative not fully reversed, L2_MSG=' ||
+      ASSERT_TRUE(INSTR(NVL(L_L2_MSG, '') || NVL(L_INT_MES, ''), '完整冲减') > 0,
+                  'T7 message states negative cannot be fully reversed, L2_MSG=' ||
                   SUBSTRB(NVL(L_L2_MSG, ''), 1, 200));
+
+      -- 13.6 D1 修复后预检消息应体现可用量已扣在途预占，便于业务自查
+      IF NVL(L_INT_CODE, '#') = '1045' THEN
+         ASSERT_TRUE(INSTR(NVL(L_INT_MES, ''), '在途预占') > 0,
+                     'T7 precheck message mentions in-flight reservation deduction, mes=' ||
+                     SUBSTRB(NVL(L_INT_MES, ''), 1, 250));
+      END IF;
    END IF;
 
    -- ------------------------------------------------------------------

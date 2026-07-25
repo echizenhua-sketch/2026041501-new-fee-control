@@ -26,6 +26,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V1.10    2026-07-24  echizen_hua      ATTRIBUTE1 预算开关归一化 Y/N，避免长中文触发 ORA-06502
    *     V2.0     2026-07-24  echizen_hua      负数PO同票闭环：合并预检(POS_EFF)+先正后负+会话拟开账本；负向必须冲满；AMOUNT负匹配1046；实处理未冲满1047
    *     V2.1     2026-07-24  echizen_hua      负向COUNT=0禁止skip(1047)；null正MATCH计入POS_EFF；候选含AMOUNT即1046；失败行定位绑定同行
+   *     V2.2     2026-07-25  echizen_hua      负数预检扣减CUX同向在途预占，与预占过程同口径，消除预检过实处理1047
    *===============================================================*/
 
 /*===============================================================
@@ -416,11 +417,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   则 POS_EFFECTIVE = 候选 QUANTITY 可开票合计 POS_AVAIL；
                   否则 POS_EFFECTIVE = min(POS_DECLARED, POS_AVAIL)。
                   NEG_DECLARED = 组内 |负 MATCH| 合计；
-                  ERP_BILLED_SUM = 候选标准已开票数量合计；
+                  ERP_BILLED_SUM = 候选净可冲减已开票数量合计；
                   通过条件：NEG_DECLARED <= POS_EFFECTIVE + ERP_BILLED_SUM。
                   含：仅负行时 POS_EFF=0 只看 BILLED；NET=0 且 POS_EFF 足够可通过。
                   候选中任一 AMOUNT 匹配基 → 1046（负向不支持）。
-                  本过程只读：不预占、不写 AP 接口。
+                  V2.2：POS_AVAIL 与 ERP_BILLED_SUM 均按 RT 扣减 CUX 同向有效预占
+                  （GET_PO_RCV_OCCUPIED_QTY），与 RESERVE_PO_RCV_MATCH_QTY 同口径，
+                  避免 AP 导入异步期间预检看到未扣减旧数导致预检过、实处理 1047。
+                  本过程只读：不预占、不写 AP 接口；最终额度仍由预占过程加锁裁决。
 
      Update History
      Version    Date         Name             Description
@@ -428,6 +432,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      V1.0      2026-07-23   echizen_hua       Creation（V1.9 包版本，仅看 ERP BILLED）
      V2.0      2026-07-24   echizen_hua       同票合并预检 + POS_EFFECTIVE + AMOUNT 负匹配拦截
      V2.1      2026-07-24   echizen_hua       null正MATCH计入POS_EFF；任一AMOUNT→1046；失败行绑定
+     V2.2      2026-07-25   echizen_hua       POS_AVAIL/ERP_BILLED_SUM 扣减 CUX 同向预占，修复预检口径漏扣
    ===============================================================*/
    PROCEDURE PRECHECK_NEGATIVE_PO_MATCH(P_INVOICE_INTERFACE_ID IN  NUMBER,
                                         P_ORG_ID               IN  NUMBER,
@@ -455,6 +460,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_HAS_UNLIMITED_POS BOOLEAN;
       L_GROUP_COUNT     NUMBER := 0;
       L_NEG_LINE_COUNT  NUMBER := 0;
+      -- V2.2 2026-07-25：预检扣减 CUX 同向预占用局部变量
+      L_OCC_POS_QTY     NUMBER;   -- 本 RT 上 CUX 正向已占用数量（占可开票）
+      L_OCC_NEG_QTY     NUMBER;   -- 本 RT 上 CUX 负向已占用数量（占可冲减）
+      L_POS_AVAIL_NET   NUMBER;   -- 扣预占后的净可开票数量
+      L_BILLED_NET      NUMBER;   -- 扣预占后的净可冲减已开票数量
    BEGIN
       -- 1. 默认通过；无负数 PO 行时直接返回成功
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
@@ -604,6 +614,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          END IF;
 
          -- 2.2 汇总 QUANTITY 基可开票/已开票；识别 AMOUNT 基
+         --     V2.2 2026-07-25：可开票与已开票均按 RT 扣减 CUX 同向有效预占，
+         --     与 RESERVE_PO_RCV_MATCH_QTY 口径一致。否则 AP 导入异步期间
+         --     标准 BILLED 尚未更新、CUX 预占已占位，会出现预检过、实处理 1047。
          FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
             IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
                L_HAS_AMT_BASIS := TRUE;
@@ -614,11 +627,36 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                    P_RECEIPT_REQUIRED_FLAG => L_RECEIPT_LINES(I).RECEIPT_REQUIRED_FLAG,
                                    X_QTY_INVOICED          => L_QTY_INVOICED,
                                    X_BILLED_TXN_QTY        => L_BILLED_QTY);
-               IF NVL(L_QTY_INVOICED, 0) > 0 THEN
-                  L_POS_AVAIL_SUM := L_POS_AVAIL_SUM + L_QTY_INVOICED;
-               END IF;
-               IF NVL(L_BILLED_QTY, 0) > 0 THEN
-                  L_BILLED_SUM := L_BILLED_SUM + L_BILLED_QTY;
+
+               -- 2.2.1 取本 RT 上 CUX 已占用的正向（占可开票）与负向（占可冲减）数量
+               L_OCC_POS_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                                   P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                   P_DIRECTION_FLAG     => 'P');
+               L_OCC_NEG_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                                   P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                   P_DIRECTION_FLAG     => 'N');
+
+               -- 2.2.2 正向可用 = 标准可开票 - 已占用正预占，不足记 0
+               L_POS_AVAIL_NET := GREATEST(NVL(L_QTY_INVOICED, 0) - L_OCC_POS_QTY, 0);
+               -- 2.2.3 负向可用 = 标准已开票 - 已占用负预占，不足记 0
+               L_BILLED_NET    := GREATEST(NVL(L_BILLED_QTY, 0) - L_OCC_NEG_QTY, 0);
+
+               L_POS_AVAIL_SUM := L_POS_AVAIL_SUM + L_POS_AVAIL_NET;
+               L_BILLED_SUM    := L_BILLED_SUM + L_BILLED_NET;
+
+               -- 2.2.4 存在预占扣减时记录明细，便于对账预检与实处理差异
+               IF L_OCC_POS_QTY > 0 OR L_OCC_NEG_QTY > 0 THEN
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '负数 PO 预检扣减 CUX 预占，RT_ID=' ||
+                              L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                              '，标准可开票=' || NVL(L_QTY_INVOICED, 0) ||
+                              '，正预占=' || L_OCC_POS_QTY ||
+                              '，净可开票=' || L_POS_AVAIL_NET ||
+                              '，标准已开票=' || NVL(L_BILLED_QTY, 0) ||
+                              '，负预占=' || L_OCC_NEG_QTY ||
+                              '，净可冲减=' || L_BILLED_NET,
+                     P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
+                     P_PACKAGE_NAME => G_PKG_NAME);
                END IF;
             END IF;
          END LOOP;
@@ -695,7 +733,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                   '，ERP_BILLED_SUM=' || NVL(L_BILLED_SUM, 0) ||
                                   '，可用合计(POS_EFF+BILLED)=' ||
                                   (L_POS_EFFECTIVE + NVL(L_BILLED_SUM, 0)) ||
-                                  '。负向必须完整冲减；同票正行可按可开票截断计入 POS_EFFECTIVE。',
+                                  '。负向必须完整冲减；同票正行可按可开票截断计入 POS_EFFECTIVE；' ||
+                                  '可用量已扣除其它单据在途预占。',
                                   1,
                                   1000);
             RETURN;

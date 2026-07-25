@@ -16,6 +16,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *                                            暂不替换主业务包调用。
    *     V1.1     2026-07-15  liguanhua        PREPAY_APPLY 状态模型放开 VALIDATE_FAILED。
    *     V1.2     2026-07-15  liguanhua        阶段一：下沉职责初始化/用户解析/批清理/超时锁/员工供应商/接口错误汇总。
+   *     V1.3     2026-07-25  echizen_hua      新增 GET_PO_RCV_OCCUPIED_QTY 只读预占查询，
+   *                                            预占过程与写接口前预检共用同一占用口径。
    *===============================================================*/
 
    G_PKG_NAME         CONSTANT VARCHAR2(30) := 'CUX_PROCESS_DOC_HEC_UTIL_PKG';
@@ -225,6 +227,30 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                                       X_RESERVED_QTY         OUT NUMBER,
                                       X_RETURN_STATUS        OUT VARCHAR2,
                                       X_RETURN_MSG           OUT VARCHAR2);
+
+   /*===============================================================
+   *    Program Name:   GET_PO_RCV_OCCUPIED_QTY
+   *    Author      :   echizen_hua
+   *    Created     :   2026-07-25
+   *    Purpose     :   只读查询某接收事务上指定方向的有效预占数量。
+   *    Parameters  :
+                        in     P_RCV_TRANSACTION_ID    -- 接收事务 ID
+                        in     P_DIRECTION_FLAG        -- P=正向占用可开票，N=负向占用可冲减
+   *    Return      :   已占用数量绝对值；无占用或入参为空时返回 0
+   *    Description :   与 RESERVE_PO_RCV_MATCH_QTY 第 3 步的占用统计口径完全一致：
+   *                    统计 NEW 与有效 COMPLETED 的同向预占，COMPLETED 有效性按
+   *                    INVOICE_INTERFACE_ID 关联本单 AP 发票并兼容 原号-N 改号，
+   *                    关联到已取消/discard 的 AP 时不计入占用。
+   *                    供写接口前的只读预检复用，避免预检与实处理口径分叉。
+   *                    本函数不加锁、不写表，只用于预检估算；真正的额度裁决仍在
+   *                    RESERVE_PO_RCV_MATCH_QTY 内加 DBMS_LOCK 后重算。
+   *    Update History
+   *    Version    Date         Name             Description
+   *    --------  ----------   ---------------   --------------------
+   *    V1.0      2026-07-25   echizen_hua       Creation：修复预检不扣 CUX 预占缺陷
+     ===============================================================*/
+   FUNCTION GET_PO_RCV_OCCUPIED_QTY(P_RCV_TRANSACTION_ID IN NUMBER,
+                                    P_DIRECTION_FLAG     IN VARCHAR2) RETURN NUMBER;
 
    /*===============================================================
    *    Program Name:   COMPLETE_PO_RCV_MATCH_QTY
@@ -638,6 +664,96 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
       X_RELEASE_COUNT := SQL%ROWCOUNT;
    END CLEAN_STALE_PO_RCV_MATCH_QTY;
 
+   /*===============================================================
+     Program Name:   GET_PO_RCV_OCCUPIED_QTY
+     Author      :   echizen_hua
+     Created     :   2026-07-25
+     Purpose     :   只读查询某接收事务上指定方向的有效预占数量
+     Parameters  :
+                  in     P_RCV_TRANSACTION_ID    -- 接收事务 ID
+                  in     P_DIRECTION_FLAG        -- P=正向占用可开票，N=负向占用可冲减
+     Return      :   已占用数量绝对值；无占用或入参为空时返回 0
+     Description :   统计 NEW 与有效 COMPLETED 的同向预占，口径与
+                     RESERVE_PO_RCV_MATCH_QTY 第 3 步一致，由该过程与写接口前预检共用。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-25   echizen_hua       Creation：修复预检不扣 CUX 预占缺陷
+   ===============================================================*/
+   FUNCTION GET_PO_RCV_OCCUPIED_QTY(P_RCV_TRANSACTION_ID IN NUMBER,
+                                    P_DIRECTION_FLAG     IN VARCHAR2) RETURN NUMBER IS
+      L_OCCUPIED_QTY NUMBER := 0;
+   BEGIN
+      -- 1. 入参缺失时按无占用处理，避免调用方额外判空
+      IF P_RCV_TRANSACTION_ID IS NULL OR P_DIRECTION_FLAG IS NULL THEN
+         RETURN 0;
+      END IF;
+
+      -- 2. 按方向分别累计已占用数量绝对值：
+      --    2.1 N=负向只累计负预占（占用可冲减的已开票数量）；
+      --    2.2 P=正向只累计正预占（占用可开票数量）。
+      -- 3. COMPLETED 有效性判断（与预占过程同口径）：
+      --    3.1 能关联到本单未取消/未 discard 的 AP 发票行 → 计入占用；
+      --    3.2 完全找不到本单 AP 行 → 仍计入占用，防并发抢量；
+      --    3.3 只能关联到已取消/discard 的 AP → 不计入占用。
+      SELECT NVL(SUM(CASE
+                        WHEN P_DIRECTION_FLAG = 'N' AND NVL(Q.RESERVED_QTY, 0) < 0 THEN
+                         ABS(Q.RESERVED_QTY)
+                        WHEN P_DIRECTION_FLAG = 'P' AND NVL(Q.RESERVED_QTY, 0) > 0 THEN
+                         Q.RESERVED_QTY
+                        ELSE
+                         0
+                     END),
+                 0)
+        INTO L_OCCUPIED_QTY
+        FROM CUX_HEC_PO_RCV_MATCH_QTY Q
+       WHERE Q.RCV_TRANSACTION_ID = P_RCV_TRANSACTION_ID
+         AND Q.MATCHING_BASIS = 'QUANTITY'
+         AND (Q.STATUS = G_RCV_MATCH_STATUS_NEW OR
+             (Q.STATUS = G_RCV_MATCH_STATUS_COMPLETED AND
+             (EXISTS
+              (SELECT 1
+                  FROM AP_INVOICES_ALL       AIA,
+                       AP_INVOICE_LINES_ALL  AIL,
+                       CUX_REIMB_INVOICE_H   H
+                 WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
+                   AND AIL.INVOICE_ID = AIA.INVOICE_ID
+                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
+                   AND AIA.CANCELLED_DATE IS NULL
+                   AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y'
+                   AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y'
+                   AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
+                   AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
+                   AND (AIA.INVOICE_NUM = H.INVOICE_NUM OR
+                        AIA.INVOICE_NUM LIKE H.INVOICE_NUM || '-%' OR
+                        AIA.INVOICE_NUM = Q.INVOICE_NUM OR
+                        AIA.INVOICE_NUM LIKE Q.INVOICE_NUM || '-%')) OR
+              NOT EXISTS
+              (SELECT 1
+                  FROM AP_INVOICES_ALL       AIA,
+                       AP_INVOICE_LINES_ALL  AIL,
+                       CUX_REIMB_INVOICE_H   H
+                 WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
+                   AND AIL.INVOICE_ID = AIA.INVOICE_ID
+                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
+                   AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
+                   AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
+                   AND (AIA.INVOICE_NUM = H.INVOICE_NUM OR
+                        AIA.INVOICE_NUM LIKE H.INVOICE_NUM || '-%' OR
+                        AIA.INVOICE_NUM = Q.INVOICE_NUM OR
+                        AIA.INVOICE_NUM LIKE Q.INVOICE_NUM || '-%')))));
+
+      RETURN NVL(L_OCCUPIED_QTY, 0);
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 4. 只读函数异常不阻断主流程：按 0 占用返回并记日志，交由预占过程做最终裁决
+         LOG_MSG(P_MSG    => '查询 PO 接收预占数量失败，RCV_TRANSACTION_ID=' ||
+                             P_RCV_TRANSACTION_ID || '，方向=' || P_DIRECTION_FLAG ||
+                             '，错误：' || SQLERRM,
+                 P_MODULE => 'GET_PO_RCV_OCCUPIED_QTY');
+         RETURN 0;
+   END GET_PO_RCV_OCCUPIED_QTY;
+
    PROCEDURE RESERVE_PO_RCV_MATCH_QTY(P_REQUEST_ID           IN NUMBER,
                                       P_INVOICE_INTERFACE_ID IN NUMBER,
                                       P_INVOICE_LINE_ID      IN NUMBER,
@@ -748,52 +864,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
       CLEAN_STALE_PO_RCV_MATCH_QTY(P_RCV_TRANSACTION_ID => P_RCV_TRANSACTION_ID,
                                    X_RELEASE_COUNT      => L_RELEASE_COUNT);
 
-      SELECT NVL(SUM(CASE
-                        WHEN L_DIRECTION_FLAG = 'N' AND NVL(Q.RESERVED_QTY, 0) < 0 THEN
-                         ABS(Q.RESERVED_QTY)
-                        WHEN L_DIRECTION_FLAG = 'P' AND NVL(Q.RESERVED_QTY, 0) > 0 THEN
-                         Q.RESERVED_QTY
-                        ELSE
-                         0
-                     END),
-                 0)
-        INTO L_OCCUPIED_QTY
-        FROM CUX_HEC_PO_RCV_MATCH_QTY Q
-       WHERE Q.RCV_TRANSACTION_ID = P_RCV_TRANSACTION_ID
-         AND Q.MATCHING_BASIS = 'QUANTITY'
-         AND (Q.STATUS = G_RCV_MATCH_STATUS_NEW OR
-             (Q.STATUS = G_RCV_MATCH_STATUS_COMPLETED AND
-             (EXISTS
-              (SELECT 1
-                  FROM AP_INVOICES_ALL       AIA,
-                       AP_INVOICE_LINES_ALL  AIL,
-                       CUX_REIMB_INVOICE_H   H
-                 WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
-                   AND AIL.INVOICE_ID = AIA.INVOICE_ID
-                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
-                   AND AIA.CANCELLED_DATE IS NULL
-                   AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y'
-                   AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y'
-                   AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
-                   AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
-                   AND (AIA.INVOICE_NUM = H.INVOICE_NUM OR
-                        AIA.INVOICE_NUM LIKE H.INVOICE_NUM || '-%' OR
-                        AIA.INVOICE_NUM = Q.INVOICE_NUM OR
-                        AIA.INVOICE_NUM LIKE Q.INVOICE_NUM || '-%')) OR
-              NOT EXISTS
-              (SELECT 1
-                  FROM AP_INVOICES_ALL       AIA,
-                       AP_INVOICE_LINES_ALL  AIL,
-                       CUX_REIMB_INVOICE_H   H
-                 WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
-                   AND AIL.INVOICE_ID = AIA.INVOICE_ID
-                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
-                   AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
-                   AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
-                   AND (AIA.INVOICE_NUM = H.INVOICE_NUM OR
-                        AIA.INVOICE_NUM LIKE H.INVOICE_NUM || '-%' OR
-                        AIA.INVOICE_NUM = Q.INVOICE_NUM OR
-                        AIA.INVOICE_NUM LIKE Q.INVOICE_NUM || '-%')))));
+      -- 3.4 V1.3 2026-07-25：占用统计下沉到 GET_PO_RCV_OCCUPIED_QTY，
+      --      与写接口前预检共用同一口径，避免预检漏扣预占导致预检过、实处理 1047。
+      L_OCCUPIED_QTY := GET_PO_RCV_OCCUPIED_QTY(
+                           P_RCV_TRANSACTION_ID => P_RCV_TRANSACTION_ID,
+                           P_DIRECTION_FLAG     => L_DIRECTION_FLAG);
 
       L_AVAILABLE_ABS_QTY := GREATEST(L_ERP_ABS_QTY - NVL(L_OCCUPIED_QTY, 0), 0);
       L_RESERVED_ABS_QTY  := LEAST(L_AVAILABLE_ABS_QTY, L_EXPECT_ABS_QTY);
