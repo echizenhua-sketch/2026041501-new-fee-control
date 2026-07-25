@@ -245,9 +245,12 @@ UAT PACKAGE / PACKAGE BODY VALID（2026-07-24 14:43:46），`USER_ERRORS=0`。
 git fetch origin main
 # 改包 + 同步 compile 副本 + 更新本文档
 git add pkg/CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.pck `
+        pkg/CUX_PROCESS_DOC_HEC_UTIL_PKG.pck `
         compile/code/package/CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.pck `
+        compile/code/package/CUX_PROCESS_DOC_HEC_UTIL_PKG.pck `
+        compile/code/sql/150_pkg_CUX_PROCESS_DOC_HEC_UTIL_PKG.pck.sql `
         compile/code/sql/158_pkg_CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.pck.sql `
-        docs/HEC应付发票_负数PO匹配_V2.1_同票闭环业务实现与回测.md
+        docs/HEC应付发票_负数PO匹配_V2.2_同票闭环业务实现与回测.md
 git commit -m "<变更说明>"
 git push origin main
 
@@ -257,6 +260,22 @@ $env:NLS_LANG='SIMPLIFIED CHINESE_CHINA.AL32UTF8'
 ```
 
 PROD 编译必须先走 `$ebs-prod-compile` skill，并按其 Git gate / Target gate / Precheck 流程执行。
+
+**编译顺序（V2.2 起强制）**：先 `CUX_PROCESS_DOC_HEC_UTIL_PKG`，再 `CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG`。
+REIMB 的预检调用了 UTIL 新增的 `GET_PO_RCV_OCCUPIED_QTY`，UTIL 未先编译会导致 REIMB 包体编译失败（PLS-00302）。
+
+**重编译 UTIL 会级联失效依赖包，必须一并重编并复查**：UTIL 包规范变更后，以下包体会变 INVALID，
+虽然 Oracle 会在首次调用时自动重编译，但上线时应显式重编，避免业务时段首调失败：
+
+```sql
+ALTER PACKAGE CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG COMPILE BODY;
+ALTER PACKAGE CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG COMPILE BODY;
+ALTER PACKAGE CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG COMPILE BODY;
+```
+
+UAT 已验证：重编后 HEC 链路 6 个包（UTIL / REIMB / PCK / CREDIT_ZERO / PREPAY_INVOICE / PREPAY_UNAPPLY）
+包规范与包体全部 VALID（2026-07-25 16:46:59）。
+上线后必须查 `ALL_OBJECTS` 确认这 6 个包无 INVALID，并查 `ALL_ERRORS` 为空。
 
 ---
 
