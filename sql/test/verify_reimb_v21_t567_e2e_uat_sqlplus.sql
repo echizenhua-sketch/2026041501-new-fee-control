@@ -56,11 +56,13 @@ DECLARE
    C_RCV_START      CONSTANT DATE := DATE '2026-05-19';
    C_RCV_END        CONSTANT DATE := DATE '2026-05-19';
 
-   -- 2.1 T5 / T7 样本：单 RT、无历史已开票、无 CUX 预占
-   C_PO_A           CONSTANT VARCHAR2(30) := 'RE20260519080421';
-   C_ITEM_A         CONSTANT VARCHAR2(40) := '583824';
-   C_RT_A           CONSTANT NUMBER := 25864110;
-   C_PRICE_A        CONSTANT NUMBER := 39.271859;
+   -- 2.1 T5 / T7 样本：单 RT、无历史已开票、无 CUX 预占。
+   --     T5-pos 会真实占用 200，反复执行会耗尽额度，届时脚本 SKIP 并提示换样本。
+   --     2026-07-25 原样本 RE20260519080421/583824(RT 25864110) 已被多轮占满，改用下列样本。
+   C_PO_A           CONSTANT VARCHAR2(30) := 'RE20260519080487';
+   C_ITEM_A         CONSTANT VARCHAR2(40) := '466059-12';
+   C_RT_A           CONSTANT NUMBER := 25868525;
+   C_PRICE_A        CONSTANT NUMBER := 57.276318;
 
    -- 2.2 T3 样本：仅负行场景，避免与 T5/T7 抢同一 RT 可用量
    C_PO_B           CONSTANT VARCHAR2(30) := 'RE20260519080449';
@@ -102,6 +104,9 @@ DECLARE
    -- T7 残留检查
    L_IFACE_LINE_CNT NUMBER;
    L_NEW_RESERVE_CNT NUMBER;
+
+   -- 样本额度是否足够跑 T5（两票会真实占用可开票量）
+   L_T5_RUNNABLE    BOOLEAN;
 
    PROCEDURE LOG(P_MSG VARCHAR2) IS
    BEGIN
@@ -356,12 +361,22 @@ BEGIN
    -- ------------------------------------------------------------------
    -- 9. 前置探测：确认样本 RT 状态与脚本假设一致，否则后续断言无意义
    -- ------------------------------------------------------------------
+   -- 9.1 T5 需要样本 A 上仍有 >= 300 的净可预占量（T5-pos 占 200，留余量给 T7）。
+   --     额度被历轮测试耗尽时降级 SKIP，不报 FAIL，避免掩盖真实回归；
+   --     此时换一组未被占用的 PO+ITEM（见文件头样本说明）即可继续回归。
    PROBE_RT(C_RT_A, L_RT_QTY, L_RT_BILLED, L_CUX_OCC_POS, L_CUX_OCC_NEG);
    LOG('PROBE RT_A=' || C_RT_A || ' QTY=' || L_RT_QTY || ' ERP_BILLED=' || L_RT_BILLED ||
-       ' CUX_OCC_POS=' || L_CUX_OCC_POS || ' CUX_OCC_NEG=' || L_CUX_OCC_NEG);
-   ASSERT_TRUE(L_RT_QTY - L_RT_BILLED - L_CUX_OCC_POS >= 300,
-               'PRE RT_A reservable pos >= 300, qty=' || L_RT_QTY ||
-               ' billed=' || L_RT_BILLED || ' occ_pos=' || L_CUX_OCC_POS);
+       ' CUX_OCC_POS=' || L_CUX_OCC_POS || ' CUX_OCC_NEG=' || L_CUX_OCC_NEG ||
+       ' RESERVABLE_POS=' || GREATEST(L_RT_QTY - L_RT_BILLED - L_CUX_OCC_POS, 0));
+   IF L_RT_QTY - L_RT_BILLED - L_CUX_OCC_POS >= 300 THEN
+      L_T5_RUNNABLE := TRUE;
+      LOG('PRE RT_A reservable pos >= 300, T5/T7 runnable');
+   ELSE
+      L_T5_RUNNABLE := FALSE;
+      ASSERT_SKIP('T5/T7 skipped: RT_A ' || C_RT_A || ' has only ' ||
+                  GREATEST(L_RT_QTY - L_RT_BILLED - L_CUX_OCC_POS, 0) ||
+                  ' reservable qty left (need 300). Pick a fresh PO+ITEM sample.');
+   END IF;
 
    -- ------------------------------------------------------------------
    -- 10. T6：AMOUNT 匹配基负匹配 → 1046
@@ -452,6 +467,7 @@ BEGIN
    --     第二票预检的 ERP_BILLED_SUM 因此足够，属 V1.9 起就支持的主路径。
    -- ------------------------------------------------------------------
    LOG('=== T5 split invoices: positive then negative ===');
+  IF L_T5_RUNNABLE THEN
    L_NUM_POS := 'UAT_V21B_T5P_' || L_TS;
    SEED_AND_RUN(
       P_CASE_ID     => 'T5-pos',
@@ -530,6 +546,7 @@ BEGIN
                'T5-neg AP item qty = -100, actual=' || NVL(TO_CHAR(L_AP_QTY), 'NULL'));
    ASSERT_TRUE(NVL(L_AP_TYPE, '#') = 'MIXED',
                'T5-neg AP type forced MIXED, actual=' || NVL(L_AP_TYPE, 'NULL'));
+  END IF;
 
    -- ------------------------------------------------------------------
    -- 13. T7：申报量超过"扣除在途预占后的真实可用量"时必须整单失败且无半成功。
