@@ -30,8 +30,16 @@ SELECT OBJECT_TYPE, STATUS, TO_CHAR(LAST_DDL_TIME,'YYYY-MM-DD HH24:MI:SS') LAST_
 DECLARE
    C_COMPANY        CONSTANT NUMBER := 100;   -- SHORT_CODE → OU 152
    C_OU             CONSTANT NUMBER := 152;
-   C_PO             CONSTANT VARCHAR2(30) := 'CG2604030006';
-   C_ITEM           CONSTANT VARCHAR2(40) := '654112';
+   -- 样本 PO / 物料 / 单价 / 接收窗：T1 与 T-null 会真实占用可开票额度，
+   -- 反复执行会把样本耗尽（V2.2 预检扣在途预占后表现为正行 skip）。
+   -- 额度用尽时脚本会 SKIP 并提示，此时换一组未被占用的 PO+ITEM 即可继续回归。
+   -- 2026-07-25 换用 RE20260519080489/466055（单 RT 1000 件、BILLED=0、无 CUX 预占）；
+   -- 原样本 CG2604030006/654112 的可开票额度已被 07-24 与 07-25 多轮测试占满。
+   C_PO             CONSTANT VARCHAR2(30) := 'RE20260519080489';
+   C_ITEM           CONSTANT VARCHAR2(40) := '466055';
+   C_UNIT_PRICE     CONSTANT NUMBER := 6.402585;
+   C_RCV_START      CONSTANT DATE := DATE '2026-05-19';
+   C_RCV_END        CONSTANT DATE := DATE '2026-05-19';
    C_VENDOR_ID      CONSTANT NUMBER := 319621;
    C_VENDOR_SITE_ID CONSTANT NUMBER := 16821;
    C_VENDOR_NUM     CONSTANT VARCHAR2(30) := '104130';
@@ -39,12 +47,9 @@ DECLARE
    C_VENDOR_SITE    CONSTANT VARCHAR2(30) := '国内营销';
    C_CURRENCY       CONSTANT VARCHAR2(10) := 'CNY';
    C_GROUP_ID       CONSTANT VARCHAR2(50) := '10004020';
-   C_UNIT_PRICE     CONSTANT NUMBER := 10.7988;
    C_SEG1           CONSTANT VARCHAR2(25) := '100';
    C_SEG2           CONSTANT VARCHAR2(25) := '0';
    C_SEG3           CONSTANT VARCHAR2(25) := '22210101';
-   C_RCV_START      CONSTANT DATE := DATE '2026-05-01';
-   C_RCV_END        CONSTANT DATE := DATE '2026-05-31';
 
    L_TS             VARCHAR2(20) := TO_CHAR(SYSDATE, 'MMDDHH24MISS');
    L_PASS           NUMBER := 0;
@@ -73,6 +78,8 @@ DECLARE
    -- 前置额度校验：样本被反复占用后额度会耗尽，需按 V2.2 口径算净可开票量
    L_POS_RESERVABLE NUMBER;
    L_T1_RUNNABLE    BOOLEAN;
+   L_T2_POS         NUMBER;   -- T2 正向申报量（按样本额度动态放大）
+   L_T2_NEG         NUMBER;   -- T2 负向申报量（必然超过可用合计）
    L_NET_RCVD       NUMBER;
    L_RCVD_TXN       NUMBER;
    L_CORR_TXN       NUMBER;
@@ -482,16 +489,20 @@ DECLARE
                'T-cnt0 message indicates no candidate / precheck fail');
 
    -- ------------------------------------------------------------------
-   -- T2: +4752/-3024 with POS_AVAIL=1728 → 1045
+   -- T2: 负向申报量远超 POS_EFF + BILLED → 1045。
+   --     数量按样本额度动态放大（取剩余可用量的 10 倍再加 1 万），
+   --     保证与具体样本无关，换 PO 后无需改数值。
    -- ------------------------------------------------------------------
+   L_T2_POS := (L_POS_RESERVABLE + 1000) * 10;
+   L_T2_NEG := -1 * ((L_POS_RESERVABLE + 1000) * 10 - 1000);
    L_NUM := 'UAT_V21_T2_' || L_TS;
    SEED_AND_RUN(
       P_CASE_ID     => 'T2',
       P_INVOICE_NUM => L_NUM,
-      P_LINE1_MATCH => 4752,
-      P_LINE1_AMT   => ROUND(4752 * C_UNIT_PRICE, 2),
-      P_LINE2_MATCH => -3024,
-      P_LINE2_AMT   => ROUND(-3024 * C_UNIT_PRICE, 2),
+      P_LINE1_MATCH => L_T2_POS,
+      P_LINE1_AMT   => ROUND(L_T2_POS * C_UNIT_PRICE, 2),
+      P_LINE2_MATCH => L_T2_NEG,
+      P_LINE2_AMT   => ROUND(L_T2_NEG * C_UNIT_PRICE, 2),
       X_HEAD_ID     => L_HEAD_ID,
       X_RETCODE     => L_RETCODE,
       X_ERRBUF      => L_ERRBUF,
