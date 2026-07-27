@@ -27,6 +27,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.0     2026-07-24  echizen_hua      负数PO同票闭环：合并预检(POS_EFF)+先正后负+会话拟开账本；负向必须冲满；AMOUNT负匹配1046；实处理未冲满1047
    *     V2.1     2026-07-24  echizen_hua      负向COUNT=0禁止skip(1047)；null正MATCH计入POS_EFF；候选含AMOUNT即1046；失败行定位绑定同行
    *     V2.2     2026-07-25  echizen_hua      负数预检扣减CUX同向在途预占，与预占过程同口径，消除预检过实处理1047
+   *     V2.3     2026-07-27  echizen_hua      候选接收事务为0时增加只读诊断，行消息给出具体不匹配维度
    *===============================================================*/
 
 /*===============================================================
@@ -257,6 +258,189 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             'GET_RCV_INVOICE_QTY 失败，RT_ID=' || P_RCV_TRANSACTION_ID ||
             '，ORG_ID=' || P_ORG_ID || '，错误：' || SQLERRM);
    END GET_RCV_INVOICE_QTY;
+
+   /*===============================================================
+     Program Name:   DIAGNOSE_PO_MATCH_MISS
+     Author      :   echizen_hua
+     Created     :   2026-07-27
+     Purpose     :   候选接收事务命中数为 0 时，定位是哪个匹配条件把事务过滤掉
+     Parameters  :
+                  in     P_PO_NUMBER          -- HEC 行传入 PO 号
+                  in     P_ITEM_CODE          -- HEC 行传入物料编码
+                  in     P_VENDOR_ID          -- 发票头供应商 ID
+                  in     P_VENDOR_SITE_ID     -- 发票头供应商地点 ID
+                  in     P_ORG_ID             -- EBS 业务实体 ORGANIZATION_ID
+                  in     P_CURRENCY_CODE      -- 发票币种
+                  in     P_RECEIVE_START_DATE -- 接收开始日期
+                  in     P_RECEIVE_END_DATE   -- 接收结束日期
+                  out    X_DIAG_MSG           -- 诊断结论，无法定位时返回 NULL
+
+     Return      :   无
+     Description :
+                  只读诊断，不写任何表、不预占。以 PO 号 + 物料 + OU 为基准放宽
+                  GET_PO_RECEIPT_LINES 的单个过滤条件，看放宽后是否有 RECEIVE/MATCH
+                  事务出现，从而指出真实差异（供应商地点、供应商、币种、接收日期、
+                  PO/发运行关闭状态）。典型场景：HEC 传的供应商地点与 PO 接收事务
+                  上的地点不一致（如 BG260700915 传 3020073、PO 实际 2757015），
+                  原消息只说"未匹配到可开票接收事务"，无法直接定位。
+                  为控制消息长度，仅输出实际存在差异的维度。
+
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-27   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE DIAGNOSE_PO_MATCH_MISS(P_PO_NUMBER          IN  VARCHAR2,
+                                    P_ITEM_CODE          IN  VARCHAR2,
+                                    P_VENDOR_ID          IN  NUMBER,
+                                    P_VENDOR_SITE_ID     IN  NUMBER,
+                                    P_ORG_ID             IN  NUMBER,
+                                    P_CURRENCY_CODE      IN  VARCHAR2,
+                                    P_RECEIVE_START_DATE IN  DATE,
+                                    P_RECEIVE_END_DATE   IN  DATE,
+                                    X_DIAG_MSG           OUT VARCHAR2) IS
+      L_BASE_COUNT   PLS_INTEGER := 0;
+      L_SITE_LIST    VARCHAR2(500);
+      L_VENDOR_LIST  VARCHAR2(500);
+      L_CCY_LIST     VARCHAR2(200);
+      L_DATE_RANGE   VARCHAR2(200);
+      L_CLOSED_LIST  VARCHAR2(500);
+      L_MSG          VARCHAR2(2000);
+   BEGIN
+      X_DIAG_MSG := NULL;
+
+      -- 1. 诊断只在能定位到 PO 时有意义；PO 号为空时候选范围太大，不做诊断。
+      IF P_PO_NUMBER IS NULL THEN
+         RETURN;
+      END IF;
+
+      -- 2. 基准集合：只按 PO 号 + 物料 + OU + RECEIVE/MATCH 事务类型收敛，
+      --    放开供应商、地点、币种、日期、关闭状态，用于判断"PO 上到底有没有接收"。
+      --    物料关联口径与 GET_PO_RECEIPT_LINES 第 1.2 步保持一致（费用行支持 ATTRIBUTE7）。
+      SELECT COUNT(*),
+             -- 2.1 按维度聚合实际值，供后续与入参逐项对比
+             SUBSTRB(LISTAGG(DISTINCT TO_CHAR(RT.VENDOR_SITE_ID), ',')
+                        WITHIN GROUP(ORDER BY TO_CHAR(RT.VENDOR_SITE_ID)), 1, 200),
+             SUBSTRB(LISTAGG(DISTINCT TO_CHAR(RT.VENDOR_ID), ',')
+                        WITHIN GROUP(ORDER BY TO_CHAR(RT.VENDOR_ID)), 1, 200),
+             SUBSTRB(LISTAGG(DISTINCT RT.CURRENCY_CODE, ',')
+                        WITHIN GROUP(ORDER BY RT.CURRENCY_CODE), 1, 100),
+             TO_CHAR(MIN(TRUNC(RT.TRANSACTION_DATE)), 'YYYY-MM-DD') || '~' ||
+             TO_CHAR(MAX(TRUNC(RT.TRANSACTION_DATE)), 'YYYY-MM-DD'),
+             SUBSTRB(LISTAGG(DISTINCT NVL(PH.CLOSED_CODE, 'OPEN') || '/' ||
+                                      NVL(PS.CLOSED_CODE, 'OPEN'), ',')
+                        WITHIN GROUP(ORDER BY NVL(PH.CLOSED_CODE, 'OPEN') || '/' ||
+                                              NVL(PS.CLOSED_CODE, 'OPEN')), 1, 200)
+        INTO L_BASE_COUNT, L_SITE_LIST, L_VENDOR_LIST, L_CCY_LIST, L_DATE_RANGE, L_CLOSED_LIST
+        FROM RCV_TRANSACTIONS             RT,
+             RCV_SHIPMENT_HEADERS         SH,
+             PO_HEADERS_ALL               PH,
+             PO.PO_LINES_ALL              PL,
+             PO_LINE_LOCATIONS_ALL        PS,
+             MTL_SYSTEM_ITEMS_B           MSI,
+             MTL_PARAMETERS               MP
+       WHERE RT.SHIPMENT_HEADER_ID    = SH.SHIPMENT_HEADER_ID
+         AND RT.PO_HEADER_ID          = PH.PO_HEADER_ID
+         AND RT.PO_LINE_ID            = PL.PO_LINE_ID
+         AND RT.PO_LINE_LOCATION_ID   = PS.LINE_LOCATION_ID
+         AND MSI.INVENTORY_ITEM_ID    =
+             CASE
+                WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
+                   NVL(PL.ITEM_ID,
+                       CASE
+                          WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
+                             TO_NUMBER(TRIM(PL.ATTRIBUTE7))
+                          ELSE
+                             NULL
+                       END)
+                ELSE
+                   PL.ITEM_ID
+             END
+         AND PS.SHIP_TO_ORGANIZATION_ID = MP.ORGANIZATION_ID
+         AND MSI.ORGANIZATION_ID      = MP.MASTER_ORGANIZATION_ID
+         AND RT.TRANSACTION_TYPE      IN ('RECEIVE', 'MATCH')
+         AND SH.RECEIPT_SOURCE_CODE   = 'VENDOR'
+         AND PH.TYPE_LOOKUP_CODE      = 'STANDARD'
+         AND PH.SEGMENT1              = P_PO_NUMBER
+         AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
+         AND PH.ORG_ID                = P_ORG_ID;
+
+      -- 3. PO 上完全没有 RECEIVE/MATCH 事务：说明是未接收或 PO/物料/OU 传错，不再逐项对比。
+      IF L_BASE_COUNT = 0 THEN
+         X_DIAG_MSG := '诊断：该 PO+物料在本 OU 下没有任何 RECEIVE/MATCH 接收事务，' ||
+                       '请确认 PO 号、物料编码是否正确以及是否已做接收';
+         RETURN;
+      END IF;
+
+      -- 4. PO 上有接收事务，逐项比对被过滤的维度，只输出确实不一致的维度。
+      -- 4.1 供应商地点：HEC 头传入地点与接收事务地点不一致是最常见的业务填错场景
+      IF L_SITE_LIST IS NOT NULL
+         AND INSTR(',' || L_SITE_LIST || ',', ',' || TO_CHAR(P_VENDOR_SITE_ID) || ',') = 0 THEN
+         L_MSG := L_MSG || '；供应商地点不匹配：发票头 VENDOR_SITE_ID=' ||
+                  P_VENDOR_SITE_ID || '，PO 接收事务实际 VENDOR_SITE_ID=' || L_SITE_LIST;
+      END IF;
+
+      -- 4.2 供应商：发票与 PO 不是同一供应商
+      IF L_VENDOR_LIST IS NOT NULL
+         AND INSTR(',' || L_VENDOR_LIST || ',', ',' || TO_CHAR(P_VENDOR_ID) || ',') = 0 THEN
+         L_MSG := L_MSG || '；供应商不匹配：发票头 VENDOR_ID=' || P_VENDOR_ID ||
+                  '，PO 接收事务实际 VENDOR_ID=' || L_VENDOR_LIST;
+      END IF;
+
+      -- 4.3 币种：接收事务币种与发票币种不一致
+      IF L_CCY_LIST IS NOT NULL
+         AND INSTR(',' || L_CCY_LIST || ',', ',' || P_CURRENCY_CODE || ',') = 0 THEN
+         L_MSG := L_MSG || '；币种不匹配：发票币种=' || P_CURRENCY_CODE ||
+                  '，PO 接收事务实际币种=' || L_CCY_LIST;
+      END IF;
+
+      -- 4.4 接收日期范围：接收都在传入区间外
+      IF NOT EXISTS (SELECT 1
+                       FROM RCV_TRANSACTIONS RT, PO_HEADERS_ALL PH
+                      WHERE RT.PO_HEADER_ID = PH.PO_HEADER_ID
+                        AND PH.SEGMENT1     = P_PO_NUMBER
+                        AND PH.ORG_ID       = P_ORG_ID
+                        AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
+                        AND TRUNC(RT.TRANSACTION_DATE)
+                                BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE) THEN
+         L_MSG := L_MSG || '；接收日期不在范围内：传入范围=' ||
+                  TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') || '~' ||
+                  TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
+                  '，PO 实际接收日期范围=' || L_DATE_RANGE;
+      END IF;
+
+      -- 4.5 关闭状态：PO 头或发运行已关闭/已关闭开票，标准接口不再允许匹配
+      IF L_CLOSED_LIST IS NOT NULL
+         AND (INSTR(L_CLOSED_LIST, 'CLOSED') > 0 OR INSTR(L_CLOSED_LIST, 'FINALLY CLOSED') > 0) THEN
+         L_MSG := L_MSG || '；PO 头/发运行关闭状态可能阻止匹配，实际 PO头/发运行 CLOSED_CODE=' ||
+                  L_CLOSED_LIST;
+      END IF;
+
+      -- 5. 所有维度都一致时不给结论，避免误导；此时通常是可开票数量已用尽或已被预占。
+      IF L_MSG IS NULL THEN
+         X_DIAG_MSG := '诊断：PO 上存在接收事务但被可开票数量或匹配基口径过滤，' ||
+                       '请检查是否已全部开票或被在途单据预占';
+      ELSE
+         X_DIAG_MSG := SUBSTRB('诊断' || L_MSG, 1, 1000);
+      END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+         P_MSG => 'DIAGNOSE_PO_MATCH_MISS 结论：' || X_DIAG_MSG ||
+                  '，PO_NUMBER=' || P_PO_NUMBER ||
+                  '，ITEM_CODE=' || P_ITEM_CODE ||
+                  '，基准候选数=' || L_BASE_COUNT,
+         P_MODULE => 'DIAGNOSE_PO_MATCH_MISS',
+         P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 6. 诊断失败不能影响主流程，只记录日志并返回空诊断。
+         X_DIAG_MSG := NULL;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => 'DIAGNOSE_PO_MATCH_MISS 执行异常，忽略诊断，PO_NUMBER=' ||
+                     P_PO_NUMBER || '，错误：' || SQLERRM,
+            P_MODULE => 'DIAGNOSE_PO_MATCH_MISS',
+            P_PACKAGE_NAME => G_PKG_NAME);
+   END DIAGNOSE_PO_MATCH_MISS;
 
    PROCEDURE GET_PO_RECEIPT_LINES(P_PO_NUMBER          IN  VARCHAR2,
                                   P_ITEM_CODE          IN  VARCHAR2,
@@ -853,6 +1037,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_SUCCESS_PO_LINE_COUNT NUMBER := 0;    -- PO 匹配成功生成接口行的 HEC 行数
       L_SKIPPED_PO_LINE_MSG   VARCHAR2(4000); -- PO 跳过行摘要，便于日志和最终错误提示
       L_CURRENT_SKIP_MSG      VARCHAR2(1000); -- 当前 PO 跳过行原因
+      -- V2.3 2026-07-27 echizen_hua: 候选为空时的匹配条件差异诊断结论
+      L_PO_MATCH_DIAG_MSG     VARCHAR2(1000);
       L_VALIDATE_WARNING_MSG  VARCHAR2(1000); -- AP 发票已生成但验证未通过时的提示，最终视同发票处理完成
       L_POST_PROCESS_MSG      VARCHAR2(2000); -- AP 发票生成后的验证、付款计划、核销提示，不影响发票接口完成状态
       L_RCV_MATCH_QTY_ID      NUMBER;         -- PO 接收数量预占记录 ID
@@ -1869,6 +2055,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                --         正数路径仍可 skip，其它行可继续；
                --         V2.1 负向禁止 skip，否则正行已写接口时会半成功，整单 1047。
                IF L_RECEIPT_LINES.COUNT = 0 THEN
+                  -- V2.3 2026-07-27 echizen_hua: 追加只读诊断，定位是哪个匹配条件把候选滤空
+                  -- （供应商地点/供应商/币种/接收日期/关闭状态），便于业务直接看行上消息排查。
+                  DIAGNOSE_PO_MATCH_MISS(
+                     P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
+                     P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
+                     P_VENDOR_ID          => L_VENDOR_ID,
+                     P_VENDOR_SITE_ID     => L_VENDOR_SITE_ID,
+                     P_ORG_ID             => P_ORG_ID,
+                     P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
+                     P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
+                     P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
+                     X_DIAG_MSG           => L_PO_MATCH_DIAG_MSG);
+
                   L_CURRENT_SKIP_MSG := SUBSTRB('未匹配到可开票接收事务，行号=' ||
                                         R_INVOICES_L.LINE_NUMBER ||
                                         '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
@@ -1877,7 +2076,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                         '，接收日期范围=' ||
                                         TO_CHAR(R_INVOICES_H.RECEIVE_START_DATE, 'YYYY-MM-DD') ||
                                         '~' ||
-                                        TO_CHAR(R_INVOICES_H.RECEIVE_END_DATE, 'YYYY-MM-DD'), 1, 1000);
+                                        TO_CHAR(R_INVOICES_H.RECEIVE_END_DATE, 'YYYY-MM-DD') ||
+                                        CASE
+                                           WHEN L_PO_MATCH_DIAG_MSG IS NULL THEN NULL
+                                           ELSE '，' || L_PO_MATCH_DIAG_MSG
+                                        END, 1, 1000);
                   IF NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0 THEN
                      V_RETCODE    := G_STATUS_ERROR;
                      V_ERROR_CODE := '1047';
