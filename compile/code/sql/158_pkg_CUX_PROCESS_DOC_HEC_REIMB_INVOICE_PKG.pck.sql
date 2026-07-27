@@ -307,6 +307,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_DATE_RANGE   VARCHAR2(200);
       L_CLOSED_LIST  VARCHAR2(500);
       L_MSG          VARCHAR2(2000);
+      -- V2.4 2026-07-27：PL/SQL 不支持裸 EXISTS，改用计数变量承接日期范围内接收数
+      L_IN_RANGE_CNT PLS_INTEGER := 0;
    BEGIN
       X_DIAG_MSG := NULL;
 
@@ -396,14 +398,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       END IF;
 
       -- 4.4 接收日期范围：接收都在传入区间外
-      IF NOT EXISTS (SELECT 1
-                       FROM RCV_TRANSACTIONS RT, PO_HEADERS_ALL PH
-                      WHERE RT.PO_HEADER_ID = PH.PO_HEADER_ID
-                        AND PH.SEGMENT1     = P_PO_NUMBER
-                        AND PH.ORG_ID       = P_ORG_ID
-                        AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
-                        AND TRUNC(RT.TRANSACTION_DATE)
-                                BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE) THEN
+      SELECT COUNT(*)
+        INTO L_IN_RANGE_CNT
+        FROM (SELECT 1
+                FROM RCV_TRANSACTIONS RT, PO_HEADERS_ALL PH
+               WHERE RT.PO_HEADER_ID = PH.PO_HEADER_ID
+                 AND PH.SEGMENT1     = P_PO_NUMBER
+                 AND PH.ORG_ID       = P_ORG_ID
+                 AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
+                 AND TRUNC(RT.TRANSACTION_DATE)
+                         BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
+                 AND ROWNUM = 1);
+
+      IF L_IN_RANGE_CNT = 0 THEN
          L_MSG := L_MSG || '；接收日期不在范围内：传入范围=' ||
                   TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') || '~' ||
                   TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
@@ -1079,16 +1086,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       END LOOP;
 
       -- 3. V2.4：存在失败组时统一装配头表消息（首条明细 + 失败汇总），行消息已逐组回写
+      --    汇总放在最前：头表 INT_MES 只有 500 字节，明细在后被截断也不会丢掉"有几处失败"。
       IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-         X_RETURN_MSG := SUBSTRB(L_FIRST_FAIL_MSG ||
+         X_RETURN_MSG := SUBSTRB(
                             CASE
                                WHEN L_FAIL_GROUP_CNT > 1 THEN
-                                '。本单负数匹配预检共 ' || L_FAIL_GROUP_CNT || ' 处失败、' ||
+                                '负数 PO 匹配预检失败 ' || L_FAIL_GROUP_CNT || ' 处、' ||
                                 '涉及负数行 ' || L_FAIL_LINE_CNT ||
-                                ' 行，各行失败原因已写入发票行处理信息，请逐行查看。'
+                                ' 行，各行原因已写入发票行处理信息，请逐行查看。首条：'
                                ELSE
                                 NULL
-                            END, 1, 1000);
+                            END || L_FIRST_FAIL_MSG, 1, 1000);
 
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
             P_MSG => '负数 PO 合并预检失败汇总，INVOICE_INTERFACE_ID=' || P_INVOICE_INTERFACE_ID ||
