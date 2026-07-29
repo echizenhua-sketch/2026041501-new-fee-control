@@ -29,6 +29,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.2     2026-07-25  echizen_hua      负数预检扣减CUX同向在途预占，与预占过程同口径，消除预检过实处理1047
    *     V2.3     2026-07-27  echizen_hua      候选接收事务为0时增加只读诊断，行消息给出具体不匹配维度
    *     V2.4     2026-07-27  echizen_hua      负数预检改全量收集：所有失败组检完并逐行回写原因，预检候选为0也接入诊断
+   *     V2.5     2026-07-29  echizen_hua      负数冲减允许业务确认已关闭 PO/发运行，正向匹配仍排除关闭状态
    *===============================================================*/
 
 /*===============================================================
@@ -458,6 +459,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                   P_CURRENCY_CODE      IN  VARCHAR2,
                                   P_RECEIVE_START_DATE IN  DATE,
                                   P_RECEIVE_END_DATE   IN  DATE,
+                                  P_ALLOW_CLOSED_FOR_NEG IN VARCHAR2 DEFAULT 'N',
                                   X_RECEIPT_LINES      OUT T_RECEIPT_LINE_TBL,
                                   X_RETURN_STATUS      OUT VARCHAR2,
                                   X_RETURN_MSG         OUT VARCHAR2) IS
@@ -526,8 +528,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             -- 1.3 V1.5 2026-07-21 echizen_hua: 放开发运行 CANCEL_FLAG 限制。
             --     发运行取消剩余未交数量后，已接收未开票事务仍挂在原发运行上，需允许匹配开票
             --     （如 BG260701521 / PO 26051800025）。仍排除 CLOSED / CLOSED FOR INVOICE / FINALLY CLOSED。
-            AND NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED')
-            AND NVL(PS.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'CLOSED FOR INVOICE', 'FINALLY CLOSED')
+            -- 1.4 V2.5 2026-07-29：仅负数冲减路径可显式放开关闭状态。
+            --     业务确认关闭状态符合预期时，负数行用于冲减历史已开票数量；
+            --     正数开票仍保持原过滤，避免已关闭 PO/发运行继续产生新的正向 AP 接口行。
+            AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
+                 NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED'))
+            AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
+                 NVL(PS.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'CLOSED FOR INVOICE', 'FINALLY CLOSED'))
             -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
             AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
@@ -570,7 +577,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   '，CURRENCY=' || P_CURRENCY_CODE ||
                   '，EXPENSE_LINE_TYPE_ID=' || G_EXPENSE_LINE_TYPE_ID ||
                   '，DATE=' || TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') ||
-                  '~' || TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD'),
+                  '~' || TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
+                  '，ALLOW_CLOSED_FOR_NEG=' || NVL(P_ALLOW_CLOSED_FOR_NEG, 'N'),
          P_MODULE => 'GET_PO_RECEIPT_LINES',
          P_PACKAGE_NAME => G_PKG_NAME);
    EXCEPTION
@@ -693,6 +701,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      V2.1      2026-07-24   echizen_hua       null正MATCH计入POS_EFF；任一AMOUNT→1046；失败行绑定
      V2.2      2026-07-25   echizen_hua       POS_AVAIL/ERP_BILLED_SUM 扣减 CUX 同向预占，修复预检口径漏扣
      V2.4      2026-07-27   echizen_hua       全量收集所有失败组并逐行回写；候选为空接入只读诊断
+     V2.5      2026-07-29   echizen_hua       负数冲减候选放开关闭状态；正向 POS_EFFECTIVE 仍用原关闭过滤
    ===============================================================*/
    PROCEDURE PRECHECK_NEGATIVE_PO_MATCH(P_INVOICE_INTERFACE_ID IN  NUMBER,
                                         P_ORG_ID               IN  NUMBER,
@@ -706,8 +715,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                         X_FAIL_LINE_ID         OUT NUMBER,
                                         X_ERROR_CODE           OUT VARCHAR2) IS
       L_RECEIPT_LINES   T_RECEIPT_LINE_TBL;
+      L_POS_RECEIPT_LINES T_RECEIPT_LINE_TBL;
       L_GET_STATUS      VARCHAR2(1);
       L_GET_MSG         VARCHAR2(2000);
+      L_POS_GET_STATUS  VARCHAR2(1);
+      L_POS_GET_MSG     VARCHAR2(2000);
       L_QTY_INVOICED    NUMBER;
       L_BILLED_QTY      NUMBER;
       L_BILLED_SUM      NUMBER;
@@ -896,7 +908,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
             P_PACKAGE_NAME => G_PKG_NAME);
 
-         -- 2.1 候选接收事务（只读，与正式匹配同一过滤口径）
+         -- 2.1 负数冲减候选接收事务。
+         --     V2.5：业务确认 PO/发运行关闭是正常状态时，负数行可冲减历史已开票数量；
+         --     因此本查询放开关闭状态，只用于 ERP_BILLED_SUM 与负向实处理候选。
          GET_PO_RECEIPT_LINES(P_PO_NUMBER          => R_GRP.PO_NUMBER,
                               P_ITEM_CODE          => R_GRP.ITEM_CODE,
                               P_VENDOR_ID          => P_VENDOR_ID,
@@ -905,6 +919,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                               P_CURRENCY_CODE      => P_CURRENCY_CODE,
                               P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
                               P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
+                              P_ALLOW_CLOSED_FOR_NEG => 'Y',
                               X_RECEIPT_LINES      => L_RECEIPT_LINES,
                               X_RETURN_STATUS      => L_GET_STATUS,
                               X_RETURN_MSG         => L_GET_MSG);
@@ -919,6 +934,37 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                P_ITEM_CODE    => R_GRP.ITEM_CODE,
                P_NEG_LINE_CNT => R_GRP.NEG_LINE_CNT);
             CONTINUE;
+         END IF;
+
+         -- 2.1.1 正向可开票候选仍使用原关闭状态过滤。
+         --       同组正行只在实际正向路径可匹配时才计入 POS_EFFECTIVE，防止关闭 PO 被新开正向发票。
+         IF L_POS_DECLARED > 0 OR L_HAS_UNLIMITED_POS THEN
+            GET_PO_RECEIPT_LINES(P_PO_NUMBER          => R_GRP.PO_NUMBER,
+                                 P_ITEM_CODE          => R_GRP.ITEM_CODE,
+                                 P_VENDOR_ID          => P_VENDOR_ID,
+                                 P_VENDOR_SITE_ID     => P_VENDOR_SITE_ID,
+                                 P_ORG_ID             => P_ORG_ID,
+                                 P_CURRENCY_CODE      => P_CURRENCY_CODE,
+                                 P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
+                                 P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
+                                 P_ALLOW_CLOSED_FOR_NEG => 'N',
+                                 X_RECEIPT_LINES      => L_POS_RECEIPT_LINES,
+                                 X_RETURN_STATUS      => L_POS_GET_STATUS,
+                                 X_RETURN_MSG         => L_POS_GET_MSG);
+
+            IF L_POS_GET_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               RECORD_GROUP_FAIL(
+                  P_MSG          => SUBSTRB('负数 PO 匹配预检失败：查询正向可开票接收事务异常，行号=' ||
+                                            R_GRP.FAIL_LINE_NUMBER || '，' || L_POS_GET_MSG, 1, 1000),
+                  P_ERROR_CODE   => '1045',
+                  P_FAIL_LINE_ID => R_GRP.FAIL_LINE_ID,
+                  P_PO_NUMBER    => R_GRP.PO_NUMBER,
+                  P_ITEM_CODE    => R_GRP.ITEM_CODE,
+                  P_NEG_LINE_CNT => R_GRP.NEG_LINE_CNT);
+               CONTINUE;
+            END IF;
+         ELSE
+            L_POS_RECEIPT_LINES.DELETE;
          END IF;
 
          IF L_RECEIPT_LINES.COUNT = 0 THEN
@@ -961,6 +1007,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          --     V2.2 2026-07-25：可开票与已开票均按 RT 扣减 CUX 同向有效预占，
          --     与 RESERVE_PO_RCV_MATCH_QTY 口径一致。否则 AP 导入异步期间
          --     标准 BILLED 尚未更新、CUX 预占已占位，会出现预检过、实处理 1047。
+         --     V2.5：负向 BILLED_SUM 使用放开关闭状态后的候选；正向 POS_AVAIL 另用严格候选计算。
          FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
             IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
                L_HAS_AMT_BASIS := TRUE;
@@ -980,22 +1027,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                    P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
                                    P_DIRECTION_FLAG     => 'N');
 
-               -- 2.2.2 正向可用 = 标准可开票 - 已占用正预占，不足记 0
-               L_POS_AVAIL_NET := GREATEST(NVL(L_QTY_INVOICED, 0) - L_OCC_POS_QTY, 0);
-               -- 2.2.3 负向可用 = 标准已开票 - 已占用负预占，不足记 0
+               -- 2.2.2 负向可用 = 标准已开票 - 已占用负预占，不足记 0
                L_BILLED_NET    := GREATEST(NVL(L_BILLED_QTY, 0) - L_OCC_NEG_QTY, 0);
 
-               L_POS_AVAIL_SUM := L_POS_AVAIL_SUM + L_POS_AVAIL_NET;
                L_BILLED_SUM    := L_BILLED_SUM + L_BILLED_NET;
 
-               -- 2.2.4 存在预占扣减时记录明细，便于对账预检与实处理差异
+               -- 2.2.3 存在预占扣减时记录明细，便于对账预检与实处理差异
                IF L_OCC_POS_QTY > 0 OR L_OCC_NEG_QTY > 0 THEN
                   CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                      P_MSG => '负数 PO 预检扣减 CUX 预占，RT_ID=' ||
                               L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                              '，标准可开票=' || NVL(L_QTY_INVOICED, 0) ||
                               '，正预占=' || L_OCC_POS_QTY ||
-                              '，净可开票=' || L_POS_AVAIL_NET ||
                               '，标准已开票=' || NVL(L_BILLED_QTY, 0) ||
                               '，负预占=' || L_OCC_NEG_QTY ||
                               '，净可冲减=' || L_BILLED_NET,
@@ -1004,6 +1046,37 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                END IF;
             END IF;
          END LOOP;
+
+         -- 2.2.4 正向可开票数量仅从严格候选中取，保持正向路径不匹配已关闭 PO/发运行。
+         IF L_POS_RECEIPT_LINES.COUNT > 0 THEN
+            FOR I IN 1 .. L_POS_RECEIPT_LINES.COUNT LOOP
+               IF L_POS_RECEIPT_LINES(I).MATCHING_BASIS <> 'AMOUNT' THEN
+                  GET_RCV_INVOICE_QTY(P_ORG_ID                => P_ORG_ID,
+                                      P_RCV_TRANSACTION_ID    => L_POS_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                      P_RECEIPT_REQUIRED_FLAG => L_POS_RECEIPT_LINES(I).RECEIPT_REQUIRED_FLAG,
+                                      X_QTY_INVOICED          => L_QTY_INVOICED,
+                                      X_BILLED_TXN_QTY        => L_BILLED_QTY);
+
+                  L_OCC_POS_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                                      P_RCV_TRANSACTION_ID => L_POS_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                      P_DIRECTION_FLAG     => 'P');
+
+                  L_POS_AVAIL_NET := GREATEST(NVL(L_QTY_INVOICED, 0) - L_OCC_POS_QTY, 0);
+                  L_POS_AVAIL_SUM := L_POS_AVAIL_SUM + L_POS_AVAIL_NET;
+
+                  IF L_OCC_POS_QTY > 0 THEN
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => '负数 PO 预检扣减正向 CUX 预占，RT_ID=' ||
+                                 L_POS_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，标准可开票=' || NVL(L_QTY_INVOICED, 0) ||
+                                 '，正预占=' || L_OCC_POS_QTY ||
+                                 '，净可开票=' || L_POS_AVAIL_NET,
+                        P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
+                        P_PACKAGE_NAME => G_PKG_NAME);
+                  END IF;
+               END IF;
+            END LOOP;
+         END IF;
 
          -- 2.3 V2.1：负向组候选中任一 AMOUNT 匹配基即 1046（与实处理一致，禁止混合基线假通过）
          IF L_HAS_AMT_BASIS THEN
@@ -2217,6 +2290,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   P_PACKAGE_NAME => G_PKG_NAME);
 
                -- 12.A.1 候选接收事务查询（不含可开票数量过滤）。
+               --        V2.5：仅负数冲减行允许匹配业务确认已关闭的 PO/发运行；
+               --        正数行继续使用原过滤，避免关闭状态下新增正向开票。
                GET_PO_RECEIPT_LINES(
                   P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
                   P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
@@ -2226,6 +2301,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
                   P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
                   P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
+                  P_ALLOW_CLOSED_FOR_NEG => CASE
+                                               WHEN NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0 THEN 'Y'
+                                               ELSE 'N'
+                                             END,
                   X_RECEIPT_LINES      => L_RECEIPT_LINES,
                   X_RETURN_STATUS      => X_RETURN_STATUS,
                   X_RETURN_MSG         => X_RETURN_MSG);
@@ -2276,7 +2355,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      V_ERROR_CODE := '1047';
                      V_ERROR_MSG  := SUBSTRB(
                                        '负数 PO 匹配实处理未完整冲减：' || L_CURRENT_SKIP_MSG ||
-                                       '。负向禁止跳过；请检查接收日期/PO 关闭状态或历史已开票。',
+                                       '。负向禁止跳过；请检查接收日期、历史已开票或其它匹配条件。',
                                        1,
                                        1000);
                      SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
