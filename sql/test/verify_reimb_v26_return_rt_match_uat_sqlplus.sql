@@ -26,7 +26,7 @@ COLUMN INT_MES FORMAT A120
 COLUMN PROCESS_MSG FORMAT A120
 
 PROMPT ============================================================
-PROMPT V2.6 return RT match verification
+PROMPT V2.7 return RT gross receive match verification
 PROMPT ============================================================
 
 SELECT SYS_CONTEXT('USERENV','DB_NAME') || ' / ' ||
@@ -258,7 +258,7 @@ DECLARE
       SELECT EMSTOERP.CUX_REIMB_INVOICE_L_S.NEXTVAL INTO L_LINE_ID FROM DUAL;
       SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL INTO L_PS_ID FROM DUAL;
 
-      X_INVOICE_NUM := 'UAT_V26_' || P_CASE_ID || '_' || L_TS;
+      X_INVOICE_NUM := 'UAT_V27_' || P_CASE_ID || '_' || L_TS;
       L_AMOUNT      := ROUND((P_MATCH_QTY + NVL(P_SECOND_MATCH_QTY, 0)) * L_UNIT_PRICE, 2);
 
       INSERT INTO EMSTOERP.CUX_REIMB_INVOICE_H
@@ -561,10 +561,10 @@ BEGIN
    END IF;
 
    LOG('SUMMARY PASS=' || L_PASS || ' FAIL=' || L_FAIL || ' SKIP=' || L_SKIP);
-   ASSERT_TRUE(L_FAIL = 0, 'all V2.6 assertions passed');
+   ASSERT_TRUE(L_FAIL = 0, 'all V2.7 assertions passed');
 END;
 /
 
 PROMPT
-PROMPT V2.6 verification completed
+PROMPT V2.7 verification completed
 EXIT;
