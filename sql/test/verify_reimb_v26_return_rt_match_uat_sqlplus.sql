@@ -165,8 +165,10 @@ DECLARE
                      PH.ORG_ID ORG_ID,
                      RT.CURRENCY_CODE,
                      NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
-                     TRUNC(RT.TRANSACTION_DATE) RCV_START,
-                     TRUNC(RT.TRANSACTION_DATE) RCV_END
+                     LEAST(TRUNC(SRC.TRANSACTION_DATE),
+                           TRUNC(RT.TRANSACTION_DATE)) RCV_START,
+                     GREATEST(TRUNC(SRC.TRANSACTION_DATE),
+                              TRUNC(RT.TRANSACTION_DATE)) RCV_END
                 FROM RCV_TRANSACTIONS RT,
                      RCV_SHIPMENT_HEADERS SH,
                      PO_HEADERS_ALL PH,
