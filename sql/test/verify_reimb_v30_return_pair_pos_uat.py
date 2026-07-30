@@ -52,93 +52,76 @@ print(
     ),
 )
 
+# 固定 V2.9 已验证样本，避免全库 CONNECT BY 扫描挂死。
 sample = q1(
     """
-    SELECT *
-      FROM (
-            SELECT PH.SEGMENT1 PO_NUMBER,
-                   MSI.SEGMENT1 ITEM_CODE,
-                   RT.TRANSACTION_ID RETURN_RT,
-                   ABS(NVL(RT.QUANTITY, 0)) RETURN_QTY,
-                   SRC.TRANSACTION_ID SOURCE_RT,
-                   ABS(NVL(SRC.QUANTITY, 0)) SOURCE_QTY,
-                   RT.VENDOR_ID,
-                   RT.VENDOR_SITE_ID,
-                   PV.SEGMENT1 VENDOR_NUM,
-                   PV.VENDOR_NAME,
-                   PVS.VENDOR_SITE_CODE,
-                   TO_NUMBER(HOU.SHORT_CODE) COMPANY_CODE,
-                   PH.ORG_ID,
-                   RT.CURRENCY_CODE,
-                   NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
-                   TRUNC(LEAST(RT.TRANSACTION_DATE, SRC.TRANSACTION_DATE)) RCV_START,
-                   TRUNC(GREATEST(RT.TRANSACTION_DATE, SRC.TRANSACTION_DATE)) RCV_END,
-                   NVL(PS.CLOSED_CODE, 'OPEN') PLL_CLOSED,
-                   NVL((
-                         SELECT NVL(SUM(ABS(Q.RESERVED_QTY)), 0)
-                           FROM CUX_HEC_PO_RCV_MATCH_QTY Q
-                          WHERE Q.RCV_TRANSACTION_ID = RT.TRANSACTION_ID
-                            AND Q.STATUS IN ('NEW', 'COMPLETED')
-                            AND Q.RESERVED_QTY < 0
-                       ), 0) OCC_NEG,
-                   NVL((
-                         SELECT NVL(SUM(ABS(Q.RESERVED_QTY)), 0)
-                           FROM CUX_HEC_PO_RCV_MATCH_QTY Q
-                          WHERE Q.RCV_TRANSACTION_ID = SRC.TRANSACTION_ID
-                            AND Q.STATUS IN ('NEW', 'COMPLETED')
-                            AND Q.RESERVED_QTY > 0
-                       ), 0) OCC_POS
-              FROM RCV_TRANSACTIONS RT
-              JOIN RCV_SHIPMENT_HEADERS SH
-                ON SH.SHIPMENT_HEADER_ID = RT.SHIPMENT_HEADER_ID
-              JOIN PO_HEADERS_ALL PH
-                ON PH.PO_HEADER_ID = RT.PO_HEADER_ID
-              JOIN PO.PO_LINES_ALL PL
-                ON PL.PO_LINE_ID = RT.PO_LINE_ID
-              JOIN PO_LINE_LOCATIONS_ALL PS
-                ON PS.LINE_LOCATION_ID = RT.PO_LINE_LOCATION_ID
-              JOIN MTL_PARAMETERS MP
-                ON MP.ORGANIZATION_ID = PS.SHIP_TO_ORGANIZATION_ID
-              JOIN MTL_SYSTEM_ITEMS_B MSI
-                ON MSI.INVENTORY_ITEM_ID = PL.ITEM_ID
-               AND MSI.ORGANIZATION_ID = MP.MASTER_ORGANIZATION_ID
-              JOIN HR_OPERATING_UNITS HOU
-                ON HOU.ORGANIZATION_ID = PH.ORG_ID
-              JOIN PO_VENDORS PV
-                ON PV.VENDOR_ID = RT.VENDOR_ID
-              JOIN PO_VENDOR_SITES_ALL PVS
-                ON PVS.VENDOR_SITE_ID = RT.VENDOR_SITE_ID
-              JOIN RCV_TRANSACTIONS SRC
-                ON SRC.TRANSACTION_ID = (
-                      SELECT MAX(TRANSACTION_ID) KEEP (DENSE_RANK LAST ORDER BY LVL)
-                        FROM (
-                              SELECT UP.TRANSACTION_ID,
-                                     UP.TRANSACTION_TYPE,
-                                     LEVEL LVL
-                                FROM RCV_TRANSACTIONS UP
-                               START WITH UP.TRANSACTION_ID = RT.TRANSACTION_ID
-                             CONNECT BY NOCYCLE
-                                     PRIOR UP.PARENT_TRANSACTION_ID = UP.TRANSACTION_ID
-                             )
-                       WHERE TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
-                   )
-             WHERE RT.TRANSACTION_TYPE = 'RETURN TO RECEIVING'
-               AND SH.RECEIPT_SOURCE_CODE = 'VENDOR'
-               AND PH.TYPE_LOOKUP_CODE = 'STANDARD'
-               AND PS.APPROVED_FLAG = 'Y'
-               AND NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) > 0
-               AND ABS(NVL(RT.QUANTITY, 0)) >= 1
-               AND ABS(NVL(SRC.QUANTITY, 0)) >= ABS(NVL(RT.QUANTITY, 0))
-               AND REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$')
-               AND HOU.ORGANIZATION_ID = 124
-             ORDER BY CASE
-                        WHEN NVL(PS.CLOSED_CODE, 'OPEN') = 'CLOSED FOR RECEIVING' THEN 0
-                        ELSE 1
-                      END,
-                      ABS(NVL(RT.QUANTITY, 0)),
-                      RT.TRANSACTION_ID DESC
+    SELECT PH.SEGMENT1 PO_NUMBER,
+           MSI.SEGMENT1 ITEM_CODE,
+           RT.TRANSACTION_ID RETURN_RT,
+           ABS(NVL(RT.QUANTITY, 0)) RETURN_QTY,
+           SRC.TRANSACTION_ID SOURCE_RT,
+           ABS(NVL(SRC.QUANTITY, 0)) SOURCE_QTY,
+           RT.VENDOR_ID,
+           RT.VENDOR_SITE_ID,
+           PV.SEGMENT1 VENDOR_NUM,
+           PV.VENDOR_NAME,
+           PVS.VENDOR_SITE_CODE,
+           TO_NUMBER(HOU.SHORT_CODE) COMPANY_CODE,
+           PH.ORG_ID,
+           RT.CURRENCY_CODE,
+           NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
+           TRUNC(LEAST(RT.TRANSACTION_DATE, SRC.TRANSACTION_DATE)) RCV_START,
+           TRUNC(GREATEST(RT.TRANSACTION_DATE, SRC.TRANSACTION_DATE)) RCV_END,
+           NVL(PS.CLOSED_CODE, 'OPEN') PLL_CLOSED,
+           NVL((
+                 SELECT NVL(SUM(ABS(Q.RESERVED_QTY)), 0)
+                   FROM CUX_HEC_PO_RCV_MATCH_QTY Q
+                  WHERE Q.RCV_TRANSACTION_ID = RT.TRANSACTION_ID
+                    AND Q.STATUS IN ('NEW', 'COMPLETED')
+                    AND Q.RESERVED_QTY < 0
+               ), 0) OCC_NEG,
+           NVL((
+                 SELECT NVL(SUM(ABS(Q.RESERVED_QTY)), 0)
+                   FROM CUX_HEC_PO_RCV_MATCH_QTY Q
+                  WHERE Q.RCV_TRANSACTION_ID = SRC.TRANSACTION_ID
+                    AND Q.STATUS IN ('NEW', 'COMPLETED')
+                    AND Q.RESERVED_QTY > 0
+               ), 0) OCC_POS
+      FROM RCV_TRANSACTIONS RT
+      JOIN RCV_SHIPMENT_HEADERS SH
+        ON SH.SHIPMENT_HEADER_ID = RT.SHIPMENT_HEADER_ID
+      JOIN PO_HEADERS_ALL PH
+        ON PH.PO_HEADER_ID = RT.PO_HEADER_ID
+      JOIN PO.PO_LINES_ALL PL
+        ON PL.PO_LINE_ID = RT.PO_LINE_ID
+      JOIN PO_LINE_LOCATIONS_ALL PS
+        ON PS.LINE_LOCATION_ID = RT.PO_LINE_LOCATION_ID
+      JOIN MTL_PARAMETERS MP
+        ON MP.ORGANIZATION_ID = PS.SHIP_TO_ORGANIZATION_ID
+      JOIN MTL_SYSTEM_ITEMS_B MSI
+        ON MSI.INVENTORY_ITEM_ID = PL.ITEM_ID
+       AND MSI.ORGANIZATION_ID = MP.MASTER_ORGANIZATION_ID
+      JOIN HR_OPERATING_UNITS HOU
+        ON HOU.ORGANIZATION_ID = PH.ORG_ID
+      JOIN PO_VENDORS PV
+        ON PV.VENDOR_ID = RT.VENDOR_ID
+      JOIN PO_VENDOR_SITES_ALL PVS
+        ON PVS.VENDOR_SITE_ID = RT.VENDOR_SITE_ID
+      JOIN RCV_TRANSACTIONS SRC
+        ON SRC.TRANSACTION_ID = (
+              SELECT MAX(TRANSACTION_ID) KEEP (DENSE_RANK LAST ORDER BY LVL)
+                FROM (
+                      SELECT UP.TRANSACTION_ID,
+                             UP.TRANSACTION_TYPE,
+                             LEVEL LVL
+                        FROM RCV_TRANSACTIONS UP
+                       START WITH UP.TRANSACTION_ID = RT.TRANSACTION_ID
+                     CONNECT BY NOCYCLE
+                             PRIOR UP.PARENT_TRANSACTION_ID = UP.TRANSACTION_ID
+                     )
+               WHERE TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
            )
-     WHERE ROWNUM = 1
+     WHERE RT.TRANSACTION_ID = 25864542
     """
 )
 print("SAMPLE", sample)
