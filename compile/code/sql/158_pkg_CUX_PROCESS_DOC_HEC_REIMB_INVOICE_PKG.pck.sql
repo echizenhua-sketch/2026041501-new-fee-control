@@ -33,7 +33,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.6     2026-07-30  echizen_hua      负数行优先绑定 RETURN TO RECEIVING；存在退货但数量不足时报错，不 fallback 旧冲减逻辑
    *     V2.7     2026-07-30  echizen_hua      同票退货绑定组内正数按源 RECEIVE/MATCH 毛接收上限匹配，避免正数净量与负数退货重复扣减
    *     V2.8     2026-07-30  echizen_hua      修复退货 RT 绑定模式预占数量重复扣减，避免同票多负数行误判退货数量不足
-   *     V2.9     2026-07-30  echizen_hua      负数/退货匹配写 AP 接口补 PO_DISTRIBUTION_ID 与 UOM，消除 INCONSISTENT/INVALID RECEIPT INFO(1025)
+   *     V2.9     2026-07-30  echizen_hua      负数/退货匹配写 AP 接口补 PO_DISTRIBUTION_ID 与 UOM；负向接口落到源 RECEIVE，避免 AP 拒收 RETURN TO RECEIVING
    *===============================================================*/
 
 /*===============================================================
@@ -1616,6 +1616,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_RETURN_QTY_NET          NUMBER;        -- V2.6 当前退货事务扣减负预占后的净可匹配数量
       L_RETURN_GET_STATUS       VARCHAR2(1);   -- V2.6 查询退货候选返回状态
       L_RETURN_GET_MSG          VARCHAR2(2000);-- V2.6 查询退货候选返回消息
+      L_IFACE_RCV_TRANSACTION_ID NUMBER;       -- V2.9 写入 AP 接口的接收事务（负向退货时落源 RECEIVE）
+      L_IFACE_RECEIPT_NUMBER     VARCHAR2(30); -- V2.9 写入 AP 接口的接收号
+      L_IFACE_PO_DISTRIBUTION_ID NUMBER;       -- V2.9 写入 AP 接口的分配
+      L_IFACE_UNIT_OF_MEASURE    VARCHAR2(25); -- V2.9 写入 AP 接口的单位
       L_INVOICE_TYPE_LOOKUP_CODE VARCHAR2(25); -- 写入 AP 接口的发票类型
       L_CREATED_BY            NUMBER;          -- AP 接口 CREATED_BY，按 HEC 头 GROUP_ID 解析
       L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
@@ -3098,9 +3102,67 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
 
                   -- 12.A.2.3 写入 AP 发票行开放接口（MATCH_OPTION='R'）。
                   --         费用类 PO 行 INVENTORY_ITEM_ID 为空，仅传 ITEM_DESCRIPTION。
-                  --         V2.9：补 PO_DISTRIBUTION_ID 与 UNIT_OF_MEAS_LOOKUP_CODE。
-                  --               历史成功 RETURN 负行均带分配与 UOM；缺省时 AP 导入对
-                  --               RETURN TO RECEIVING 报 INCONSISTENT/INVALID RECEIPT INFO。
+                  --         V2.9：
+                  --           1) 补 PO_DISTRIBUTION_ID 与 UNIT_OF_MEAS_LOOKUP_CODE；
+                  --           2) 负向退货模式预占仍用 RETURN TO RECEIVING，
+                  --              但 AP 接口 RCV 落到源 RECEIVE/MATCH。
+                  --              标准 AP 开放接口对直接匹配 RETURN TO RECEIVING 会报
+                  --              INCONSISTENT/INVALID RECEIPT INFO 与 UOM DOES NOT MATCH RECPT。
+                  L_IFACE_RCV_TRANSACTION_ID := L_RECEIPT_LINES(I).RCV_TRANSACTION_ID;
+                  L_IFACE_RECEIPT_NUMBER     := L_RECEIPT_LINES(I).RECEIPT_NUMBER;
+                  L_IFACE_PO_DISTRIBUTION_ID := L_RECEIPT_LINES(I).PO_DISTRIBUTION_ID;
+                  L_IFACE_UNIT_OF_MEASURE    := L_RECEIPT_LINES(I).UNIT_OF_MEASURE;
+
+                  IF L_IS_NEGATIVE_MATCH
+                     AND L_NEG_USE_RETURN_MATCH
+                     AND L_RECEIPT_LINES(I).SOURCE_RCV_TRANSACTION_ID IS NOT NULL THEN
+                     BEGIN
+                        SELECT RT.TRANSACTION_ID,
+                               SH.RECEIPT_NUM,
+                               NVL(RT.PO_DISTRIBUTION_ID, L_IFACE_PO_DISTRIBUTION_ID),
+                               NVL(RT.UNIT_OF_MEASURE, L_IFACE_UNIT_OF_MEASURE)
+                          INTO L_IFACE_RCV_TRANSACTION_ID,
+                               L_IFACE_RECEIPT_NUMBER,
+                               L_IFACE_PO_DISTRIBUTION_ID,
+                               L_IFACE_UNIT_OF_MEASURE
+                          FROM RCV_TRANSACTIONS RT,
+                               RCV_SHIPMENT_HEADERS SH
+                         WHERE RT.TRANSACTION_ID = L_RECEIPT_LINES(I).SOURCE_RCV_TRANSACTION_ID
+                           AND RT.SHIPMENT_HEADER_ID = SH.SHIPMENT_HEADER_ID
+                           AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH');
+                     EXCEPTION
+                        WHEN NO_DATA_FOUND THEN
+                           -- 源 RECEIVE 查不到时仍写退货 RT，由 AP 导入结果暴露，避免静默改口径。
+                           NULL;
+                        WHEN OTHERS THEN
+                           V_RETCODE    := G_STATUS_ERROR;
+                           V_ERROR_CODE := '1041';
+                           V_ERROR_MSG  := SUBSTRB('查询退货源 RECEIVE 失败，行号=' ||
+                                                   R_INVOICES_L.LINE_NUMBER ||
+                                                   '，RETURN_RT=' ||
+                                                   L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                                   '，SOURCE_RT=' ||
+                                                   L_RECEIPT_LINES(I).SOURCE_RCV_TRANSACTION_ID ||
+                                                   '：' || SQLERRM,
+                                                   1,
+                                                   1000);
+                           SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                                 P_PROCESS_MSG     => V_ERROR_MSG);
+                           RAISE ERROR1_EXP;
+                     END;
+
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => '负数退货接口落源 RECEIVE，RETURN_RT=' ||
+                                 L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，IFACE_RT=' || L_IFACE_RCV_TRANSACTION_ID ||
+                                 '，RECEIPT_NUM=' || L_IFACE_RECEIPT_NUMBER ||
+                                 '，POD=' || L_IFACE_PO_DISTRIBUTION_ID ||
+                                 '，UOM=' || L_IFACE_UNIT_OF_MEASURE ||
+                                 '，QTY=' || L_QTY_INVOICED_OUT,
+                        P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                        P_PACKAGE_NAME => G_PKG_NAME);
+                  END IF;
+
                   L_VALID_RT_COUNT := L_VALID_RT_COUNT + 1;
                   V_LINE_NO        := V_LINE_NO + 1;
                   BEGIN
@@ -3153,16 +3215,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                          L_RECEIPT_LINES(I).PO_HEADER_ID,
                          L_RECEIPT_LINES(I).PO_LINE_ID,
                          L_RECEIPT_LINES(I).PO_LINE_LOCATION_ID,
-                         L_RECEIPT_LINES(I).PO_DISTRIBUTION_ID,
+                         L_IFACE_PO_DISTRIBUTION_ID,
                          L_RECEIPT_LINES(I).PO_RELEASE_ID,
-                         L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
-                         L_RECEIPT_LINES(I).RECEIPT_NUMBER,
+                         L_IFACE_RCV_TRANSACTION_ID,
+                         L_IFACE_RECEIPT_NUMBER,
                          L_RECEIPT_LINES(I).SHIP_TO_LOCATION_ID,
                          L_RECEIPT_LINES(I).INVENTORY_ITEM_ID,
                          L_RECEIPT_LINES(I).ITEM_DESCRIPTION,
                          L_QTY_INVOICED_OUT,
                          L_UNIT_PRICE_OUT,
-                         L_RECEIPT_LINES(I).UNIT_OF_MEASURE,
+                         L_IFACE_UNIT_OF_MEASURE,
                          FND_GLOBAL.USER_ID,
                          SYSDATE,
                          -1,

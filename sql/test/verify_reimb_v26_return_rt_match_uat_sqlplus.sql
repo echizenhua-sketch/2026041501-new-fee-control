@@ -692,15 +692,23 @@ DECLARE
              COUNT(*),
              COUNT(CASE
                       WHEN NVL(AIL.QUANTITY_INVOICED, 0) < 0
-                       AND AIL.RCV_TRANSACTION_ID IN (L_MULTI_FIRST_RT, L_MULTI_SECOND_RT)
+                       AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
+                      THEN 1
+                   END),
+             COUNT(CASE
+                      WHEN NVL(AIL.QUANTITY_INVOICED, 0) < 0
+                       AND RT.TRANSACTION_TYPE = 'RETURN TO RECEIVING'
                       THEN 1
                    END)
         INTO L_MULTI_AP_QTY,
              L_MULTI_AP_LINE_CNT,
-             L_NEG_RTR_CNT
+             L_NEG_RTR_CNT,
+             L_NEG_RECV_CNT
         FROM AP_INVOICE_LINES_INTERFACE AIL,
-             AP_INVOICES_INTERFACE AIH
+             AP_INVOICES_INTERFACE AIH,
+             RCV_TRANSACTIONS RT
        WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+         AND RT.TRANSACTION_ID(+) = AIL.RCV_TRANSACTION_ID
          AND AIH.GROUP_ID = TO_CHAR(X_HEAD_ID);
 
       ASSERT_TRUE(L_LINE1_STATUS = 'COMPLETE' AND L_LINE2_STATUS = 'COMPLETE',
@@ -710,8 +718,9 @@ DECLARE
       ASSERT_TRUE(L_MULTI_AP_QTY = -1 * L_MULTI_TOTAL_QTY,
                   'RTR_MULTI interface quantity=' || L_MULTI_AP_QTY ||
                   ', expected=' || (-1 * L_MULTI_TOTAL_QTY));
-      ASSERT_TRUE(L_NEG_RTR_CNT >= 2,
-                  'RTR_MULTI negative interface lines bind RETURN RT pair, cnt=' || L_NEG_RTR_CNT ||
+      ASSERT_TRUE(L_NEG_RTR_CNT >= 1 AND L_NEG_RECV_CNT = 0,
+                  'RTR_MULTI negative interface lines map to source RECEIVE, src_cnt=' ||
+                  L_NEG_RTR_CNT || ', return_iface_cnt=' || L_NEG_RECV_CNT ||
                   ', total interface lines=' || L_MULTI_AP_LINE_CNT);
       ASSERT_TRUE(NVL(X_INT_CODE, '#') NOT IN ('1045', '1046', '1047'),
                   'RTR_MULTI does not fail return RT quantity check, head status/code=' ||
@@ -861,42 +870,44 @@ BEGIN
                   'RTR_GROSS positive interface line binds source RECEIVE RT=' ||
                   L_SOURCE_RCV_RT_ID || ' at gross quantity=' || L_SOURCE_RCV_QTY ||
                   ', actual=' || L_PAIR_POS_QTY);
-      ASSERT_TRUE(L_PAIR_NEG_RTR_CNT > 0
-                  AND L_PAIR_NEG_QTY = -1 * L_RETURN_QTY,
-                  'RTR_GROSS negative interface line binds RETURN RT=' ||
-                  L_RETURN_RT_ID || ' at quantity=' || (-1 * L_RETURN_QTY) ||
-                  ', actual=' || L_PAIR_NEG_QTY);
+      -- V2.9：负向数量仍按退货量，但 AP 接口 RCV 落到源 RECEIVE，避免 Import 拒收 RETURN。
+      ASSERT_TRUE(L_PAIR_NEG_QTY = -1 * L_RETURN_QTY,
+                  'RTR_GROSS negative interface quantity=' || L_PAIR_NEG_QTY ||
+                  ', expected=' || (-1 * L_RETURN_QTY));
       ASSERT_TRUE(L_PAIR_NET_QTY = L_SOURCE_RCV_QTY - L_RETURN_QTY,
                   'RTR_GROSS interface net quantity=' || L_PAIR_NET_QTY ||
                   ', expected=' || (L_SOURCE_RCV_QTY - L_RETURN_QTY));
-      ASSERT_TRUE(L_PAIR_NEG_RECV_CNT = 0,
-                  'RTR_GROSS has no negative interface line bound to another RECEIVE/MATCH, cnt=' ||
-                  L_PAIR_NEG_RECV_CNT);
       ASSERT_TRUE(L_PAIR_LINE_CNT = 2,
                   'RTR_GROSS both HEC lines completed return pair matching, cnt=' ||
                   L_PAIR_LINE_CNT);
 
-      -- V2.9：负向 RETURN 接口行必须带分配与 UOM，避免 AP 导入 INCONSISTENT/INVALID RECEIPT INFO。
       DECLARE
+         L_NEG_SRC_CNT NUMBER;
+         L_NEG_RTR_IFACE_CNT NUMBER;
          L_POD_CNT NUMBER;
          L_UOM_CNT NUMBER;
          L_NEG_CNT NUMBER;
       BEGIN
          SELECT COUNT(*),
+                COUNT(CASE WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID THEN 1 END),
+                COUNT(CASE WHEN AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID THEN 1 END),
                 COUNT(CASE WHEN AIL.PO_DISTRIBUTION_ID IS NOT NULL THEN 1 END),
                 COUNT(CASE WHEN AIL.UNIT_OF_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
-           INTO L_NEG_CNT, L_POD_CNT, L_UOM_CNT
+           INTO L_NEG_CNT, L_NEG_SRC_CNT, L_NEG_RTR_IFACE_CNT, L_POD_CNT, L_UOM_CNT
            FROM AP_INVOICE_LINES_INTERFACE AIL,
                 AP_INVOICES_INTERFACE AIH
           WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
             AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
-            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
-            AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID;
+            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
 
          ASSERT_TRUE(L_NEG_CNT > 0
+                     AND L_NEG_SRC_CNT = L_NEG_CNT
+                     AND L_NEG_RTR_IFACE_CNT = 0
                      AND L_POD_CNT = L_NEG_CNT
                      AND L_UOM_CNT = L_NEG_CNT,
-                     'RTR_GROSS negative RETURN lines have POD/UOM, neg=' || L_NEG_CNT ||
+                     'RTR_GROSS negative lines map to source RECEIVE with POD/UOM, neg=' ||
+                     L_NEG_CNT || ', src=' || L_NEG_SRC_CNT ||
+                     ', rtr_iface=' || L_NEG_RTR_IFACE_CNT ||
                      ', pod=' || L_POD_CNT || ', uom=' || L_UOM_CNT);
       END;
 
@@ -919,7 +930,7 @@ BEGIN
              AP_INVOICES_INTERFACE AIH
        WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
          AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
-         AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+         AND AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
          AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
 
       SELECT COUNT(*)
@@ -931,15 +942,16 @@ BEGIN
          AND RT.TRANSACTION_ID = AIL.RCV_TRANSACTION_ID
          AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
          AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
-         AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH');
+         AND RT.TRANSACTION_TYPE = 'RETURN TO RECEIVING';
 
       ASSERT_TRUE(L_NEG_RTR_CNT > 0,
-                  'RTR_OK generated AP interface negative line bound to RETURN RT=' || L_RETURN_RT_ID ||
-                  ', NEG_RTR_CNT=' || L_NEG_RTR_CNT ||
+                  'RTR_OK generated AP interface negative line bound to source RECEIVE RT=' ||
+                  L_SOURCE_RCV_RT_ID ||
+                  ', NEG_SRC_CNT=' || L_NEG_RTR_CNT ||
                   ', HEAD_STATUS=' || NVL(L_INT_STATUS, 'NULL') ||
                   ', HEAD_CODE=' || NVL(L_INT_CODE, 'NULL'));
       ASSERT_TRUE(L_NEG_RECV_CNT = 0,
-                  'RTR_OK negative interface line does not bind RECEIVE/MATCH RT, cnt=' || L_NEG_RECV_CNT);
+                  'RTR_OK negative interface line does not bind RETURN TO RECEIVING RT, cnt=' || L_NEG_RECV_CNT);
       ASSERT_TRUE(NVL(L_LINE_STATUS, '#') = 'COMPLETE' AND NVL(L_INT_CODE, '#') NOT IN ('1045', '1046', '1047'),
                   'RTR_OK line completed return RT matching; downstream AP import code=' ||
                   NVL(L_INT_CODE, 'NULL'));
@@ -955,11 +967,11 @@ BEGIN
                 AP_INVOICES_INTERFACE AIH
           WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
             AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
-            AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+            AND AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
             AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
 
          ASSERT_TRUE(L_POD_CNT = L_NEG_RTR_CNT AND L_UOM_CNT = L_NEG_RTR_CNT,
-                     'RTR_OK negative RETURN lines have POD/UOM, neg=' || L_NEG_RTR_CNT ||
+                     'RTR_OK negative source-RECEIVE lines have POD/UOM, neg=' || L_NEG_RTR_CNT ||
                      ', pod=' || L_POD_CNT || ', uom=' || L_UOM_CNT);
       END;
 
