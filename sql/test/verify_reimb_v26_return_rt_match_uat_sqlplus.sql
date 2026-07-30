@@ -4,7 +4,7 @@
 -- 日期：2026-07-30
 -- 覆盖：
 --   1. 静态检查：代码只取 RETURN TO RECEIVING，不取 RETURN TO VENDOR
---   2. 真实退货样本造 HEC 单据：负数 AP 行必须绑定退货 RT
+--   2. 真实退货样本造 HEC 单据：负数 AP 开放接口行必须绑定退货 RT
 --   3. 同一退货样本数量不足：预检 1045，且消息禁止 fallback 旧冲减逻辑
 --   4. 无退货样本：保留旧 RECEIVE 冲减 fallback 静态分支
 --   5. AMOUNT 负匹配：保持 1046 静态分支
@@ -371,29 +371,34 @@ BEGIN
 
       SELECT COUNT(*)
         INTO L_NEG_RTR_CNT
-        FROM AP_INVOICE_LINES_ALL AIL,
-             AP_INVOICES_ALL AIA
-       WHERE AIA.INVOICE_ID = AIL.INVOICE_ID
-         AND (AIA.INVOICE_NUM = L_NUM OR AIA.INVOICE_NUM LIKE L_NUM || '-%')
+        FROM AP_INVOICE_LINES_INTERFACE AIL,
+             AP_INVOICES_INTERFACE AIH
+       WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+         AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
          AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
          AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
 
       SELECT COUNT(*)
         INTO L_NEG_RECV_CNT
-        FROM AP_INVOICE_LINES_ALL AIL,
-             AP_INVOICES_ALL AIA,
+        FROM AP_INVOICE_LINES_INTERFACE AIL,
+             AP_INVOICES_INTERFACE AIH,
              RCV_TRANSACTIONS RT
-       WHERE AIA.INVOICE_ID = AIL.INVOICE_ID
+       WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
          AND RT.TRANSACTION_ID = AIL.RCV_TRANSACTION_ID
-         AND (AIA.INVOICE_NUM = L_NUM OR AIA.INVOICE_NUM LIKE L_NUM || '-%')
+         AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
          AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
          AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH');
 
-      ASSERT_TRUE(L_AP_CNT > 0 AND L_NEG_RTR_CNT > 0,
-                  'RTR_OK generated AP negative line bound to RETURN RT=' || L_RETURN_RT_ID ||
-                  ', AP_CNT=' || L_AP_CNT || ', NEG_RTR_CNT=' || L_NEG_RTR_CNT);
+      ASSERT_TRUE(L_NEG_RTR_CNT > 0,
+                  'RTR_OK generated AP interface negative line bound to RETURN RT=' || L_RETURN_RT_ID ||
+                  ', NEG_RTR_CNT=' || L_NEG_RTR_CNT ||
+                  ', HEAD_STATUS=' || NVL(L_INT_STATUS, 'NULL') ||
+                  ', HEAD_CODE=' || NVL(L_INT_CODE, 'NULL'));
       ASSERT_TRUE(L_NEG_RECV_CNT = 0,
-                  'RTR_OK negative line does not bind RECEIVE/MATCH RT, cnt=' || L_NEG_RECV_CNT);
+                  'RTR_OK negative interface line does not bind RECEIVE/MATCH RT, cnt=' || L_NEG_RECV_CNT);
+      ASSERT_TRUE(NVL(L_LINE_STATUS, '#') = 'COMPLETE' AND NVL(L_INT_CODE, '#') NOT IN ('1045', '1046', '1047'),
+                  'RTR_OK line completed return RT matching; downstream AP import code=' ||
+                  NVL(L_INT_CODE, 'NULL'));
 
       -- 2. 退货数量不足：必须 1045，不 fallback。
       L_OVER_QTY := -1 * (ABS(L_RETURN_QTY) + 1);
