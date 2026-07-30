@@ -301,29 +301,49 @@ DECLARE
              L_MULTI_SECOND_RT,
              L_MULTI_SECOND_QTY
         FROM (
-              SELECT PO_NUMBER,
-                     ITEM_CODE,
-                     VENDOR_ID,
-                     VENDOR_SITE_ID,
-                     VENDOR_NUM,
-                     VENDOR_NAME,
-                     VENDOR_SITE_CODE,
-                     COMPANY_CODE,
-                     ORG_ID,
-                     CURRENCY_CODE,
-                     UNIT_PRICE,
-                     RCV_START,
-                     RCV_END,
-                     MAX(CASE WHEN RN = 1 THEN RETURN_RT_ID END) FIRST_RT_ID,
-                     MAX(CASE WHEN RN = 1 THEN RETURN_QTY END) FIRST_RETURN_QTY,
-                     MAX(CASE WHEN RN = 2 THEN RETURN_RT_ID END) SECOND_RT_ID,
-                     MAX(CASE WHEN RN = 2 THEN RETURN_QTY END) SECOND_RETURN_QTY,
+              SELECT S.PO_NUMBER,
+                     S.ITEM_CODE,
+                     S.VENDOR_ID,
+                     S.VENDOR_SITE_ID,
+                     S.VENDOR_NUM,
+                     S.VENDOR_NAME,
+                     S.VENDOR_SITE_CODE,
+                     S.COMPANY_CODE,
+                     S.ORG_ID,
+                     S.CURRENCY_CODE,
+                     S.UNIT_PRICE,
+                     S.RCV_START,
+                     S.RCV_END,
+                     MAX(CASE WHEN S.RN = 1 THEN S.RETURN_RT_ID END) FIRST_RT_ID,
+                     MAX(CASE WHEN S.RN = 1 THEN S.RETURN_QTY END) FIRST_RETURN_QTY,
+                     MAX(CASE WHEN S.RN = 2 THEN S.RETURN_RT_ID END) SECOND_RT_ID,
+                     MAX(CASE WHEN S.RN = 2 THEN S.RETURN_QTY END) SECOND_RETURN_QTY,
                      COUNT(*) RETURN_CNT,
-                     SUM(RETURN_QTY) SUM_RETURN_QTY
+                     SUM(S.RETURN_QTY) SUM_RETURN_QTY
                 FROM (
-                      SELECT G.*,
-                             ROW_NUMBER() OVER(PARTITION BY PO_NUMBER, ITEM_CODE, VENDOR_ID, VENDOR_SITE_ID, ORG_ID, CURRENCY_CODE
-                                                   ORDER BY TRANSACTION_DATE, RETURN_RT_ID) RN
+                      SELECT G.PO_NUMBER,
+                             G.ITEM_CODE,
+                             G.VENDOR_ID,
+                             G.VENDOR_SITE_ID,
+                             G.VENDOR_NUM,
+                             G.VENDOR_NAME,
+                             G.VENDOR_SITE_CODE,
+                             G.COMPANY_CODE,
+                             G.ORG_ID,
+                             G.CURRENCY_CODE,
+                             G.UNIT_PRICE,
+                             G.RCV_START,
+                             G.RCV_END,
+                             G.RETURN_RT_ID,
+                             G.RETURN_QTY,
+                             ROW_NUMBER() OVER(
+                                PARTITION BY G.PO_NUMBER,
+                                             G.ITEM_CODE,
+                                             G.VENDOR_ID,
+                                             G.VENDOR_SITE_ID,
+                                             G.ORG_ID,
+                                             G.CURRENCY_CODE
+                                ORDER BY G.TRANSACTION_DATE, G.RETURN_RT_ID) RN
                         FROM (
                               SELECT PH.SEGMENT1 PO_NUMBER,
                                      MSI.SEGMENT1 ITEM_CODE,
@@ -339,8 +359,20 @@ DECLARE
                                      PH.ORG_ID ORG_ID,
                                      RT.CURRENCY_CODE,
                                      NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
-                                     MIN(TRUNC(RT.TRANSACTION_DATE)) OVER(PARTITION BY PH.SEGMENT1, MSI.SEGMENT1, RT.VENDOR_ID, RT.VENDOR_SITE_ID, PH.ORG_ID, RT.CURRENCY_CODE) RCV_START,
-                                     MAX(TRUNC(RT.TRANSACTION_DATE)) OVER(PARTITION BY PH.SEGMENT1, MSI.SEGMENT1, RT.VENDOR_ID, RT.VENDOR_SITE_ID, PH.ORG_ID, RT.CURRENCY_CODE) RCV_END
+                                     MIN(TRUNC(RT.TRANSACTION_DATE)) OVER(
+                                        PARTITION BY PH.SEGMENT1,
+                                                     MSI.SEGMENT1,
+                                                     RT.VENDOR_ID,
+                                                     RT.VENDOR_SITE_ID,
+                                                     PH.ORG_ID,
+                                                     RT.CURRENCY_CODE) RCV_START,
+                                     MAX(TRUNC(RT.TRANSACTION_DATE)) OVER(
+                                        PARTITION BY PH.SEGMENT1,
+                                                     MSI.SEGMENT1,
+                                                     RT.VENDOR_ID,
+                                                     RT.VENDOR_SITE_ID,
+                                                     PH.ORG_ID,
+                                                     RT.CURRENCY_CODE) RCV_END
                                 FROM RCV_TRANSACTIONS RT,
                                      RCV_SHIPMENT_HEADERS SH,
                                      PO_HEADERS_ALL PH,
@@ -379,8 +411,12 @@ DECLARE
                                  AND PS.APPROVED_FLAG = 'Y'
                                  AND PS.MATCHING_BASIS = 'QUANTITY'
                                  AND REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$')
+                                 -- 1.1 多负数场景固定取 101 公司样本：当前月 AP 会计期已打开，
+                                 --     避免抽到 128 等未打开期间的 OU 导致 1006，掩盖 V2.8 断言。
+                                 AND HOU.SHORT_CODE = '101'
                                  AND RT.CURRENCY_CODE IS NOT NULL
                                  AND ABS(NVL(RT.QUANTITY, 0)) >= 4
+                                 AND ABS(NVL(RT.QUANTITY, 0)) <= 500
                                  AND NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) > 0
                                  AND NOT EXISTS
                                      (SELECT 1
