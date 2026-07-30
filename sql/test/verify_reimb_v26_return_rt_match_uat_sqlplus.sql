@@ -779,8 +779,8 @@ BEGIN
      FROM USER_SOURCE
     WHERE NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
       AND TYPE = 'PACKAGE BODY'
-      AND TEXT LIKE '%V2.9：补 PO_DISTRIBUTION_ID 与 UNIT_OF_MEAS_LOOKUP_CODE%';
-   ASSERT_TRUE(L_SRC_CNT > 0, 'V2.9 AP interface POD/UOM marker present, cnt=' || L_SRC_CNT);
+      AND TEXT LIKE '%负数退货接口落源 RECEIVE%';
+   ASSERT_TRUE(L_SRC_CNT > 0, 'V2.9 negative return maps to source RECEIVE marker present, cnt=' || L_SRC_CNT);
 
    SELECT COUNT(*)
      INTO L_SRC_CNT
