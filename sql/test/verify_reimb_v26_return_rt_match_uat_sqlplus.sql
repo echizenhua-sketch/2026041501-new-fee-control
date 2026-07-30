@@ -1,10 +1,10 @@
 -- ============================================================================
--- 功能：V2.6 UAT 验证负数 PO 行优先绑定 RETURN TO RECEIVING 退货 RT
+-- 功能：V2.7 UAT 验证退货 RT 绑定组按原始 RECEIVE 毛接收生成同票正负接口行
 -- 作者：echizen_hua
 -- 日期：2026-07-30
 -- 覆盖：
 --   1. 静态检查：代码只取 RETURN TO RECEIVING，不取 RETURN TO VENDOR
---   2. 真实退货样本造 HEC 单据：负数 AP 开放接口行必须绑定退货 RT
+--   2. 真实退货样本造 HEC 同票正负单据：正数绑定源 RECEIVE 毛接收，负数绑定退货 RT
 --   3. 同一退货样本数量不足：预检 1045，且消息禁止 fallback 旧冲减逻辑
 --   4. 无退货样本：保留旧 RECEIVE 冲减 fallback 静态分支
 --   5. AMOUNT 负匹配：保持 1046 静态分支
@@ -60,6 +60,13 @@ DECLARE
    L_AP_CNT            NUMBER;
    L_NEG_RTR_CNT       NUMBER;
    L_NEG_RECV_CNT      NUMBER;
+   L_PAIR_POS_RCV_CNT  NUMBER;
+   L_PAIR_NEG_RTR_CNT  NUMBER;
+   L_PAIR_NEG_RECV_CNT NUMBER;
+   L_PAIR_POS_QTY      NUMBER;
+   L_PAIR_NEG_QTY      NUMBER;
+   L_PAIR_NET_QTY      NUMBER;
+   L_PAIR_LINE_CNT     NUMBER;
    L_MATCH_QTY         NUMBER;
    L_OVER_QTY          NUMBER;
    L_AMOUNT            NUMBER;
@@ -68,6 +75,8 @@ DECLARE
    L_ITEM_CODE         VARCHAR2(40);
    L_RETURN_RT_ID      NUMBER;
    L_RETURN_QTY        NUMBER;
+   L_SOURCE_RCV_RT_ID  NUMBER;
+   L_SOURCE_RCV_QTY    NUMBER;
    L_VENDOR_ID         NUMBER;
    L_VENDOR_SITE_ID    NUMBER;
    L_VENDOR_NUM        VARCHAR2(30);
@@ -110,6 +119,8 @@ DECLARE
              ITEM_CODE,
              RETURN_RT_ID,
              RETURN_QTY,
+             SOURCE_RCV_RT_ID,
+             SOURCE_RCV_QTY,
              VENDOR_ID,
              VENDOR_SITE_ID,
              VENDOR_NUM,
@@ -125,6 +136,8 @@ DECLARE
              L_ITEM_CODE,
              L_RETURN_RT_ID,
              L_RETURN_QTY,
+             L_SOURCE_RCV_RT_ID,
+             L_SOURCE_RCV_QTY,
              L_VENDOR_ID,
              L_VENDOR_SITE_ID,
              L_VENDOR_NUM,
@@ -141,6 +154,8 @@ DECLARE
                      MSI.SEGMENT1 ITEM_CODE,
                      RT.TRANSACTION_ID RETURN_RT_ID,
                      ABS(NVL(RT.QUANTITY, 0)) RETURN_QTY,
+                     SRC.TRANSACTION_ID SOURCE_RCV_RT_ID,
+                     ABS(NVL(SRC.QUANTITY, 0)) SOURCE_RCV_QTY,
                      RT.VENDOR_ID,
                      RT.VENDOR_SITE_ID,
                      PV.SEGMENT1 VENDOR_NUM,
@@ -162,6 +177,7 @@ DECLARE
                      HR_OPERATING_UNITS HOU,
                      PO_VENDORS PV,
                      PO_VENDOR_SITES_ALL PVS
+                     ,RCV_TRANSACTIONS SRC
                WHERE RT.SHIPMENT_HEADER_ID = SH.SHIPMENT_HEADER_ID
                  AND RT.PO_HEADER_ID = PH.PO_HEADER_ID
                  AND RT.PO_LINE_ID = PL.PO_LINE_ID
@@ -184,6 +200,19 @@ DECLARE
                  AND HOU.ORGANIZATION_ID = PH.ORG_ID
                  AND PV.VENDOR_ID = RT.VENDOR_ID
                  AND PVS.VENDOR_SITE_ID = RT.VENDOR_SITE_ID
+                 -- 1.1 从 RETURN TO RECEIVING 沿父事务链回溯，锁定其唯一源 RECEIVE/MATCH。
+                 AND SRC.TRANSACTION_ID =
+                     (SELECT MAX(TRANSACTION_ID)
+                               KEEP (DENSE_RANK LAST ORDER BY LVL)
+                        FROM (SELECT UP_RT.TRANSACTION_ID,
+                                     UP_RT.TRANSACTION_TYPE,
+                                     LEVEL LVL
+                                FROM RCV_TRANSACTIONS UP_RT
+                               START WITH UP_RT.TRANSACTION_ID = RT.TRANSACTION_ID
+                             CONNECT BY NOCYCLE
+                                     PRIOR UP_RT.PARENT_TRANSACTION_ID = UP_RT.TRANSACTION_ID)
+                       WHERE TRANSACTION_TYPE IN ('RECEIVE', 'MATCH'))
+                 AND SRC.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
                  AND RT.TRANSACTION_TYPE = 'RETURN TO RECEIVING'
                  AND SH.RECEIPT_SOURCE_CODE = 'VENDOR'
                  AND PH.TYPE_LOOKUP_CODE = 'STANDARD'
@@ -192,6 +221,7 @@ DECLARE
                  AND REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$')
                  AND RT.CURRENCY_CODE IS NOT NULL
                  AND ABS(NVL(RT.QUANTITY, 0)) >= 2
+                 AND ABS(NVL(SRC.QUANTITY, 0)) > ABS(NVL(RT.QUANTITY, 0))
                  AND NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) > 0
                ORDER BY RT.TRANSACTION_DATE DESC, RT.TRANSACTION_ID DESC)
        WHERE ROWNUM = 1;
@@ -200,6 +230,8 @@ DECLARE
           ' ITEM=' || L_ITEM_CODE ||
           ' RETURN_RT=' || L_RETURN_RT_ID ||
           ' RETURN_QTY=' || L_RETURN_QTY ||
+          ' SOURCE_RCV_RT=' || L_SOURCE_RCV_RT_ID ||
+          ' SOURCE_RCV_QTY=' || L_SOURCE_RCV_QTY ||
           ' VENDOR=' || L_VENDOR_ID || '/' || L_VENDOR_SITE_ID ||
           ' COMPANY=' || L_COMPANY_CODE ||
           ' ORG_ID=' || L_ORG_ID);
@@ -210,6 +242,7 @@ DECLARE
 
    PROCEDURE SEED_AND_RUN(P_CASE_ID     IN VARCHAR2,
                           P_MATCH_QTY   IN NUMBER,
+                          P_SECOND_MATCH_QTY IN NUMBER DEFAULT NULL,
                           X_HEAD_ID     OUT NUMBER,
                           X_INVOICE_NUM OUT VARCHAR2,
                           X_INT_STATUS  OUT VARCHAR2,
@@ -224,7 +257,7 @@ DECLARE
       SELECT EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL INTO L_PS_ID FROM DUAL;
 
       X_INVOICE_NUM := 'UAT_V26_' || P_CASE_ID || '_' || L_TS;
-      L_AMOUNT      := ROUND(P_MATCH_QTY * L_UNIT_PRICE, 2);
+      L_AMOUNT      := ROUND((P_MATCH_QTY + NVL(P_SECOND_MATCH_QTY, 0)) * L_UNIT_PRICE, 2);
 
       INSERT INTO EMSTOERP.CUX_REIMB_INVOICE_H
          (INVOICE_INTERFACE_ID, INVOICE_NUM, INVOICE_TYPE_LOOKUP_CODE, BATCH_NAME,
@@ -236,7 +269,12 @@ DECLARE
           INT_STATUS, INT_MES, INT_CODE, SOURCE, SOURCE_ID, OBJECT_VERSION_NUMBER,
           RECEIVE_START_DATE, RECEIVE_END_DATE, ATTRIBUTE1, PROXY_USER)
       VALUES
-         (X_HEAD_ID, X_INVOICE_NUM, 'CREDIT', NULL,
+         (X_HEAD_ID, X_INVOICE_NUM,
+          CASE
+             WHEN P_SECOND_MATCH_QTY IS NULL THEN 'CREDIT'
+             ELSE 'MIXED'
+          END,
+          NULL,
           L_COMPANY_CODE, TRUNC(SYSDATE), TRUNC(SYSDATE),
           L_VENDOR_ID, L_VENDOR_NUM, L_VENDOR_NAME, L_VENDOR_SITE_ID, L_VENDOR_SITE_CODE,
           L_AMOUNT, L_CURRENCY, 'V2.6 return rt match ' || P_CASE_ID,
@@ -257,6 +295,25 @@ DECLARE
           SYSDATE, NVL(FND_GLOBAL.USER_ID, -1),
           TO_CHAR(L_COMPANY_CODE), '0', '66020108', '0', '0', '0', '0',
           X_INVOICE_NUM || '-1', L_PO_NUMBER, L_ITEM_CODE, P_MATCH_QTY, 'NEW');
+
+      -- 2. 同票第二行用于复刻正式单据：正数源 RECEIVE 与负数 RETURN TO RECEIVING 同时存在。
+      IF P_SECOND_MATCH_QTY IS NOT NULL THEN
+         SELECT EMSTOERP.CUX_REIMB_INVOICE_L_S.NEXTVAL INTO L_LINE_ID FROM DUAL;
+
+         INSERT INTO EMSTOERP.CUX_REIMB_INVOICE_L
+            (INVOICE_INTERFACE_ID, INVOICE_LINE_ID, LINE_NUMBER, DESCRIPTION,
+             ENTERED_AMOUNT, LAST_UPDATE_DATE, LAST_UPDATED_BY, LAST_UPDATE_LOGIN,
+             CREATION_DATE, CREATED_BY,
+             SEGMENT1, SEGMENT2, SEGMENT3, SEGMENT4, SEGMENT5, SEGMENT6, SEGMENT7,
+             SOURCE_LINE_ID, PO_NUMBER, ITEM_CODE, MATCH_QUANTITY, PROCESS_STATUS)
+         VALUES
+            (X_HEAD_ID, L_LINE_ID, 2, 'V2.7 return rt pair line ' || P_CASE_ID,
+             ROUND(P_SECOND_MATCH_QTY * L_UNIT_PRICE, 2),
+             SYSDATE, NVL(FND_GLOBAL.USER_ID, -1), NVL(FND_GLOBAL.LOGIN_ID, -1),
+             SYSDATE, NVL(FND_GLOBAL.USER_ID, -1),
+             TO_CHAR(L_COMPANY_CODE), '0', '66020108', '0', '0', '0', '0',
+             X_INVOICE_NUM || '-2', L_PO_NUMBER, L_ITEM_CODE, P_SECOND_MATCH_QTY, 'NEW');
+      END IF;
 
       INSERT INTO EMSTOERP.CUX_PAYMENT_SCHEDULES
          (INTERFACE_ID, EXPENSE_DOC_NUM, DESCRIPTION, CURRENCY_CODE, DUE_DATE,
@@ -356,6 +413,83 @@ BEGIN
 
    LOAD_RETURN_SAMPLE;
    IF L_RETURN_RT_ID IS NOT NULL THEN
+      -- 1. 正式单据同构场景：源 RECEIVE 毛接收 300，RETURN TO RECEIVING 退货 100。
+      --    旧代码会将正数压成标准净量 200，因此本断言用于先红后绿。
+      SEED_AND_RUN(P_CASE_ID          => 'RTR_GROSS',
+                   P_MATCH_QTY        => L_SOURCE_RCV_QTY,
+                   P_SECOND_MATCH_QTY => -1 * L_RETURN_QTY,
+                   X_HEAD_ID          => L_HEAD_ID,
+                   X_INVOICE_NUM      => L_NUM,
+                   X_INT_STATUS       => L_INT_STATUS,
+                   X_INT_CODE         => L_INT_CODE,
+                   X_INT_MES          => L_INT_MES,
+                   X_LINE_STATUS      => L_LINE_STATUS,
+                   X_LINE_MSG         => L_LINE_MSG,
+                   X_AP_CNT           => L_AP_CNT);
+
+      SELECT COUNT(CASE
+                       WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+                        AND NVL(AIL.QUANTITY_INVOICED, 0) > 0
+                       THEN 1
+                   END),
+             NVL(SUM(CASE
+                        WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+                         AND NVL(AIL.QUANTITY_INVOICED, 0) > 0
+                        THEN AIL.QUANTITY_INVOICED
+                     END), 0),
+             COUNT(CASE
+                       WHEN AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+                        AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+                       THEN 1
+                   END),
+             NVL(SUM(CASE
+                        WHEN AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+                         AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+                        THEN AIL.QUANTITY_INVOICED
+                     END), 0),
+             NVL(SUM(NVL(AIL.QUANTITY_INVOICED, 0)), 0),
+             COUNT(CASE
+                       WHEN NVL(AIL.QUANTITY_INVOICED, 0) < 0
+                        AND AIL.RCV_TRANSACTION_ID <> L_RETURN_RT_ID
+                       THEN 1
+                   END)
+        INTO L_PAIR_POS_RCV_CNT,
+             L_PAIR_POS_QTY,
+             L_PAIR_NEG_RTR_CNT,
+             L_PAIR_NEG_QTY,
+             L_PAIR_NET_QTY,
+             L_PAIR_NEG_RECV_CNT
+        FROM AP_INVOICE_LINES_INTERFACE AIL,
+             AP_INVOICES_INTERFACE AIH
+       WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+         AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID);
+
+      SELECT COUNT(*)
+        INTO L_PAIR_LINE_CNT
+        FROM CUX_REIMB_INVOICE_L
+       WHERE INVOICE_INTERFACE_ID = L_HEAD_ID
+         AND PROCESS_STATUS = 'COMPLETE';
+
+      ASSERT_TRUE(L_PAIR_POS_RCV_CNT > 0
+                  AND L_PAIR_POS_QTY = L_SOURCE_RCV_QTY,
+                  'RTR_GROSS positive interface line binds source RECEIVE RT=' ||
+                  L_SOURCE_RCV_RT_ID || ' at gross quantity=' || L_SOURCE_RCV_QTY ||
+                  ', actual=' || L_PAIR_POS_QTY);
+      ASSERT_TRUE(L_PAIR_NEG_RTR_CNT > 0
+                  AND L_PAIR_NEG_QTY = -1 * L_RETURN_QTY,
+                  'RTR_GROSS negative interface line binds RETURN RT=' ||
+                  L_RETURN_RT_ID || ' at quantity=' || (-1 * L_RETURN_QTY) ||
+                  ', actual=' || L_PAIR_NEG_QTY);
+      ASSERT_TRUE(L_PAIR_NET_QTY = L_SOURCE_RCV_QTY - L_RETURN_QTY,
+                  'RTR_GROSS interface net quantity=' || L_PAIR_NET_QTY ||
+                  ', expected=' || (L_SOURCE_RCV_QTY - L_RETURN_QTY));
+      ASSERT_TRUE(L_PAIR_NEG_RECV_CNT = 0,
+                  'RTR_GROSS has no negative interface line bound to another RECEIVE/MATCH, cnt=' ||
+                  L_PAIR_NEG_RECV_CNT);
+      ASSERT_TRUE(L_PAIR_LINE_CNT = 2,
+                  'RTR_GROSS both HEC lines completed return pair matching, cnt=' ||
+                  L_PAIR_LINE_CNT);
+
       -- 1. 退货数量足够：负数行必须绑定 RETURN TO RECEIVING RT。
       L_MATCH_QTY := -1 * LEAST(ABS(L_RETURN_QTY), 2);
       SEED_AND_RUN(P_CASE_ID     => 'RTR_OK',
