@@ -364,6 +364,8 @@ DECLARE
                                                CASE
                                                   WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
                                                      TO_NUMBER(TRIM(PL.ATTRIBUTE7))
+                                                  ELSE
+                                                     NULL
                                                END)
                                         ELSE
                                            PL.ITEM_ID
@@ -379,31 +381,34 @@ DECLARE
                                  AND REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$')
                                  AND RT.CURRENCY_CODE IS NOT NULL
                                  AND ABS(NVL(RT.QUANTITY, 0)) >= 4
-                                 AND NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) > 0) G)
-                              WHERE NOT EXISTS
-                                    (SELECT 1
-                                       FROM CUX_HEC_PO_RCV_MATCH_QTY Q
-                                      WHERE Q.RCV_TRANSACTION_ID = G.RETURN_RT_ID
-                                        AND Q.MATCHING_BASIS = 'QUANTITY'
-                                        AND Q.STATUS IN ('NEW', 'COMPLETED')))
-               WHERE RN <= 2
-               GROUP BY PO_NUMBER,
-                        ITEM_CODE,
-                        VENDOR_ID,
-                        VENDOR_SITE_ID,
-                        VENDOR_NUM,
-                        VENDOR_NAME,
-                        VENDOR_SITE_CODE,
-                        COMPANY_CODE,
-                        ORG_ID,
-                        CURRENCY_CODE,
-                        UNIT_PRICE,
-                        RCV_START,
-                        RCV_END
+                                 AND NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) > 0
+                                 AND NOT EXISTS
+                                     (SELECT 1
+                                        FROM CUX_HEC_PO_RCV_MATCH_QTY Q
+                                       WHERE Q.RCV_TRANSACTION_ID = RT.TRANSACTION_ID
+                                         AND Q.MATCHING_BASIS = 'QUANTITY'
+                                         AND Q.STATUS IN ('NEW', 'COMPLETED'))
+                             ) G
+                     ) S
+               WHERE S.RN <= 2
+               GROUP BY S.PO_NUMBER,
+                        S.ITEM_CODE,
+                        S.VENDOR_ID,
+                        S.VENDOR_SITE_ID,
+                        S.VENDOR_NUM,
+                        S.VENDOR_NAME,
+                        S.VENDOR_SITE_CODE,
+                        S.COMPANY_CODE,
+                        S.ORG_ID,
+                        S.CURRENCY_CODE,
+                        S.UNIT_PRICE,
+                        S.RCV_START,
+                        S.RCV_END
               HAVING COUNT(*) = 2
-                 AND MIN(RETURN_QTY) >= 4
-                 AND SUM(RETURN_QTY) >= 8
-              ORDER BY SUM_RETURN_QTY DESC)
+                 AND MIN(S.RETURN_QTY) >= 4
+                 AND SUM(S.RETURN_QTY) >= 8
+              ORDER BY SUM(S.RETURN_QTY) ASC
+             ) T
        WHERE ROWNUM = 1;
 
       L_MULTI_LINE1_QTY := -1 * FLOOR(L_MULTI_FIRST_QTY / 2);
