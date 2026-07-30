@@ -236,6 +236,8 @@ DECLARE
                  AND PS.APPROVED_FLAG = 'Y'
                  AND PS.MATCHING_BASIS = 'QUANTITY'
                  AND REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$')
+                 -- 固定 101：会计期稳定，且与 focused/V2.9 主验证样本一致
+                 AND HOU.SHORT_CODE = '101'
                 AND RT.CURRENCY_CODE IS NOT NULL
                 AND ABS(NVL(RT.QUANTITY, 0)) >= 2
                 AND ABS(NVL(SRC.QUANTITY, 0)) > ABS(NVL(RT.QUANTITY, 0))
@@ -822,6 +824,7 @@ BEGIN
                    X_LINE_MSG         => L_LINE_MSG,
                    X_AP_CNT           => L_AP_CNT);
 
+      -- 导入成功后开放接口可能被清理；优先用正式 AP 行断言，接口行作为兜底。
       SELECT COUNT(CASE
                        WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
                         AND NVL(AIL.QUANTITY_INVOICED, 0) > 0
@@ -833,19 +836,19 @@ BEGIN
                         THEN AIL.QUANTITY_INVOICED
                      END), 0),
              COUNT(CASE
-                       WHEN AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+                       WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
                         AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
                        THEN 1
                    END),
              NVL(SUM(CASE
-                        WHEN AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+                        WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
                          AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
                         THEN AIL.QUANTITY_INVOICED
                      END), 0),
              NVL(SUM(NVL(AIL.QUANTITY_INVOICED, 0)), 0),
              COUNT(CASE
                        WHEN NVL(AIL.QUANTITY_INVOICED, 0) < 0
-                        AND AIL.RCV_TRANSACTION_ID <> L_RETURN_RT_ID
+                        AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
                        THEN 1
                    END)
         INTO L_PAIR_POS_RCV_CNT,
@@ -854,10 +857,51 @@ BEGIN
              L_PAIR_NEG_QTY,
              L_PAIR_NET_QTY,
              L_PAIR_NEG_RECV_CNT
-        FROM AP_INVOICE_LINES_INTERFACE AIL,
-             AP_INVOICES_INTERFACE AIH
-       WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
-         AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID);
+        FROM AP_INVOICE_LINES_ALL AIL,
+             AP_INVOICES_ALL AI
+       WHERE AI.INVOICE_ID = AIL.INVOICE_ID
+         AND AI.INVOICE_NUM = L_NUM
+         AND AI.SOURCE = 'CUX_EMS_INVOICE'
+         AND NVL(AIL.DISCARDED_FLAG, 'N') = 'N';
+
+      IF L_PAIR_POS_RCV_CNT = 0 AND L_PAIR_NEG_RTR_CNT = 0 THEN
+         SELECT COUNT(CASE
+                          WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+                           AND NVL(AIL.QUANTITY_INVOICED, 0) > 0
+                          THEN 1
+                      END),
+                NVL(SUM(CASE
+                           WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+                            AND NVL(AIL.QUANTITY_INVOICED, 0) > 0
+                           THEN AIL.QUANTITY_INVOICED
+                        END), 0),
+                COUNT(CASE
+                          WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+                           AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+                          THEN 1
+                      END),
+                NVL(SUM(CASE
+                           WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+                            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+                           THEN AIL.QUANTITY_INVOICED
+                        END), 0),
+                NVL(SUM(NVL(AIL.QUANTITY_INVOICED, 0)), 0),
+                COUNT(CASE
+                          WHEN NVL(AIL.QUANTITY_INVOICED, 0) < 0
+                           AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+                          THEN 1
+                      END)
+           INTO L_PAIR_POS_RCV_CNT,
+                L_PAIR_POS_QTY,
+                L_PAIR_NEG_RTR_CNT,
+                L_PAIR_NEG_QTY,
+                L_PAIR_NET_QTY,
+                L_PAIR_NEG_RECV_CNT
+           FROM AP_INVOICE_LINES_INTERFACE AIL,
+                AP_INVOICES_INTERFACE AIH
+          WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+            AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID);
+      END IF;
 
       SELECT COUNT(*)
         INTO L_PAIR_LINE_CNT
@@ -867,16 +911,20 @@ BEGIN
 
       ASSERT_TRUE(L_PAIR_POS_RCV_CNT > 0
                   AND L_PAIR_POS_QTY = L_SOURCE_RCV_QTY,
-                  'RTR_GROSS positive interface line binds source RECEIVE RT=' ||
+                  'RTR_GROSS positive line binds source RECEIVE RT=' ||
                   L_SOURCE_RCV_RT_ID || ' at gross quantity=' || L_SOURCE_RCV_QTY ||
                   ', actual=' || L_PAIR_POS_QTY);
-      -- V2.9：负向数量仍按退货量，但 AP 接口 RCV 落到源 RECEIVE，避免 Import 拒收 RETURN。
-      ASSERT_TRUE(L_PAIR_NEG_QTY = -1 * L_RETURN_QTY,
-                  'RTR_GROSS negative interface quantity=' || L_PAIR_NEG_QTY ||
+      -- V2.9：负向数量仍按退货量，但 AP 接口/正式行 RCV 落到源 RECEIVE，避免 Import 拒收 RETURN。
+      ASSERT_TRUE(L_PAIR_NEG_RTR_CNT > 0
+                  AND L_PAIR_NEG_QTY = -1 * L_RETURN_QTY,
+                  'RTR_GROSS negative line maps to source RECEIVE quantity=' || L_PAIR_NEG_QTY ||
                   ', expected=' || (-1 * L_RETURN_QTY));
       ASSERT_TRUE(L_PAIR_NET_QTY = L_SOURCE_RCV_QTY - L_RETURN_QTY,
-                  'RTR_GROSS interface net quantity=' || L_PAIR_NET_QTY ||
+                  'RTR_GROSS net quantity=' || L_PAIR_NET_QTY ||
                   ', expected=' || (L_SOURCE_RCV_QTY - L_RETURN_QTY));
+      ASSERT_TRUE(L_PAIR_NEG_RECV_CNT = 0,
+                  'RTR_GROSS has no negative line still bound to RETURN RT, cnt=' ||
+                  L_PAIR_NEG_RECV_CNT);
       ASSERT_TRUE(L_PAIR_LINE_CNT = 2,
                   'RTR_GROSS both HEC lines completed return pair matching, cnt=' ||
                   L_PAIR_LINE_CNT);
@@ -892,13 +940,29 @@ BEGIN
                 COUNT(CASE WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID THEN 1 END),
                 COUNT(CASE WHEN AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID THEN 1 END),
                 COUNT(CASE WHEN AIL.PO_DISTRIBUTION_ID IS NOT NULL THEN 1 END),
-                COUNT(CASE WHEN AIL.UNIT_OF_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
+                COUNT(CASE WHEN AIL.UNIT_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
            INTO L_NEG_CNT, L_NEG_SRC_CNT, L_NEG_RTR_IFACE_CNT, L_POD_CNT, L_UOM_CNT
-           FROM AP_INVOICE_LINES_INTERFACE AIL,
-                AP_INVOICES_INTERFACE AIH
-          WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
-            AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+           FROM AP_INVOICE_LINES_ALL AIL,
+                AP_INVOICES_ALL AI
+          WHERE AI.INVOICE_ID = AIL.INVOICE_ID
+            AND AI.INVOICE_NUM = L_NUM
+            AND AI.SOURCE = 'CUX_EMS_INVOICE'
+            AND NVL(AIL.DISCARDED_FLAG, 'N') = 'N'
             AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
+
+         IF L_NEG_CNT = 0 THEN
+            SELECT COUNT(*),
+                   COUNT(CASE WHEN AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID THEN 1 END),
+                   COUNT(CASE WHEN AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID THEN 1 END),
+                   COUNT(CASE WHEN AIL.PO_DISTRIBUTION_ID IS NOT NULL THEN 1 END),
+                   COUNT(CASE WHEN AIL.UNIT_OF_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
+              INTO L_NEG_CNT, L_NEG_SRC_CNT, L_NEG_RTR_IFACE_CNT, L_POD_CNT, L_UOM_CNT
+              FROM AP_INVOICE_LINES_INTERFACE AIL,
+                   AP_INVOICES_INTERFACE AIH
+             WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+               AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+               AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
+         END IF;
 
          ASSERT_TRUE(L_NEG_CNT > 0
                      AND L_NEG_SRC_CNT = L_NEG_CNT
@@ -926,32 +990,60 @@ BEGIN
 
       SELECT COUNT(*)
         INTO L_NEG_RTR_CNT
-        FROM AP_INVOICE_LINES_INTERFACE AIL,
-             AP_INVOICES_INTERFACE AIH
-       WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
-         AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+        FROM AP_INVOICE_LINES_ALL AIL,
+             AP_INVOICES_ALL AI
+       WHERE AI.INVOICE_ID = AIL.INVOICE_ID
+         AND AI.INVOICE_NUM = L_NUM
+         AND AI.SOURCE = 'CUX_EMS_INVOICE'
          AND AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
-         AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
+         AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+         AND NVL(AIL.DISCARDED_FLAG, 'N') = 'N';
+
+      IF L_NEG_RTR_CNT = 0 THEN
+         SELECT COUNT(*)
+           INTO L_NEG_RTR_CNT
+           FROM AP_INVOICE_LINES_INTERFACE AIL,
+                AP_INVOICES_INTERFACE AIH
+          WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+            AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+            AND AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
+      END IF;
 
       SELECT COUNT(*)
         INTO L_NEG_RECV_CNT
-        FROM AP_INVOICE_LINES_INTERFACE AIL,
-             AP_INVOICES_INTERFACE AIH,
+        FROM AP_INVOICE_LINES_ALL AIL,
+             AP_INVOICES_ALL AI,
              RCV_TRANSACTIONS RT
-       WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+       WHERE AI.INVOICE_ID = AIL.INVOICE_ID
          AND RT.TRANSACTION_ID = AIL.RCV_TRANSACTION_ID
-         AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+         AND AI.INVOICE_NUM = L_NUM
+         AND AI.SOURCE = 'CUX_EMS_INVOICE'
          AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
-         AND RT.TRANSACTION_TYPE = 'RETURN TO RECEIVING';
+         AND RT.TRANSACTION_TYPE = 'RETURN TO RECEIVING'
+         AND NVL(AIL.DISCARDED_FLAG, 'N') = 'N';
+
+      IF L_NEG_RECV_CNT = 0 AND L_NEG_RTR_CNT = 0 THEN
+         SELECT COUNT(*)
+           INTO L_NEG_RECV_CNT
+           FROM AP_INVOICE_LINES_INTERFACE AIL,
+                AP_INVOICES_INTERFACE AIH,
+                RCV_TRANSACTIONS RT
+          WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+            AND RT.TRANSACTION_ID = AIL.RCV_TRANSACTION_ID
+            AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+            AND RT.TRANSACTION_TYPE = 'RETURN TO RECEIVING';
+      END IF;
 
       ASSERT_TRUE(L_NEG_RTR_CNT > 0,
-                  'RTR_OK generated AP interface negative line bound to source RECEIVE RT=' ||
+                  'RTR_OK generated negative line bound to source RECEIVE RT=' ||
                   L_SOURCE_RCV_RT_ID ||
                   ', NEG_SRC_CNT=' || L_NEG_RTR_CNT ||
                   ', HEAD_STATUS=' || NVL(L_INT_STATUS, 'NULL') ||
                   ', HEAD_CODE=' || NVL(L_INT_CODE, 'NULL'));
       ASSERT_TRUE(L_NEG_RECV_CNT = 0,
-                  'RTR_OK negative interface line does not bind RETURN TO RECEIVING RT, cnt=' || L_NEG_RECV_CNT);
+                  'RTR_OK negative line does not bind RETURN TO RECEIVING RT, cnt=' || L_NEG_RECV_CNT);
       ASSERT_TRUE(NVL(L_LINE_STATUS, '#') = 'COMPLETE' AND NVL(L_INT_CODE, '#') NOT IN ('1045', '1046', '1047'),
                   'RTR_OK line completed return RT matching; downstream AP import code=' ||
                   NVL(L_INT_CODE, 'NULL'));
@@ -961,14 +1053,28 @@ BEGIN
          L_UOM_CNT NUMBER;
       BEGIN
          SELECT COUNT(CASE WHEN AIL.PO_DISTRIBUTION_ID IS NOT NULL THEN 1 END),
-                COUNT(CASE WHEN AIL.UNIT_OF_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
+                COUNT(CASE WHEN AIL.UNIT_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
            INTO L_POD_CNT, L_UOM_CNT
-           FROM AP_INVOICE_LINES_INTERFACE AIL,
-                AP_INVOICES_INTERFACE AIH
-          WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
-            AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+           FROM AP_INVOICE_LINES_ALL AIL,
+                AP_INVOICES_ALL AI
+          WHERE AI.INVOICE_ID = AIL.INVOICE_ID
+            AND AI.INVOICE_NUM = L_NUM
+            AND AI.SOURCE = 'CUX_EMS_INVOICE'
             AND AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
-            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
+            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+            AND NVL(AIL.DISCARDED_FLAG, 'N') = 'N';
+
+         IF L_POD_CNT = 0 AND L_UOM_CNT = 0 THEN
+            SELECT COUNT(CASE WHEN AIL.PO_DISTRIBUTION_ID IS NOT NULL THEN 1 END),
+                   COUNT(CASE WHEN AIL.UNIT_OF_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
+              INTO L_POD_CNT, L_UOM_CNT
+              FROM AP_INVOICE_LINES_INTERFACE AIL,
+                   AP_INVOICES_INTERFACE AIH
+             WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+               AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+               AND AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_RT_ID
+               AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
+         END IF;
 
          ASSERT_TRUE(L_POD_CNT = L_NEG_RTR_CNT AND L_UOM_CNT = L_NEG_RTR_CNT,
                      'RTR_OK negative source-RECEIVE lines have POD/UOM, neg=' || L_NEG_RTR_CNT ||
