@@ -30,6 +30,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.3     2026-07-27  echizen_hua      候选接收事务为0时增加只读诊断，行消息给出具体不匹配维度
    *     V2.4     2026-07-27  echizen_hua      负数预检改全量收集：所有失败组检完并逐行回写原因，预检候选为0也接入诊断
    *     V2.5     2026-07-29  echizen_hua      负数冲减允许业务确认已关闭 PO/发运行，正向匹配仍排除关闭状态
+   *     V2.6     2026-07-30  echizen_hua      负数行优先绑定 RETURN TO RECEIVING；存在退货但数量不足时报错，不 fallback 旧冲减逻辑
    *===============================================================*/
 
 /*===============================================================
@@ -107,6 +108,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       MATCHING_BASIS        VARCHAR2(30),
       RT_AMOUNT             NUMBER,
       RT_AMOUNT_BILLED      NUMBER,
+      TRANSACTION_TYPE      VARCHAR2(30),
+      PARENT_TRANSACTION_ID NUMBER,
+      TRANSACTION_DATE      DATE,
+      QUANTITY              NUMBER,
       RECEIPT_NUMBER        VARCHAR2(30),
       SHIP_TO_LOCATION_ID   NUMBER,
       INVENTORY_ITEM_ID     NUMBER,
@@ -483,6 +488,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 RT.AMOUNT_BILLED          RT_AMOUNT_BILLED,
                 PS.RECEIPT_REQUIRED_FLAG,
                 PS.MATCHING_BASIS,
+                RT.TRANSACTION_TYPE,
+                RT.PARENT_TRANSACTION_ID,
+                RT.TRANSACTION_DATE,
+                ABS(NVL(RT.QUANTITY, 0))  QUANTITY,
                 SH.RECEIPT_NUM            RECEIPT_NUMBER,
                 PS.SHIP_TO_LOCATION_ID,
                 -- 1.1 回写 AP 接口的物料 ID：始终取 PO 行 ITEM_ID。
@@ -558,6 +567,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          X_RECEIPT_LINES(L_IDX).MATCHING_BASIS        := R.MATCHING_BASIS;
          X_RECEIPT_LINES(L_IDX).RT_AMOUNT             := R.RT_AMOUNT;
          X_RECEIPT_LINES(L_IDX).RT_AMOUNT_BILLED      := R.RT_AMOUNT_BILLED;
+         X_RECEIPT_LINES(L_IDX).TRANSACTION_TYPE      := R.TRANSACTION_TYPE;
+         X_RECEIPT_LINES(L_IDX).PARENT_TRANSACTION_ID := R.PARENT_TRANSACTION_ID;
+         X_RECEIPT_LINES(L_IDX).TRANSACTION_DATE      := R.TRANSACTION_DATE;
+         X_RECEIPT_LINES(L_IDX).QUANTITY              := R.QUANTITY;
          X_RECEIPT_LINES(L_IDX).RECEIPT_NUMBER        := R.RECEIPT_NUMBER;
          X_RECEIPT_LINES(L_IDX).SHIP_TO_LOCATION_ID   := R.SHIP_TO_LOCATION_ID;
          X_RECEIPT_LINES(L_IDX).INVENTORY_ITEM_ID     := R.INVENTORY_ITEM_ID;
@@ -591,6 +604,153 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             P_MODULE => 'GET_PO_RECEIPT_LINES',
             P_PACKAGE_NAME => G_PKG_NAME);
    END GET_PO_RECEIPT_LINES;
+
+   /*===============================================================
+     Program Name:   GET_PO_RETURN_LINES
+     Author      :   echizen_hua
+     Created     :   2026-07-30
+     Purpose     :   查询负数 PO 行绑定的 RETURN TO RECEIVING 退货候选事务
+     Parameters  :
+                  in     P_PO_NUMBER            -- 采购单号
+                  in     P_ITEM_CODE            -- 物料编码
+                  in     P_VENDOR_ID            -- 供应商ID
+                  in     P_VENDOR_SITE_ID       -- 供应商地点ID
+                  in     P_ORG_ID               -- 采购组织ID
+                  in     P_CURRENCY_CODE        -- 币种
+                  in     P_RECEIVE_START_DATE   -- 接收日期起
+                  in     P_RECEIVE_END_DATE     -- 接收日期止
+                  out    X_RECEIPT_LINES        -- 退货候选集合
+                  out    X_RETURN_STATUS        -- 返回状态
+                  out    X_RETURN_MSG           -- 返回消息
+     Return      :   无
+     Description :   负数 PO 行若存在 RETURN TO RECEIVING 候选，
+                     必须直接绑定退货 RT 写入 AP 接口行；
+                     无候选时才允许 fallback 到旧的已开票 RECEIVE 冲减逻辑。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-30   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE GET_PO_RETURN_LINES(P_PO_NUMBER          IN  VARCHAR2,
+                                 P_ITEM_CODE          IN  VARCHAR2,
+                                 P_VENDOR_ID          IN  NUMBER,
+                                 P_VENDOR_SITE_ID     IN  NUMBER,
+                                 P_ORG_ID             IN  NUMBER,
+                                 P_CURRENCY_CODE      IN  VARCHAR2,
+                                 P_RECEIVE_START_DATE IN  DATE,
+                                 P_RECEIVE_END_DATE   IN  DATE,
+                                 X_RECEIPT_LINES      OUT T_RECEIPT_LINE_TBL,
+                                 X_RETURN_STATUS      OUT VARCHAR2,
+                                 X_RETURN_MSG         OUT VARCHAR2) IS
+      L_IDX PLS_INTEGER := 0;
+   BEGIN
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MSG    := NULL;
+      X_RECEIPT_LINES.DELETE;
+
+      -- 1. 退货候选查询：只取 RETURN TO RECEIVING，避免与 RETURN TO VENDOR 双计同链路退货。
+      FOR R IN (
+         SELECT RT.TRANSACTION_ID         RCV_TRANSACTION_ID,
+                RT.PO_HEADER_ID,
+                RT.PO_LINE_ID,
+                RT.PO_LINE_LOCATION_ID,
+                RT.PO_RELEASE_ID,
+                RT.AMOUNT                 RT_AMOUNT,
+                RT.AMOUNT_BILLED          RT_AMOUNT_BILLED,
+                PS.RECEIPT_REQUIRED_FLAG,
+                PS.MATCHING_BASIS,
+                RT.TRANSACTION_TYPE,
+                RT.PARENT_TRANSACTION_ID,
+                RT.TRANSACTION_DATE,
+                ABS(NVL(RT.QUANTITY, 0))  QUANTITY,
+                SH.RECEIPT_NUM            RECEIPT_NUMBER,
+                PS.SHIP_TO_LOCATION_ID,
+                PL.ITEM_ID                INVENTORY_ITEM_ID,
+                PL.ITEM_DESCRIPTION,
+                NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE
+           FROM RCV_TRANSACTIONS             RT,
+                RCV_SHIPMENT_HEADERS         SH,
+                PO_HEADERS_ALL               PH,
+                PO.PO_LINES_ALL              PL,
+                PO_LINE_LOCATIONS_ALL        PS,
+                MTL_SYSTEM_ITEMS_B           MSI,
+                MTL_PARAMETERS               MP
+          WHERE RT.SHIPMENT_HEADER_ID    = SH.SHIPMENT_HEADER_ID
+            AND RT.PO_HEADER_ID          = PH.PO_HEADER_ID
+            AND RT.PO_LINE_ID            = PL.PO_LINE_ID
+            AND RT.PO_LINE_LOCATION_ID   = PS.LINE_LOCATION_ID
+            AND MSI.INVENTORY_ITEM_ID    =
+                CASE
+                   WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
+                      NVL(PL.ITEM_ID,
+                          CASE
+                             WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
+                                TO_NUMBER(TRIM(PL.ATTRIBUTE7))
+                             ELSE
+                                NULL
+                          END)
+                   ELSE
+                      PL.ITEM_ID
+                END
+            AND PS.SHIP_TO_ORGANIZATION_ID = MP.ORGANIZATION_ID
+            AND MSI.ORGANIZATION_ID      = MP.MASTER_ORGANIZATION_ID
+            AND RT.TRANSACTION_TYPE      = 'RETURN TO RECEIVING'
+            AND SH.RECEIPT_SOURCE_CODE   = 'VENDOR'
+            AND PH.TYPE_LOOKUP_CODE      = 'STANDARD'
+            AND PS.APPROVED_FLAG         = 'Y'
+            AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
+            AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
+            AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
+            AND RT.VENDOR_ID             = P_VENDOR_ID
+            AND RT.VENDOR_SITE_ID        = P_VENDOR_SITE_ID
+            AND PH.ORG_ID                = P_ORG_ID
+            AND TRUNC(RT.TRANSACTION_DATE)
+                    BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
+          ORDER BY RT.TRANSACTION_DATE, RT.TRANSACTION_ID, RT.ROWID)
+      LOOP
+         -- 2. 缓存退货事务完整信息，供负数预检/实处理直接绑定退货 RT。
+         L_IDX := L_IDX + 1;
+         X_RECEIPT_LINES(L_IDX).RCV_TRANSACTION_ID    := R.RCV_TRANSACTION_ID;
+         X_RECEIPT_LINES(L_IDX).PO_HEADER_ID          := R.PO_HEADER_ID;
+         X_RECEIPT_LINES(L_IDX).PO_LINE_ID            := R.PO_LINE_ID;
+         X_RECEIPT_LINES(L_IDX).PO_LINE_LOCATION_ID   := R.PO_LINE_LOCATION_ID;
+         X_RECEIPT_LINES(L_IDX).PO_RELEASE_ID         := R.PO_RELEASE_ID;
+         X_RECEIPT_LINES(L_IDX).RECEIPT_REQUIRED_FLAG := R.RECEIPT_REQUIRED_FLAG;
+         X_RECEIPT_LINES(L_IDX).MATCHING_BASIS        := R.MATCHING_BASIS;
+         X_RECEIPT_LINES(L_IDX).RT_AMOUNT             := R.RT_AMOUNT;
+         X_RECEIPT_LINES(L_IDX).RT_AMOUNT_BILLED      := R.RT_AMOUNT_BILLED;
+         X_RECEIPT_LINES(L_IDX).TRANSACTION_TYPE      := R.TRANSACTION_TYPE;
+         X_RECEIPT_LINES(L_IDX).PARENT_TRANSACTION_ID := R.PARENT_TRANSACTION_ID;
+         X_RECEIPT_LINES(L_IDX).TRANSACTION_DATE      := R.TRANSACTION_DATE;
+         X_RECEIPT_LINES(L_IDX).QUANTITY              := R.QUANTITY;
+         X_RECEIPT_LINES(L_IDX).RECEIPT_NUMBER        := R.RECEIPT_NUMBER;
+         X_RECEIPT_LINES(L_IDX).SHIP_TO_LOCATION_ID   := R.SHIP_TO_LOCATION_ID;
+         X_RECEIPT_LINES(L_IDX).INVENTORY_ITEM_ID     := R.INVENTORY_ITEM_ID;
+         X_RECEIPT_LINES(L_IDX).ITEM_DESCRIPTION      := R.ITEM_DESCRIPTION;
+         X_RECEIPT_LINES(L_IDX).UNIT_PRICE            := R.UNIT_PRICE;
+      END LOOP;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+         P_MSG => 'GET_PO_RETURN_LINES 命中退货候选事务数=' || L_IDX ||
+                  '，PO_NUMBER=' || P_PO_NUMBER ||
+                  '，ITEM_CODE=' || P_ITEM_CODE ||
+                  '，VENDOR_ID=' || P_VENDOR_ID ||
+                  '，VENDOR_SITE_ID=' || P_VENDOR_SITE_ID ||
+                  '，ORG_ID=' || P_ORG_ID ||
+                  '，CURRENCY=' || P_CURRENCY_CODE ||
+                  '，DATE=' || TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') ||
+                  '~' || TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD'),
+         P_MODULE => 'GET_PO_RETURN_LINES',
+         P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MSG    := SUBSTRB('查询 PO 退货事务异常：' || SQLERRM, 1, 2000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => X_RETURN_MSG,
+            P_MODULE => 'GET_PO_RETURN_LINES',
+            P_PACKAGE_NAME => G_PKG_NAME);
+   END GET_PO_RETURN_LINES;
 
    /*===============================================================
      Program Name:   SAVE_NEG_PRECHECK_LINE_ERROR
@@ -702,6 +862,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      V2.2      2026-07-25   echizen_hua       POS_AVAIL/ERP_BILLED_SUM 扣减 CUX 同向预占，修复预检口径漏扣
      V2.4      2026-07-27   echizen_hua       全量收集所有失败组并逐行回写；候选为空接入只读诊断
      V2.5      2026-07-29   echizen_hua       负数冲减候选放开关闭状态；正向 POS_EFFECTIVE 仍用原关闭过滤
+     V2.6      2026-07-30   echizen_hua       RETURN TO RECEIVING 存在时只按退货事务数量预检，不 fallback 旧冲减逻辑
    ===============================================================*/
    PROCEDURE PRECHECK_NEGATIVE_PO_MATCH(P_INVOICE_INTERFACE_ID IN  NUMBER,
                                         P_ORG_ID               IN  NUMBER,
@@ -716,10 +877,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                         X_ERROR_CODE           OUT VARCHAR2) IS
       L_RECEIPT_LINES   T_RECEIPT_LINE_TBL;
       L_POS_RECEIPT_LINES T_RECEIPT_LINE_TBL;
+      L_RETURN_LINES    T_RECEIPT_LINE_TBL;
       L_GET_STATUS      VARCHAR2(1);
       L_GET_MSG         VARCHAR2(2000);
       L_POS_GET_STATUS  VARCHAR2(1);
       L_POS_GET_MSG     VARCHAR2(2000);
+      L_RETURN_GET_STATUS VARCHAR2(1);
+      L_RETURN_GET_MSG    VARCHAR2(2000);
       L_QTY_INVOICED    NUMBER;
       L_BILLED_QTY      NUMBER;
       L_BILLED_SUM      NUMBER;
@@ -727,9 +891,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_POS_DECLARED    NUMBER;
       L_NEG_DECLARED    NUMBER;
       L_POS_EFFECTIVE   NUMBER;
+      L_RETURN_AVAIL_SUM NUMBER;
       L_HAS_QTY_BASIS   BOOLEAN;
       L_HAS_AMT_BASIS   BOOLEAN;
       L_HAS_UNLIMITED_POS BOOLEAN;
+      L_HAS_RETURN_TXN  BOOLEAN;
       L_GROUP_COUNT     NUMBER := 0;
       L_NEG_LINE_COUNT  NUMBER := 0;
       -- V2.2 2026-07-25：预检扣减 CUX 同向预占用局部变量
@@ -737,6 +903,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_OCC_NEG_QTY     NUMBER;   -- 本 RT 上 CUX 负向已占用数量（占可冲减）
       L_POS_AVAIL_NET   NUMBER;   -- 扣预占后的净可开票数量
       L_BILLED_NET      NUMBER;   -- 扣预占后的净可冲减已开票数量
+      L_RETURN_QTY_NET  NUMBER;   -- 扣负预占后的净退货数量
       -- V2.4 2026-07-27：全量收集失败组，不再首错即返回
       L_FAIL_GROUP_CNT  NUMBER := 0;         -- 累计失败组数
       L_FAIL_LINE_CNT   NUMBER := 0;         -- 累计失败负行数
@@ -891,9 +1058,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          L_NEG_DECLARED   := NVL(R_GRP.NEG_DECLARED, 0);
          L_BILLED_SUM     := 0;
          L_POS_AVAIL_SUM  := 0;
+         L_RETURN_AVAIL_SUM := 0;
          L_HAS_QTY_BASIS  := FALSE;
          L_HAS_AMT_BASIS  := FALSE;
          L_HAS_UNLIMITED_POS := NVL(R_GRP.UNLIMITED_POS_CNT, 0) > 0;
+         L_HAS_RETURN_TXN := FALSE;
          -- V2.4：每组独立判定，本组结论存 L_GRP_MSG，非空即为本组失败
          L_GRP_MSG        := NULL;
          L_DIAG_MSG       := NULL;
@@ -908,32 +1077,64 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
             P_PACKAGE_NAME => G_PKG_NAME);
 
-         -- 2.1 负数冲减候选接收事务。
-         --     V2.5：业务确认 PO/发运行关闭是正常状态时，负数行可冲减历史已开票数量；
-         --     因此本查询放开关闭状态，只用于 ERP_BILLED_SUM 与负向实处理候选。
-         GET_PO_RECEIPT_LINES(P_PO_NUMBER          => R_GRP.PO_NUMBER,
-                              P_ITEM_CODE          => R_GRP.ITEM_CODE,
-                              P_VENDOR_ID          => P_VENDOR_ID,
-                              P_VENDOR_SITE_ID     => P_VENDOR_SITE_ID,
-                              P_ORG_ID             => P_ORG_ID,
-                              P_CURRENCY_CODE      => P_CURRENCY_CODE,
-                              P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
-                              P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
-                              P_ALLOW_CLOSED_FOR_NEG => 'Y',
-                              X_RECEIPT_LINES      => L_RECEIPT_LINES,
-                              X_RETURN_STATUS      => L_GET_STATUS,
-                              X_RETURN_MSG         => L_GET_MSG);
+         -- 2.1 先查 RETURN TO RECEIVING 退货候选。
+         --     若存在候选，负数预检必须只按退货事务数量判定，禁止 fallback 到旧冲减逻辑。
+         GET_PO_RETURN_LINES(P_PO_NUMBER          => R_GRP.PO_NUMBER,
+                             P_ITEM_CODE          => R_GRP.ITEM_CODE,
+                             P_VENDOR_ID          => P_VENDOR_ID,
+                             P_VENDOR_SITE_ID     => P_VENDOR_SITE_ID,
+                             P_ORG_ID             => P_ORG_ID,
+                             P_CURRENCY_CODE      => P_CURRENCY_CODE,
+                             P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
+                             P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
+                             X_RECEIPT_LINES      => L_RETURN_LINES,
+                             X_RETURN_STATUS      => L_RETURN_GET_STATUS,
+                             X_RETURN_MSG         => L_RETURN_GET_MSG);
 
-         IF L_GET_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+         IF L_RETURN_GET_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
             RECORD_GROUP_FAIL(
-               P_MSG          => SUBSTRB('负数 PO 匹配预检失败：查询接收事务异常，行号=' ||
-                                         R_GRP.FAIL_LINE_NUMBER || '，' || L_GET_MSG, 1, 1000),
+               P_MSG          => SUBSTRB('负数 PO 匹配预检失败：查询退货事务异常，行号=' ||
+                                         R_GRP.FAIL_LINE_NUMBER || '，' || L_RETURN_GET_MSG, 1, 1000),
                P_ERROR_CODE   => '1045',
                P_FAIL_LINE_ID => R_GRP.FAIL_LINE_ID,
                P_PO_NUMBER    => R_GRP.PO_NUMBER,
                P_ITEM_CODE    => R_GRP.ITEM_CODE,
                P_NEG_LINE_CNT => R_GRP.NEG_LINE_CNT);
             CONTINUE;
+         END IF;
+
+         L_HAS_RETURN_TXN := L_RETURN_LINES.COUNT > 0;
+
+         IF L_HAS_RETURN_TXN THEN
+            L_RECEIPT_LINES := L_RETURN_LINES;
+         ELSE
+            -- 2.1.1 无退货候选时，保留旧的已开票 RECEIVE 冲减预检逻辑。
+            --       V2.5：业务确认 PO/发运行关闭是正常状态时，负数行可冲减历史已开票数量；
+            --       因此本查询放开关闭状态，只用于 ERP_BILLED_SUM 与负向 fallback 候选。
+            GET_PO_RECEIPT_LINES(P_PO_NUMBER          => R_GRP.PO_NUMBER,
+                                 P_ITEM_CODE          => R_GRP.ITEM_CODE,
+                                 P_VENDOR_ID          => P_VENDOR_ID,
+                                 P_VENDOR_SITE_ID     => P_VENDOR_SITE_ID,
+                                 P_ORG_ID             => P_ORG_ID,
+                                 P_CURRENCY_CODE      => P_CURRENCY_CODE,
+                                 P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
+                                 P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
+                                 P_ALLOW_CLOSED_FOR_NEG => 'Y',
+                                 X_RECEIPT_LINES      => L_RECEIPT_LINES,
+                                 X_RETURN_STATUS      => L_GET_STATUS,
+                                 X_RETURN_MSG         => L_GET_MSG);
+
+            IF L_GET_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               RECORD_GROUP_FAIL(
+                  P_MSG          => SUBSTRB('负数 PO 匹配预检失败：查询接收事务异常，行号=' ||
+                                            R_GRP.FAIL_LINE_NUMBER || '，' || L_GET_MSG, 1, 1000),
+                  P_ERROR_CODE   => '1045',
+                  P_FAIL_LINE_ID => R_GRP.FAIL_LINE_ID,
+                  P_PO_NUMBER    => R_GRP.PO_NUMBER,
+                  P_ITEM_CODE    => R_GRP.ITEM_CODE,
+                  P_NEG_LINE_CNT => R_GRP.NEG_LINE_CNT);
+               CONTINUE;
+            END IF;
          END IF;
 
          -- 2.1.1 正向可开票候选仍使用原关闭状态过滤。
@@ -992,6 +1193,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                          '~' ||
                                          TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
                                          CASE
+                                            WHEN L_HAS_RETURN_TXN THEN
+                                             '。检测到 RETURN TO RECEIVING 候选但集合为空，请检查退货事务链路。'
+                                            ELSE
+                                             NULL
+                                         END ||
+                                         CASE
                                             WHEN L_DIAG_MSG IS NOT NULL THEN '。' || L_DIAG_MSG
                                             ELSE NULL
                                          END, 1, 1000),
@@ -1003,49 +1210,69 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             CONTINUE;
          END IF;
 
-         -- 2.2 汇总 QUANTITY 基可开票/已开票；识别 AMOUNT 基
-         --     V2.2 2026-07-25：可开票与已开票均按 RT 扣减 CUX 同向有效预占，
-         --     与 RESERVE_PO_RCV_MATCH_QTY 口径一致。否则 AP 导入异步期间
-         --     标准 BILLED 尚未更新、CUX 预占已占位，会出现预检过、实处理 1047。
-         --     V2.5：负向 BILLED_SUM 使用放开关闭状态后的候选；正向 POS_AVAIL 另用严格候选计算。
-         FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
-            IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
-               L_HAS_AMT_BASIS := TRUE;
-            ELSE
-               L_HAS_QTY_BASIS := TRUE;
-               GET_RCV_INVOICE_QTY(P_ORG_ID                => P_ORG_ID,
-                                   P_RCV_TRANSACTION_ID    => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
-                                   P_RECEIPT_REQUIRED_FLAG => L_RECEIPT_LINES(I).RECEIPT_REQUIRED_FLAG,
-                                   X_QTY_INVOICED          => L_QTY_INVOICED,
-                                   X_BILLED_TXN_QTY        => L_BILLED_QTY);
+         -- 2.2 负数预检分两条路径：
+         --     2.2.1 有 RETURN TO RECEIVING 候选：只按退货事务数量预检，禁止 fallback。
+         --     2.2.2 无退货候选：保留原已开票 RECEIVE 冲减口径。
+         IF L_HAS_RETURN_TXN THEN
+            FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
+               IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
+                  L_HAS_AMT_BASIS := TRUE;
+               ELSE
+                  L_HAS_QTY_BASIS := TRUE;
+                  L_OCC_NEG_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                                      P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                      P_DIRECTION_FLAG     => 'N');
+                  L_RETURN_QTY_NET := GREATEST(NVL(L_RECEIPT_LINES(I).QUANTITY, 0) - L_OCC_NEG_QTY, 0);
+                  L_RETURN_AVAIL_SUM := L_RETURN_AVAIL_SUM + L_RETURN_QTY_NET;
 
-               -- 2.2.1 取本 RT 上 CUX 已占用的正向（占可开票）与负向（占可冲减）数量
-               L_OCC_POS_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
-                                   P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
-                                   P_DIRECTION_FLAG     => 'P');
-               L_OCC_NEG_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
-                                   P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
-                                   P_DIRECTION_FLAG     => 'N');
-
-               -- 2.2.2 负向可用 = 标准已开票 - 已占用负预占，不足记 0
-               L_BILLED_NET    := GREATEST(NVL(L_BILLED_QTY, 0) - L_OCC_NEG_QTY, 0);
-
-               L_BILLED_SUM    := L_BILLED_SUM + L_BILLED_NET;
-
-               -- 2.2.3 存在预占扣减时记录明细，便于对账预检与实处理差异
-               IF L_OCC_POS_QTY > 0 OR L_OCC_NEG_QTY > 0 THEN
-                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                     P_MSG => '负数 PO 预检扣减 CUX 预占，RT_ID=' ||
-                              L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                              '，正预占=' || L_OCC_POS_QTY ||
-                              '，标准已开票=' || NVL(L_BILLED_QTY, 0) ||
-                              '，负预占=' || L_OCC_NEG_QTY ||
-                              '，净可冲减=' || L_BILLED_NET,
-                     P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
-                     P_PACKAGE_NAME => G_PKG_NAME);
+                  IF L_OCC_NEG_QTY > 0 THEN
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => '负数 PO 预检扣减退货 CUX 预占，RT_ID=' ||
+                                 L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，TRANSACTION_TYPE=' || L_RECEIPT_LINES(I).TRANSACTION_TYPE ||
+                                 '，退货数量=' || NVL(L_RECEIPT_LINES(I).QUANTITY, 0) ||
+                                 '，负预占=' || L_OCC_NEG_QTY ||
+                                 '，净退货可用量=' || L_RETURN_QTY_NET,
+                        P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
+                        P_PACKAGE_NAME => G_PKG_NAME);
+                  END IF;
                END IF;
-            END IF;
-         END LOOP;
+            END LOOP;
+         ELSE
+            FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
+               IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
+                  L_HAS_AMT_BASIS := TRUE;
+               ELSE
+                  L_HAS_QTY_BASIS := TRUE;
+                  GET_RCV_INVOICE_QTY(P_ORG_ID                => P_ORG_ID,
+                                      P_RCV_TRANSACTION_ID    => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                      P_RECEIPT_REQUIRED_FLAG => L_RECEIPT_LINES(I).RECEIPT_REQUIRED_FLAG,
+                                      X_QTY_INVOICED          => L_QTY_INVOICED,
+                                      X_BILLED_TXN_QTY        => L_BILLED_QTY);
+
+                  L_OCC_POS_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                                      P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                      P_DIRECTION_FLAG     => 'P');
+                  L_OCC_NEG_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                                      P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                      P_DIRECTION_FLAG     => 'N');
+                  L_BILLED_NET  := GREATEST(NVL(L_BILLED_QTY, 0) - L_OCC_NEG_QTY, 0);
+                  L_BILLED_SUM  := L_BILLED_SUM + L_BILLED_NET;
+
+                  IF L_OCC_POS_QTY > 0 OR L_OCC_NEG_QTY > 0 THEN
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => '负数 PO 预检扣减 CUX 预占，RT_ID=' ||
+                                 L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，正预占=' || L_OCC_POS_QTY ||
+                                 '，标准已开票=' || NVL(L_BILLED_QTY, 0) ||
+                                 '，负预占=' || L_OCC_NEG_QTY ||
+                                 '，净可冲减=' || L_BILLED_NET,
+                        P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
+                        P_PACKAGE_NAME => G_PKG_NAME);
+                  END IF;
+               END IF;
+            END LOOP;
+         END IF;
 
          -- 2.2.4 正向可开票数量仅从严格候选中取，保持正向路径不匹配已关闭 PO/发运行。
          IF L_POS_RECEIPT_LINES.COUNT > 0 THEN
@@ -1114,47 +1341,79 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             CONTINUE;
          END IF;
 
-         -- 2.4 同票闭环：POS_EFFECTIVE 用截断后可开量；
-         --     MATCH 为空的同组正行=全量可开意图，POS_EFF 直接取 POS_AVAIL。
-         IF L_HAS_UNLIMITED_POS THEN
-            L_POS_EFFECTIVE := NVL(L_POS_AVAIL_SUM, 0);
+         -- 2.4 同票闭环：
+         --     2.4.1 检测到 RETURN TO RECEIVING 时，只按退货事务数量预检，禁止 fallback。
+         --     2.4.2 未检测到退货事务时，保留 POS_EFFECTIVE + ERP_BILLED 的旧冲减逻辑。
+         IF L_HAS_RETURN_TXN THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '负数 PO 退货预检数量，PO_NUMBER=' || R_GRP.PO_NUMBER ||
+                        '，ITEM_CODE=' || R_GRP.ITEM_CODE ||
+                        '，退货候选数=' || L_RECEIPT_LINES.COUNT ||
+                        '，RETURN_AVAIL_SUM=' || L_RETURN_AVAIL_SUM ||
+                        '，NEG_DECLARED=' || L_NEG_DECLARED,
+               P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
+               P_PACKAGE_NAME => G_PKG_NAME);
+
+            IF L_NEG_DECLARED > NVL(L_RETURN_AVAIL_SUM, 0) THEN
+               RECORD_GROUP_FAIL(
+                  P_MSG          => SUBSTRB('负数 PO 匹配预检失败：RETURN TO RECEIVING 退货数量不足，行号=' ||
+                                            R_GRP.FAIL_LINE_NUMBER ||
+                                            '，PO_NUMBER=' || R_GRP.PO_NUMBER ||
+                                            '，ITEM_CODE=' || R_GRP.ITEM_CODE ||
+                                            '，NEG_DECLARED=' || L_NEG_DECLARED ||
+                                            '，RETURN_AVAIL_SUM=' || NVL(L_RETURN_AVAIL_SUM, 0) ||
+                                            '。检测到 RETURN TO RECEIVING 候选时，负数行必须直接绑定退货 RT；' ||
+                                            '数量不足时报错，不允许 fallback 到旧冲减逻辑。',
+                                            1,
+                                            1000),
+                  P_ERROR_CODE   => '1045',
+                  P_FAIL_LINE_ID => R_GRP.FAIL_LINE_ID,
+                  P_PO_NUMBER    => R_GRP.PO_NUMBER,
+                  P_ITEM_CODE    => R_GRP.ITEM_CODE,
+                  P_NEG_LINE_CNT => R_GRP.NEG_LINE_CNT);
+               CONTINUE;
+            END IF;
          ELSE
-            L_POS_EFFECTIVE := LEAST(L_POS_DECLARED, NVL(L_POS_AVAIL_SUM, 0));
-         END IF;
+            IF L_HAS_UNLIMITED_POS THEN
+               L_POS_EFFECTIVE := NVL(L_POS_AVAIL_SUM, 0);
+            ELSE
+               L_POS_EFFECTIVE := LEAST(L_POS_DECLARED, NVL(L_POS_AVAIL_SUM, 0));
+            END IF;
 
-         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-            P_MSG => '负数 PO 合并预检数量，PO_NUMBER=' || R_GRP.PO_NUMBER ||
-                     '，ITEM_CODE=' || R_GRP.ITEM_CODE ||
-                     '，候选事务数=' || L_RECEIPT_LINES.COUNT ||
-                     '，POS_DECLARED=' || L_POS_DECLARED ||
-                     '，POS_AVAIL=' || L_POS_AVAIL_SUM ||
-                     '，UNLIMITED_POS=' || CASE WHEN L_HAS_UNLIMITED_POS THEN 'Y' ELSE 'N' END ||
-                     '，POS_EFFECTIVE=' || L_POS_EFFECTIVE ||
-                     '，ERP_BILLED_SUM=' || L_BILLED_SUM ||
-                     '，NEG_DECLARED=' || L_NEG_DECLARED,
-            P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
-            P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '负数 PO 合并预检数量，PO_NUMBER=' || R_GRP.PO_NUMBER ||
+                        '，ITEM_CODE=' || R_GRP.ITEM_CODE ||
+                        '，候选事务数=' || L_RECEIPT_LINES.COUNT ||
+                        '，POS_DECLARED=' || L_POS_DECLARED ||
+                        '，POS_AVAIL=' || L_POS_AVAIL_SUM ||
+                        '，UNLIMITED_POS=' || CASE WHEN L_HAS_UNLIMITED_POS THEN 'Y' ELSE 'N' END ||
+                        '，POS_EFFECTIVE=' || L_POS_EFFECTIVE ||
+                        '，ERP_BILLED_SUM=' || L_BILLED_SUM ||
+                        '，NEG_DECLARED=' || L_NEG_DECLARED,
+               P_MODULE => 'PRECHECK_NEGATIVE_PO_MATCH',
+               P_PACKAGE_NAME => G_PKG_NAME);
 
-         IF L_NEG_DECLARED > (L_POS_EFFECTIVE + NVL(L_BILLED_SUM, 0)) THEN
-            RECORD_GROUP_FAIL(
-               P_MSG          => SUBSTRB('负数 PO 匹配预检失败：负向无法完整冲减，行号=' ||
-                                         R_GRP.FAIL_LINE_NUMBER ||
-                                         '，PO_NUMBER=' || R_GRP.PO_NUMBER ||
-                                         '，ITEM_CODE=' || R_GRP.ITEM_CODE ||
-                                         '，NEG_DECLARED=' || L_NEG_DECLARED ||
-                                         '，POS_DECLARED=' || L_POS_DECLARED ||
-                                         '，POS_EFFECTIVE=' || L_POS_EFFECTIVE ||
-                                         '，ERP_BILLED_SUM=' || NVL(L_BILLED_SUM, 0) ||
-                                         '，可用合计(POS_EFF+BILLED)=' ||
-                                         (L_POS_EFFECTIVE + NVL(L_BILLED_SUM, 0)) ||
-                                         '。负向必须完整冲减；同票正行可按可开票截断计入 POS_EFFECTIVE；' ||
-                                         '可用量已扣除其它单据在途预占。', 1, 1000),
-               P_ERROR_CODE   => '1045',
-               P_FAIL_LINE_ID => R_GRP.FAIL_LINE_ID,
-               P_PO_NUMBER    => R_GRP.PO_NUMBER,
-               P_ITEM_CODE    => R_GRP.ITEM_CODE,
-               P_NEG_LINE_CNT => R_GRP.NEG_LINE_CNT);
-            CONTINUE;
+            IF L_NEG_DECLARED > (L_POS_EFFECTIVE + NVL(L_BILLED_SUM, 0)) THEN
+               RECORD_GROUP_FAIL(
+                  P_MSG          => SUBSTRB('负数 PO 匹配预检失败：负向无法完整冲减，行号=' ||
+                                            R_GRP.FAIL_LINE_NUMBER ||
+                                            '，PO_NUMBER=' || R_GRP.PO_NUMBER ||
+                                            '，ITEM_CODE=' || R_GRP.ITEM_CODE ||
+                                            '，NEG_DECLARED=' || L_NEG_DECLARED ||
+                                            '，POS_DECLARED=' || L_POS_DECLARED ||
+                                            '，POS_EFFECTIVE=' || L_POS_EFFECTIVE ||
+                                            '，ERP_BILLED_SUM=' || NVL(L_BILLED_SUM, 0) ||
+                                            '，可用合计(POS_EFF+BILLED)=' ||
+                                            (L_POS_EFFECTIVE + NVL(L_BILLED_SUM, 0)) ||
+                                            '。负向必须完整冲减；同票正行可按可开票截断计入 POS_EFFECTIVE；' ||
+                                            '可用量已扣除其它单据在途预占。', 1, 1000),
+                  P_ERROR_CODE   => '1045',
+                  P_FAIL_LINE_ID => R_GRP.FAIL_LINE_ID,
+                  P_PO_NUMBER    => R_GRP.PO_NUMBER,
+                  P_ITEM_CODE    => R_GRP.ITEM_CODE,
+                  P_NEG_LINE_CNT => R_GRP.NEG_LINE_CNT);
+               CONTINUE;
+            END IF;
          END IF;
       END LOOP;
 
@@ -1294,6 +1553,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_REMAIN_MATCH_QTY   NUMBER;            -- 当前 HEC PO 行剩余可匹配数量；为空表示 MATCH_QUANTITY 未传、不限制匹配总量
       L_MATCH_QTY_OUT      NUMBER;            -- 当前接收事务实际匹配数量
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
+      L_RETURN_LINES       T_RECEIPT_LINE_TBL;-- 负数行优先绑定的 RETURN TO RECEIVING 候选集合
       L_LINE_VARIANCE_CLEAR_COUNT NUMBER := 0;-- 清理过期 LINE VARIANCE 挂起数量
       L_LINE_VARIANCE_HOLD_COUNT  NUMBER := 0;-- 验证后未释放 LINE VARIANCE 挂起数量，用于识别头行金额不一致暂挂
       L_AP_HEAD_AMOUNT            NUMBER;      -- 正式 AP 发票头金额，用于识别头行金额不一致暂挂
@@ -1312,7 +1572,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_RCV_MATCH_STATUS      VARCHAR2(1);     -- PO 接收数量预占方法返回状态
       L_RCV_MATCH_MSG         VARCHAR2(2000);  -- PO 接收数量预占方法返回消息
       L_IS_NEGATIVE_MATCH     BOOLEAN := FALSE; -- V1.6 MATCH_QUANTITY 是否为负数冲减
+      L_NEG_USE_RETURN_MATCH BOOLEAN := FALSE; -- V2.6 负数行是否直接绑定 RETURN TO RECEIVING
       L_ERP_MATCH_AVAILABLE_QTY NUMBER;        -- 本次方向可用数量：正=可开票，负=可冲减已开票
+      L_OCC_NEG_QTY             NUMBER;        -- V2.6 当前退货 RT 已被其它负数行预占的数量
+      L_RETURN_QTY_NET          NUMBER;        -- V2.6 当前退货事务扣减负预占后的净可匹配数量
+      L_RETURN_GET_STATUS       VARCHAR2(1);   -- V2.6 查询退货候选返回状态
+      L_RETURN_GET_MSG          VARCHAR2(2000);-- V2.6 查询退货候选返回消息
       L_INVOICE_TYPE_LOOKUP_CODE VARCHAR2(25); -- 写入 AP 接口的发票类型
       L_CREATED_BY            NUMBER;          -- AP 接口 CREATED_BY，按 HEC 头 GROUP_ID 解析
       L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
@@ -2290,24 +2555,65 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   P_PACKAGE_NAME => G_PKG_NAME);
 
                -- 12.A.1 候选接收事务查询（不含可开票数量过滤）。
-               --        V2.5：仅负数冲减行允许匹配业务确认已关闭的 PO/发运行；
-               --        正数行继续使用原过滤，避免关闭状态下新增正向开票。
-               GET_PO_RECEIPT_LINES(
-                  P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
-                  P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
-                  P_VENDOR_ID          => L_VENDOR_ID,
-                  P_VENDOR_SITE_ID     => L_VENDOR_SITE_ID,
-                  P_ORG_ID             => P_ORG_ID,
-                  P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
-                  P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
-                  P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
-                  P_ALLOW_CLOSED_FOR_NEG => CASE
-                                               WHEN NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0 THEN 'Y'
-                                               ELSE 'N'
-                                             END,
-                  X_RECEIPT_LINES      => L_RECEIPT_LINES,
-                  X_RETURN_STATUS      => X_RETURN_STATUS,
-                  X_RETURN_MSG         => X_RETURN_MSG);
+               --        V2.6：负数行先查 RETURN TO RECEIVING；若无退货候选，再 fallback 到旧 RECEIVE 冲减逻辑。
+               L_NEG_USE_RETURN_MATCH := FALSE;
+               L_RECEIPT_LINES.DELETE;
+               L_RETURN_LINES.DELETE;
+               IF NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0 THEN
+                  GET_PO_RETURN_LINES(
+                     P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
+                     P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
+                     P_VENDOR_ID          => L_VENDOR_ID,
+                     P_VENDOR_SITE_ID     => L_VENDOR_SITE_ID,
+                     P_ORG_ID             => P_ORG_ID,
+                     P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
+                     P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
+                     P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
+                     X_RECEIPT_LINES      => L_RETURN_LINES,
+                     X_RETURN_STATUS      => L_RETURN_GET_STATUS,
+                     X_RETURN_MSG         => L_RETURN_GET_MSG);
+
+                  IF L_RETURN_GET_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+                     V_RETCODE    := G_STATUS_ERROR;
+                     V_ERROR_CODE := '1041';
+                     V_ERROR_MSG  := SUBSTRB('查询 PO 退货事务失败，行号=' ||
+                                             R_INVOICES_L.LINE_NUMBER || '：' || L_RETURN_GET_MSG,
+                                             1,
+                                             1000);
+                     SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                           P_PROCESS_MSG     => V_ERROR_MSG);
+                     RAISE ERROR1_EXP;
+                  END IF;
+
+                  IF L_RETURN_LINES.COUNT > 0 THEN
+                     L_RECEIPT_LINES := L_RETURN_LINES;
+                     L_NEG_USE_RETURN_MATCH := TRUE;
+                  END IF;
+               END IF;
+
+               IF L_RECEIPT_LINES.COUNT = 0 THEN
+                  -- V2.5：仅负数冲减行允许匹配业务确认已关闭的 PO/发运行；
+                  --       正数行继续使用原过滤，避免关闭状态下新增正向开票。
+                  GET_PO_RECEIPT_LINES(
+                     P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
+                     P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
+                     P_VENDOR_ID          => L_VENDOR_ID,
+                     P_VENDOR_SITE_ID     => L_VENDOR_SITE_ID,
+                     P_ORG_ID             => P_ORG_ID,
+                     P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
+                     P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
+                     P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
+                     P_ALLOW_CLOSED_FOR_NEG => CASE
+                                                  WHEN NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0 THEN 'Y'
+                                                  ELSE 'N'
+                                               END,
+                     X_RECEIPT_LINES      => L_RECEIPT_LINES,
+                     X_RETURN_STATUS      => X_RETURN_STATUS,
+                     X_RETURN_MSG         => X_RETURN_MSG);
+               ELSE
+                  X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+                  X_RETURN_MSG    := NULL;
+               END IF;
 
                -- 1041：PO 接收事务查询执行失败
                IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
@@ -2354,10 +2660,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      V_RETCODE    := G_STATUS_ERROR;
                      V_ERROR_CODE := '1047';
                      V_ERROR_MSG  := SUBSTRB(
-                                       '负数 PO 匹配实处理未完整冲减：' || L_CURRENT_SKIP_MSG ||
-                                       '。负向禁止跳过；请检查接收日期、历史已开票或其它匹配条件。',
-                                       1,
-                                       1000);
+                                        CASE
+                                           WHEN L_NEG_USE_RETURN_MATCH THEN
+                                            '负数 PO 匹配实处理未完整绑定退货 RT：' || L_CURRENT_SKIP_MSG ||
+                                            '。检测到 RETURN TO RECEIVING 候选时，负数行必须直接绑定退货 RT；' ||
+                                            '退货数量不足，禁止 fallback 到旧冲减逻辑。'
+                                           ELSE
+                                            '负数 PO 匹配实处理未完整冲减：' || L_CURRENT_SKIP_MSG ||
+                                            '。负向禁止跳过；请检查接收日期、历史已开票或其它匹配条件。'
+                                        END,
+                                        1,
+                                        1000);
                      SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
                                            P_PROCESS_MSG     => V_ERROR_MSG);
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG,
@@ -2399,24 +2712,43 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      AND ((NOT L_IS_NEGATIVE_MATCH AND L_REMAIN_MATCH_QTY <= 0)
                           OR (L_IS_NEGATIVE_MATCH AND L_REMAIN_MATCH_QTY >= 0)) THEN
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                        P_MSG => 'HEC PO 行匹配数量已用完，停止继续匹配接收事务，行号=' ||
-                                 R_INVOICES_L.LINE_NUMBER ||
-                                 '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                                 '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
-                                 '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY ||
-                                 '，方向=' || CASE WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票' ELSE '占用可开票' END,
+                         P_MSG => 'HEC PO 行匹配数量已用完，停止继续匹配接收事务，行号=' ||
+                                  R_INVOICES_L.LINE_NUMBER ||
+                                  '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                  '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                  '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY ||
+                                  '，方向=' || CASE
+                                                 WHEN L_IS_NEGATIVE_MATCH AND L_NEG_USE_RETURN_MATCH THEN '绑定退货RT'
+                                                 WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票'
+                                                 ELSE '占用可开票'
+                                              END,
+                         P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                         P_PACKAGE_NAME => G_PKG_NAME);
+                      EXIT;
+                   END IF;
+
+                  -- 12.A.2.1 数量来源分两条路径：
+                  --         12.A.2.1.1 退货 RT 绑定模式：直接使用 RETURN TO RECEIVING 数量，不走已开票冲减口径。
+                  --         12.A.2.1.2 其它模式：保留标准 API 的可开票/已开票数量。
+                  L_RETURN_QTY_NET := NULL;
+                  IF L_IS_NEGATIVE_MATCH AND L_NEG_USE_RETURN_MATCH THEN
+                     L_QTY_INVOICED := NULL;
+                     L_BILLED_QTY   := NULL;
+                     CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                        P_MSG => '负数 PO 行进入退货 RT 绑定模式，RT_ID=' ||
+                                 L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，TRANSACTION_TYPE=' || L_RECEIPT_LINES(I).TRANSACTION_TYPE ||
+                                 '，RETURN_QTY=' || NVL(L_RECEIPT_LINES(I).QUANTITY, 0),
                         P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                         P_PACKAGE_NAME => G_PKG_NAME);
-                     EXIT;
+                  ELSE
+                     GET_RCV_INVOICE_QTY(
+                        P_ORG_ID                => P_ORG_ID,
+                        P_RCV_TRANSACTION_ID    => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                        P_RECEIPT_REQUIRED_FLAG => L_RECEIPT_LINES(I).RECEIPT_REQUIRED_FLAG,
+                        X_QTY_INVOICED          => L_QTY_INVOICED,
+                        X_BILLED_TXN_QTY        => L_BILLED_QTY);
                   END IF;
-
-                  -- 12.A.2.1 调标准 API 取可开票净数量与已开票数量（含 OU 上下文切换 + 还原）
-                  GET_RCV_INVOICE_QTY(
-                     P_ORG_ID                => P_ORG_ID,
-                     P_RCV_TRANSACTION_ID    => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
-                     P_RECEIPT_REQUIRED_FLAG => L_RECEIPT_LINES(I).RECEIPT_REQUIRED_FLAG,
-                     X_QTY_INVOICED          => L_QTY_INVOICED,
-                     X_BILLED_TXN_QTY        => L_BILLED_QTY);
 
                   -- 12.A.2.2 按 MATCHING_BASIS 分支：AMOUNT 用接收净金额，QUANTITY 用数量 × 单价
                   IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
@@ -2461,37 +2793,71 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      --   正数：MATCH_QUANTITY 为空匹配全部可开票；有值按剩余正数截断；
                      --   负数：按已开票数量冲减，MATCH_QUANTITY 为负上限，输出负数量/负金额。
                      IF L_IS_NEGATIVE_MATCH THEN
-                        -- V2.0：有效已开票 = ERP.BILLED + 本票同 RT 已成功正匹配拟开量
-                        L_SESSION_KEY := TO_CHAR(L_RECEIPT_LINES(I).RCV_TRANSACTION_ID);
-                        IF L_SESSION_DELTA.EXISTS(L_SESSION_KEY) THEN
-                           L_SESSION_POS_QTY := NVL(L_SESSION_DELTA(L_SESSION_KEY), 0);
+                        IF L_NEG_USE_RETURN_MATCH THEN
+                           L_OCC_NEG_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                                              P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                                              P_DIRECTION_FLAG     => 'N');
+                           L_RETURN_QTY_NET := GREATEST(NVL(L_RECEIPT_LINES(I).QUANTITY, 0) - L_OCC_NEG_QTY,
+                                                        0);
+                           IF L_RETURN_QTY_NET <= 0 THEN
+                              CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                                 P_MSG => '跳过退货 RT 可绑定数量为 0 的事务，RT_ID=' ||
+                                          L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                          '，TRANSACTION_TYPE=' || L_RECEIPT_LINES(I).TRANSACTION_TYPE ||
+                                          '，RETURN_QTY=' || NVL(L_RECEIPT_LINES(I).QUANTITY, 0) ||
+                                          '，OCC_NEG_QTY=' || L_OCC_NEG_QTY,
+                                 P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                                 P_PACKAGE_NAME => G_PKG_NAME);
+                              CONTINUE;
+                           END IF;
+                           L_ERP_MATCH_AVAILABLE_QTY := -1 * L_RETURN_QTY_NET;
+                           L_MATCH_QTY_OUT := CASE
+                                                 WHEN L_REMAIN_MATCH_QTY IS NULL THEN -1 * L_RETURN_QTY_NET
+                                                 ELSE -1 * LEAST(L_RETURN_QTY_NET, ABS(L_REMAIN_MATCH_QTY))
+                                              END;
+                           IF NVL(L_MATCH_QTY_OUT, 0) >= 0 THEN
+                              CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                                 P_MSG => '跳过退货 RT 冲减匹配数量为 0 的事务，RT_ID=' ||
+                                          L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                          '，RETURN_QTY_NET=' || L_RETURN_QTY_NET ||
+                                          '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
+                                 P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                                 P_PACKAGE_NAME => G_PKG_NAME);
+                              CONTINUE;
+                           END IF;
                         ELSE
-                           L_SESSION_POS_QTY := 0;
-                        END IF;
-                        L_EFFECTIVE_BILLED_QTY := NVL(L_BILLED_QTY, 0) + L_SESSION_POS_QTY;
-                        IF NVL(L_EFFECTIVE_BILLED_QTY, 0) <= 0 THEN
-                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                              P_MSG => '跳过 QTY 无可冲减已开票事务，RT_ID=' ||
-                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                                       '，BILLED_QTY=' || L_BILLED_QTY ||
-                                       '，SESSION_POS_QTY=' || L_SESSION_POS_QTY ||
-                                       '，EFFECTIVE_BILLED=' || L_EFFECTIVE_BILLED_QTY,
-                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-                              P_PACKAGE_NAME => G_PKG_NAME);
-                           CONTINUE;
-                        END IF;
-                        -- 可冲减量取负号，与 MATCH_QUANTITY 同向；预占传入有效可用量
-                        L_ERP_MATCH_AVAILABLE_QTY := -1 * L_EFFECTIVE_BILLED_QTY;
-                        L_MATCH_QTY_OUT := GREATEST(L_ERP_MATCH_AVAILABLE_QTY, L_REMAIN_MATCH_QTY);
-                        IF NVL(L_MATCH_QTY_OUT, 0) >= 0 THEN
-                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                              P_MSG => '跳过 QTY 冲减匹配数量为 0 的事务，RT_ID=' ||
-                                       L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
-                                       '，BILLED_QTY=' || L_BILLED_QTY ||
-                                       '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
-                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
-                              P_PACKAGE_NAME => G_PKG_NAME);
-                           CONTINUE;
+                           -- V2.0：有效已开票 = ERP.BILLED + 本票同 RT 已成功正匹配拟开量
+                           L_SESSION_KEY := TO_CHAR(L_RECEIPT_LINES(I).RCV_TRANSACTION_ID);
+                           IF L_SESSION_DELTA.EXISTS(L_SESSION_KEY) THEN
+                              L_SESSION_POS_QTY := NVL(L_SESSION_DELTA(L_SESSION_KEY), 0);
+                           ELSE
+                              L_SESSION_POS_QTY := 0;
+                           END IF;
+                           L_EFFECTIVE_BILLED_QTY := NVL(L_BILLED_QTY, 0) + L_SESSION_POS_QTY;
+                           IF NVL(L_EFFECTIVE_BILLED_QTY, 0) <= 0 THEN
+                              CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                                 P_MSG => '跳过 QTY 无可冲减已开票事务，RT_ID=' ||
+                                          L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                          '，BILLED_QTY=' || L_BILLED_QTY ||
+                                          '，SESSION_POS_QTY=' || L_SESSION_POS_QTY ||
+                                          '，EFFECTIVE_BILLED=' || L_EFFECTIVE_BILLED_QTY,
+                                 P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                                 P_PACKAGE_NAME => G_PKG_NAME);
+                              CONTINUE;
+                           END IF;
+                           -- 可冲减量取负号，与 MATCH_QUANTITY 同向；预占传入有效可用量
+                           L_ERP_MATCH_AVAILABLE_QTY := -1 * L_EFFECTIVE_BILLED_QTY;
+                           L_MATCH_QTY_OUT := GREATEST(L_ERP_MATCH_AVAILABLE_QTY, L_REMAIN_MATCH_QTY);
+                           IF NVL(L_MATCH_QTY_OUT, 0) >= 0 THEN
+                              CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                                 P_MSG => '跳过 QTY 冲减匹配数量为 0 的事务，RT_ID=' ||
+                                          L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                          '，BILLED_QTY=' || L_BILLED_QTY ||
+                                          '，剩余 MATCH_QUANTITY=' || L_REMAIN_MATCH_QTY,
+                                 P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                                 P_PACKAGE_NAME => G_PKG_NAME);
+                              CONTINUE;
+                           END IF;
                         END IF;
                      ELSE
                         IF NVL(L_QTY_INVOICED, 0) <= 0 THEN
@@ -2568,7 +2934,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                     '，标准可用数量=' || L_ERP_MATCH_AVAILABLE_QTY ||
                                     '，预占后可用数量=' || L_RCV_MATCH_AVAILABLE_QTY ||
                                     '，期望匹配数量=' || L_MATCH_QTY_OUT ||
-                                    '，方向=' || CASE WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票' ELSE '占用可开票' END ||
+                                    '，方向=' || CASE
+                                                   WHEN L_IS_NEGATIVE_MATCH AND L_NEG_USE_RETURN_MATCH THEN '绑定退货RT'
+                                                   WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票'
+                                                   ELSE '占用可开票'
+                                                END ||
                                     '，说明=' || L_RCV_MATCH_MSG,
                            P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                            P_PACKAGE_NAME => G_PKG_NAME);
@@ -2579,13 +2949,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      L_UNIT_PRICE_OUT   := L_RECEIPT_LINES(I).UNIT_PRICE;
                      L_AMOUNT_OUT       := ROUND(L_QTY_INVOICED_OUT * L_RECEIPT_LINES(I).UNIT_PRICE,
                                                  L_CCY_PRECISION);
-                     -- V2.0：会话拟开账本。正预占增加可用冲减；负预占减少（代数相加 reserved）。
-                     L_SESSION_KEY := TO_CHAR(L_RECEIPT_LINES(I).RCV_TRANSACTION_ID);
-                     IF L_SESSION_DELTA.EXISTS(L_SESSION_KEY) THEN
-                        L_SESSION_DELTA(L_SESSION_KEY) := NVL(L_SESSION_DELTA(L_SESSION_KEY), 0) +
-                                                          L_QTY_INVOICED_OUT;
-                     ELSE
-                        L_SESSION_DELTA(L_SESSION_KEY) := L_QTY_INVOICED_OUT;
+                     -- V2.0：会话拟开账本仅用于 RECEIVE 冲减模式；退货 RT 绑定模式直接按退货事务预占。
+                     IF NOT (L_IS_NEGATIVE_MATCH AND L_NEG_USE_RETURN_MATCH) THEN
+                        L_SESSION_KEY := TO_CHAR(L_RECEIPT_LINES(I).RCV_TRANSACTION_ID);
+                        IF L_SESSION_DELTA.EXISTS(L_SESSION_KEY) THEN
+                           L_SESSION_DELTA(L_SESSION_KEY) := NVL(L_SESSION_DELTA(L_SESSION_KEY), 0) +
+                                                             L_QTY_INVOICED_OUT;
+                        ELSE
+                           L_SESSION_DELTA(L_SESSION_KEY) := L_QTY_INVOICED_OUT;
+                        END IF;
                      END IF;
                      IF L_REMAIN_MATCH_QTY IS NOT NULL THEN
                         -- 正数：剩余 = 剩余 - 本次正预占；负数：剩余 = 剩余 - 本次负预占（代数相减）。
@@ -2594,13 +2966,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                         P_MSG => 'PO 接收事务匹配数量确认，RT_ID=' ||
                                  L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
+                                 '，TRANSACTION_TYPE=' || L_RECEIPT_LINES(I).TRANSACTION_TYPE ||
                                  '，可开票数量=' || L_QTY_INVOICED ||
                                  '，已开票数量=' || L_BILLED_QTY ||
+                                 '，RETURN_QTY_NET=' || L_RETURN_QTY_NET ||
                                  '，预占后可用数量=' || L_RCV_MATCH_AVAILABLE_QTY ||
                                  '，预占记录ID=' || L_RCV_MATCH_QTY_ID ||
                                  '，本次匹配数量=' || L_QTY_INVOICED_OUT ||
                                  '，剩余 MATCH_QUANTITY=' || NVL(TO_CHAR(L_REMAIN_MATCH_QTY), '未限制') ||
-                                 '，方向=' || CASE WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票' ELSE '占用可开票' END ||
+                                 '，方向=' || CASE
+                                                WHEN L_IS_NEGATIVE_MATCH AND L_NEG_USE_RETURN_MATCH THEN '绑定退货RT'
+                                                WHEN L_IS_NEGATIVE_MATCH THEN '冲减已开票'
+                                                ELSE '占用可开票'
+                                             END ||
                                  '，单价=' || L_UNIT_PRICE_OUT ||
                                  '，金额=' || L_AMOUNT_OUT,
                         P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
@@ -2702,15 +3080,29 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      V_RETCODE    := G_STATUS_ERROR;
                      V_ERROR_CODE := '1047';
                      V_ERROR_MSG  := SUBSTRB(
-                                       '负数 PO 匹配实处理未完整冲减，行号=' ||
-                                       R_INVOICES_L.LINE_NUMBER ||
-                                       '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
-                                       '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
-                                       '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY ||
-                                       '，成功接口行数=' || L_VALID_RT_COUNT ||
-                                       '，剩余 MATCH_QUANTITY=' ||
-                                       NVL(TO_CHAR(L_REMAIN_MATCH_QTY), 'NULL') ||
-                                       '。负向必须完整冲减，禁止跳过；请检查同票正行是否成功拟开或历史已开票是否足够。',
+                                       CASE
+                                          WHEN L_NEG_USE_RETURN_MATCH THEN
+                                           '负数 PO 匹配实处理未完整绑定退货 RT，行号=' ||
+                                           R_INVOICES_L.LINE_NUMBER ||
+                                           '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                           '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                           '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY ||
+                                           '，成功接口行数=' || L_VALID_RT_COUNT ||
+                                           '，剩余 MATCH_QUANTITY=' ||
+                                           NVL(TO_CHAR(L_REMAIN_MATCH_QTY), 'NULL') ||
+                                           '。检测到 RETURN TO RECEIVING 候选时，负数行必须直接绑定退货 RT；' ||
+                                           '退货数量不足，禁止 fallback 到旧冲减逻辑。'
+                                          ELSE
+                                           '负数 PO 匹配实处理未完整冲减，行号=' ||
+                                           R_INVOICES_L.LINE_NUMBER ||
+                                           '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                                           '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                                           '，MATCH_QUANTITY=' || R_INVOICES_L.MATCH_QUANTITY ||
+                                           '，成功接口行数=' || L_VALID_RT_COUNT ||
+                                           '，剩余 MATCH_QUANTITY=' ||
+                                           NVL(TO_CHAR(L_REMAIN_MATCH_QTY), 'NULL') ||
+                                           '。负向必须完整冲减，禁止跳过；请检查同票正行是否成功拟开或历史已开票是否足够。'
+                                       END,
                                        1,
                                        1000);
                      SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
