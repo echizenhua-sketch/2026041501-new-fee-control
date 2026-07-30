@@ -414,6 +414,11 @@ DECLARE
                                  -- 1.1 多负数场景固定取 101 公司样本：当前月 AP 会计期已打开，
                                  --     避免抽到 128 等未打开期间的 OU 导致 1006，掩盖 V2.8 断言。
                                  AND HOU.SHORT_CODE = '101'
+                                 -- 1.2 与主包供应商校验口径一致，只取当前有效供应商和有效付款地点，
+                                 --     避免无效历史供应商在进入 RT 匹配前触发 1026。
+                                 AND NVL(PV.END_DATE_ACTIVE, SYSDATE) >= SYSDATE
+                                 AND (PVS.INACTIVE_DATE IS NULL
+                                      OR TRUNC(PVS.INACTIVE_DATE) > TRUNC(SYSDATE))
                                  AND RT.CURRENCY_CODE IS NOT NULL
                                  AND ABS(NVL(RT.QUANTITY, 0)) >= 4
                                  AND ABS(NVL(RT.QUANTITY, 0)) <= 500
