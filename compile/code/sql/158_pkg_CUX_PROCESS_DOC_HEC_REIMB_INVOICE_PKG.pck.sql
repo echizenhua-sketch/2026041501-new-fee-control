@@ -32,6 +32,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.5     2026-07-29  echizen_hua      负数冲减允许业务确认已关闭 PO/发运行，正向匹配仍排除关闭状态
    *     V2.6     2026-07-30  echizen_hua      负数行优先绑定 RETURN TO RECEIVING；存在退货但数量不足时报错，不 fallback 旧冲减逻辑
    *     V2.7     2026-07-30  echizen_hua      同票退货绑定组内正数按源 RECEIVE/MATCH 毛接收上限匹配，避免正数净量与负数退货重复扣减
+   *     V2.8     2026-07-30  echizen_hua      修复退货 RT 绑定模式预占数量重复扣减，避免同票多负数行误判退货数量不足
    *===============================================================*/
 
 /*===============================================================
@@ -2898,7 +2899,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                  P_PACKAGE_NAME => G_PKG_NAME);
                               CONTINUE;
                            END IF;
-                           L_ERP_MATCH_AVAILABLE_QTY := -1 * L_RETURN_QTY_NET;
+                           -- 12.A.2.2.1.1 V2.8：预占工具内部会再次按 RT 统计同向占用。
+                           --               退货 RT 绑定模式这里传原始退货数量，避免先扣占用后工具再扣一次，
+                           --               造成同票多负数行误判 RETURN TO RECEIVING 数量不足。
+                           L_ERP_MATCH_AVAILABLE_QTY := -1 * NVL(L_RECEIPT_LINES(I).QUANTITY, 0);
                            L_MATCH_QTY_OUT := CASE
                                                  WHEN L_REMAIN_MATCH_QTY IS NULL THEN -1 * L_RETURN_QTY_NET
                                                  ELSE -1 * LEAST(L_RETURN_QTY_NET, ABS(L_REMAIN_MATCH_QTY))
