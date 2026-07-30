@@ -33,6 +33,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.6     2026-07-30  echizen_hua      负数行优先绑定 RETURN TO RECEIVING；存在退货但数量不足时报错，不 fallback 旧冲减逻辑
    *     V2.7     2026-07-30  echizen_hua      同票退货绑定组内正数按源 RECEIVE/MATCH 毛接收上限匹配，避免正数净量与负数退货重复扣减
    *     V2.8     2026-07-30  echizen_hua      修复退货 RT 绑定模式预占数量重复扣减，避免同票多负数行误判退货数量不足
+   *     V2.9     2026-07-30  echizen_hua      负数/退货匹配写 AP 接口补 PO_DISTRIBUTION_ID 与 UOM，消除 INCONSISTENT/INVALID RECEIPT INFO(1025)
    *===============================================================*/
 
 /*===============================================================
@@ -105,6 +106,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       PO_HEADER_ID          NUMBER,
       PO_LINE_ID            NUMBER,
       PO_LINE_LOCATION_ID   NUMBER,
+      PO_DISTRIBUTION_ID    NUMBER,
       PO_RELEASE_ID         NUMBER,
       RECEIPT_REQUIRED_FLAG VARCHAR2(1),
       MATCHING_BASIS        VARCHAR2(30),
@@ -119,7 +121,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       SHIP_TO_LOCATION_ID   NUMBER,
       INVENTORY_ITEM_ID     NUMBER,
       ITEM_DESCRIPTION      VARCHAR2(240),
-      UNIT_PRICE            NUMBER);
+      UNIT_PRICE            NUMBER,
+      UNIT_OF_MEASURE       VARCHAR2(25));
 
    TYPE T_RECEIPT_LINE_TBL IS TABLE OF T_RECEIPT_LINE_REC INDEX BY PLS_INTEGER;
 
@@ -486,6 +489,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 RT.PO_HEADER_ID,
                 RT.PO_LINE_ID,
                 RT.PO_LINE_LOCATION_ID,
+                -- 1.05 V2.9：优先取 RT 上分配；为空时回落发运行首个分配，供 AP 接收匹配使用。
+                NVL(RT.PO_DISTRIBUTION_ID,
+                    (SELECT MIN(PD.PO_DISTRIBUTION_ID)
+                       FROM PO_DISTRIBUTIONS_ALL PD
+                      WHERE PD.LINE_LOCATION_ID = RT.PO_LINE_LOCATION_ID)) PO_DISTRIBUTION_ID,
                 RT.PO_RELEASE_ID,
                 RT.AMOUNT                 RT_AMOUNT,
                 RT.AMOUNT_BILLED          RT_AMOUNT_BILLED,
@@ -503,7 +511,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 --     匹配过滤仍用下方 JOIN 的有效物料（ATTRIBUTE7）。
                 PL.ITEM_ID                INVENTORY_ITEM_ID,
                 PL.ITEM_DESCRIPTION,
-                NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE
+                NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
+                RT.UNIT_OF_MEASURE        UNIT_OF_MEASURE
            FROM RCV_TRANSACTIONS             RT,
                 RCV_SHIPMENT_HEADERS         SH,
                 PO_HEADERS_ALL               PH,
@@ -566,6 +575,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          X_RECEIPT_LINES(L_IDX).PO_HEADER_ID          := R.PO_HEADER_ID;
          X_RECEIPT_LINES(L_IDX).PO_LINE_ID            := R.PO_LINE_ID;
          X_RECEIPT_LINES(L_IDX).PO_LINE_LOCATION_ID   := R.PO_LINE_LOCATION_ID;
+         X_RECEIPT_LINES(L_IDX).PO_DISTRIBUTION_ID    := R.PO_DISTRIBUTION_ID;
          X_RECEIPT_LINES(L_IDX).PO_RELEASE_ID         := R.PO_RELEASE_ID;
          X_RECEIPT_LINES(L_IDX).RECEIPT_REQUIRED_FLAG := R.RECEIPT_REQUIRED_FLAG;
          X_RECEIPT_LINES(L_IDX).MATCHING_BASIS        := R.MATCHING_BASIS;
@@ -581,6 +591,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          X_RECEIPT_LINES(L_IDX).INVENTORY_ITEM_ID     := R.INVENTORY_ITEM_ID;
          X_RECEIPT_LINES(L_IDX).ITEM_DESCRIPTION      := R.ITEM_DESCRIPTION;
          X_RECEIPT_LINES(L_IDX).UNIT_PRICE            := R.UNIT_PRICE;
+         X_RECEIPT_LINES(L_IDX).UNIT_OF_MEASURE       := R.UNIT_OF_MEASURE;
       END LOOP;
 
       -- 3. 仅记录命中数量到日志，由调用方根据 COUNT=0 抛错（错误码 1042）。
@@ -659,6 +670,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 RT.PO_HEADER_ID,
                 RT.PO_LINE_ID,
                 RT.PO_LINE_LOCATION_ID,
+                -- 1.1 V2.9：退货 RT 同样回填分配与 UOM，避免 AP 导入 INVALID/INCONSISTENT RECEIPT INFO。
+                NVL(RT.PO_DISTRIBUTION_ID,
+                    (SELECT MIN(PD.PO_DISTRIBUTION_ID)
+                       FROM PO_DISTRIBUTIONS_ALL PD
+                      WHERE PD.LINE_LOCATION_ID = RT.PO_LINE_LOCATION_ID)) PO_DISTRIBUTION_ID,
                 RT.PO_RELEASE_ID,
                 RT.AMOUNT                 RT_AMOUNT,
                 RT.AMOUNT_BILLED          RT_AMOUNT_BILLED,
@@ -682,7 +698,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 PS.SHIP_TO_LOCATION_ID,
                 PL.ITEM_ID                INVENTORY_ITEM_ID,
                 PL.ITEM_DESCRIPTION,
-                NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE
+                NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
+                RT.UNIT_OF_MEASURE        UNIT_OF_MEASURE
            FROM RCV_TRANSACTIONS             RT,
                 RCV_SHIPMENT_HEADERS         SH,
                 PO_HEADERS_ALL               PH,
@@ -729,6 +746,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          X_RECEIPT_LINES(L_IDX).PO_HEADER_ID          := R.PO_HEADER_ID;
          X_RECEIPT_LINES(L_IDX).PO_LINE_ID            := R.PO_LINE_ID;
          X_RECEIPT_LINES(L_IDX).PO_LINE_LOCATION_ID   := R.PO_LINE_LOCATION_ID;
+         X_RECEIPT_LINES(L_IDX).PO_DISTRIBUTION_ID    := R.PO_DISTRIBUTION_ID;
          X_RECEIPT_LINES(L_IDX).PO_RELEASE_ID         := R.PO_RELEASE_ID;
          X_RECEIPT_LINES(L_IDX).RECEIPT_REQUIRED_FLAG := R.RECEIPT_REQUIRED_FLAG;
          X_RECEIPT_LINES(L_IDX).MATCHING_BASIS        := R.MATCHING_BASIS;
@@ -744,6 +762,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          X_RECEIPT_LINES(L_IDX).INVENTORY_ITEM_ID     := R.INVENTORY_ITEM_ID;
          X_RECEIPT_LINES(L_IDX).ITEM_DESCRIPTION      := R.ITEM_DESCRIPTION;
          X_RECEIPT_LINES(L_IDX).UNIT_PRICE            := R.UNIT_PRICE;
+         X_RECEIPT_LINES(L_IDX).UNIT_OF_MEASURE       := R.UNIT_OF_MEASURE;
       END LOOP;
 
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
@@ -3079,6 +3098,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
 
                   -- 12.A.2.3 写入 AP 发票行开放接口（MATCH_OPTION='R'）。
                   --         费用类 PO 行 INVENTORY_ITEM_ID 为空，仅传 ITEM_DESCRIPTION。
+                  --         V2.9：补 PO_DISTRIBUTION_ID 与 UNIT_OF_MEAS_LOOKUP_CODE。
+                  --               历史成功 RETURN 负行均带分配与 UOM；缺省时 AP 导入对
+                  --               RETURN TO RECEIVING 报 INCONSISTENT/INVALID RECEIPT INFO。
                   L_VALID_RT_COUNT := L_VALID_RT_COUNT + 1;
                   V_LINE_NO        := V_LINE_NO + 1;
                   BEGIN
@@ -3105,6 +3127,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                          ITEM_DESCRIPTION,
                          QUANTITY_INVOICED,
                          UNIT_PRICE,
+                         UNIT_OF_MEAS_LOOKUP_CODE,
                          LAST_UPDATED_BY,
                          LAST_UPDATE_DATE,
                          LAST_UPDATE_LOGIN,
@@ -3130,7 +3153,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                          L_RECEIPT_LINES(I).PO_HEADER_ID,
                          L_RECEIPT_LINES(I).PO_LINE_ID,
                          L_RECEIPT_LINES(I).PO_LINE_LOCATION_ID,
-                         NULL,
+                         L_RECEIPT_LINES(I).PO_DISTRIBUTION_ID,
                          L_RECEIPT_LINES(I).PO_RELEASE_ID,
                          L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
                          L_RECEIPT_LINES(I).RECEIPT_NUMBER,
@@ -3139,6 +3162,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                          L_RECEIPT_LINES(I).ITEM_DESCRIPTION,
                          L_QTY_INVOICED_OUT,
                          L_UNIT_PRICE_OUT,
+                         L_RECEIPT_LINES(I).UNIT_OF_MEASURE,
                          FND_GLOBAL.USER_ID,
                          SYSDATE,
                          -1,

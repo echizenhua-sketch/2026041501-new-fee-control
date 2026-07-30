@@ -770,6 +770,22 @@ BEGIN
      FROM USER_SOURCE
     WHERE NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
       AND TYPE = 'PACKAGE BODY'
+      AND TEXT LIKE '%V2.9：补 PO_DISTRIBUTION_ID 与 UNIT_OF_MEAS_LOOKUP_CODE%';
+   ASSERT_TRUE(L_SRC_CNT > 0, 'V2.9 AP interface POD/UOM marker present, cnt=' || L_SRC_CNT);
+
+   SELECT COUNT(*)
+     INTO L_SRC_CNT
+     FROM USER_SOURCE
+    WHERE NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
+      AND TYPE = 'PACKAGE BODY'
+      AND TEXT LIKE '%UNIT_OF_MEAS_LOOKUP_CODE%';
+   ASSERT_TRUE(L_SRC_CNT > 0, 'UNIT_OF_MEAS_LOOKUP_CODE written to AP interface, cnt=' || L_SRC_CNT);
+
+   SELECT COUNT(*)
+     INTO L_SRC_CNT
+     FROM USER_SOURCE
+    WHERE NAME = 'CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG'
+      AND TYPE = 'PACKAGE BODY'
       AND TEXT LIKE '%数量不足时报错，不允许 fallback%';
    ASSERT_TRUE(L_SRC_CNT > 0, 'precheck no-fallback message present, cnt=' || L_SRC_CNT);
 
@@ -860,6 +876,30 @@ BEGIN
                   'RTR_GROSS both HEC lines completed return pair matching, cnt=' ||
                   L_PAIR_LINE_CNT);
 
+      -- V2.9：负向 RETURN 接口行必须带分配与 UOM，避免 AP 导入 INCONSISTENT/INVALID RECEIPT INFO。
+      DECLARE
+         L_POD_CNT NUMBER;
+         L_UOM_CNT NUMBER;
+         L_NEG_CNT NUMBER;
+      BEGIN
+         SELECT COUNT(*),
+                COUNT(CASE WHEN AIL.PO_DISTRIBUTION_ID IS NOT NULL THEN 1 END),
+                COUNT(CASE WHEN AIL.UNIT_OF_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
+           INTO L_NEG_CNT, L_POD_CNT, L_UOM_CNT
+           FROM AP_INVOICE_LINES_INTERFACE AIL,
+                AP_INVOICES_INTERFACE AIH
+          WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+            AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0
+            AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID;
+
+         ASSERT_TRUE(L_NEG_CNT > 0
+                     AND L_POD_CNT = L_NEG_CNT
+                     AND L_UOM_CNT = L_NEG_CNT,
+                     'RTR_GROSS negative RETURN lines have POD/UOM, neg=' || L_NEG_CNT ||
+                     ', pod=' || L_POD_CNT || ', uom=' || L_UOM_CNT);
+      END;
+
       -- 1. 退货数量足够：负数行必须绑定 RETURN TO RECEIVING RT。
       L_MATCH_QTY := -1 * LEAST(ABS(L_RETURN_QTY), 2);
       SEED_AND_RUN(P_CASE_ID     => 'RTR_OK',
@@ -903,6 +943,25 @@ BEGIN
       ASSERT_TRUE(NVL(L_LINE_STATUS, '#') = 'COMPLETE' AND NVL(L_INT_CODE, '#') NOT IN ('1045', '1046', '1047'),
                   'RTR_OK line completed return RT matching; downstream AP import code=' ||
                   NVL(L_INT_CODE, 'NULL'));
+
+      DECLARE
+         L_POD_CNT NUMBER;
+         L_UOM_CNT NUMBER;
+      BEGIN
+         SELECT COUNT(CASE WHEN AIL.PO_DISTRIBUTION_ID IS NOT NULL THEN 1 END),
+                COUNT(CASE WHEN AIL.UNIT_OF_MEAS_LOOKUP_CODE IS NOT NULL THEN 1 END)
+           INTO L_POD_CNT, L_UOM_CNT
+           FROM AP_INVOICE_LINES_INTERFACE AIL,
+                AP_INVOICES_INTERFACE AIH
+          WHERE AIH.INVOICE_ID = AIL.INVOICE_ID
+            AND AIH.GROUP_ID = TO_CHAR(L_HEAD_ID)
+            AND AIL.RCV_TRANSACTION_ID = L_RETURN_RT_ID
+            AND NVL(AIL.QUANTITY_INVOICED, 0) < 0;
+
+         ASSERT_TRUE(L_POD_CNT = L_NEG_RTR_CNT AND L_UOM_CNT = L_NEG_RTR_CNT,
+                     'RTR_OK negative RETURN lines have POD/UOM, neg=' || L_NEG_RTR_CNT ||
+                     ', pod=' || L_POD_CNT || ', uom=' || L_UOM_CNT);
+      END;
 
       -- 2. 退货数量不足：必须 1045，不 fallback。
       L_OVER_QTY := -1 * (ABS(L_RETURN_QTY) + 1);
