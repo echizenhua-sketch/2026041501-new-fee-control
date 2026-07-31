@@ -35,6 +35,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.8     2026-07-30  echizen_hua      修复退货 RT 绑定模式预占数量重复扣减，避免同票多负数行误判退货数量不足
    *     V2.9     2026-07-30  echizen_hua      负数/退货匹配写 AP 接口补 PO_DISTRIBUTION_ID 与 UOM；负向接口落到源 RECEIVE，避免 AP 拒收 RETURN TO RECEIVING
    *     V3.0     2026-07-30  echizen_hua      同票退货对组正数：候选查询前识别对组，放开关闭态并只留退货源 RECEIVE，保证全退场景正数可毛开
+   *     V3.1     2026-07-31  echizen_hua      退货对组正数改为源 RECEIVE 优先 + 严格候选兜底，修复同组正数行被锁死在单一源 RECEIVE 导致其余行少匹配
    *===============================================================*/
 
 /*===============================================================
@@ -1618,9 +1619,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_NEG_USE_RETURN_MATCH BOOLEAN := FALSE; -- V2.6 负数行是否直接绑定 RETURN TO RECEIVING
       L_POS_USE_RETURN_GROSS BOOLEAN := FALSE; -- V2.7 正数行是否按退货源 RECEIVE/MATCH 毛接收匹配
       L_POS_RETURN_PAIR_CNT  NUMBER := 0;       -- V2.7/V3.0 同票同 PO+物料负数退货行数量
-      L_POS_SOURCE_FILTERED  T_RECEIPT_LINE_TBL; -- V3.0 退货对组正数仅保留退货源 RECEIVE/MATCH
+      L_POS_SOURCE_FILTERED  T_RECEIPT_LINE_TBL; -- V3.0/V3.1 退货对组正数重排结果：源 RECEIVE 在前
       L_POS_FILTER_IDX       PLS_INTEGER;       -- V3.0 源 RT 过滤写入下标
       L_POS_KEEP_SOURCE      BOOLEAN;           -- V3.0 当前 RECEIVE 是否属于退货源
+      L_POS_SOURCE_CNT       PLS_INTEGER;       -- V3.1 排在前部的退货源 RECEIVE 数量，仅用于日志
+      -- V3.1 退货对组放开关闭态取到的候选中，仅这些 RT 允许参与匹配（源 RT + 严格候选）
+      TYPE T_RT_ALLOW_MAP IS TABLE OF NUMBER INDEX BY VARCHAR2(40);
+      L_POS_STRICT_RT_MAP    T_RT_ALLOW_MAP;    -- V3.1 未放开关闭态时的严格候选 RT 白名单
+      L_POS_STRICT_LINES     T_RECEIPT_LINE_TBL;-- V3.1 严格口径（不放开关闭态）候选，作为源 RECEIVE 之后的兜底
+      L_POS_STRICT_STATUS    VARCHAR2(1);       -- V3.1 严格候选查询返回状态
+      L_POS_STRICT_MSG       VARCHAR2(2000);    -- V3.1 严格候选查询返回消息
       L_GROSS_QTY_INVOICED   NUMBER;            -- V2.7 正数退货组毛接收可开票数量
       L_ERP_MATCH_AVAILABLE_QTY NUMBER;        -- 本次方向可用数量：正=可开票，负=可冲减已开票
       L_OCC_NEG_QTY             NUMBER;        -- V2.6 当前退货 RT 已被其它负数行预占的数量
@@ -2737,14 +2745,59 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   RAISE ERROR1_EXP;
                END IF;
 
-               -- 12.A.1.05 V3.0：退货对组正数仅保留退货 SOURCE 指向的 RECEIVE/MATCH，
-               --                 防止放开关闭态后误吃无关历史接收。
+               -- 12.A.1.05 V3.0：退货对组正数需要用到退货 SOURCE 指向的 RECEIVE/MATCH（可能已关闭），
+               --                 同时不能因为放开关闭态而误吃无关的已关闭历史接收。
+               -- 12.A.1.05 V3.1 2026-07-31 echizen_hua：由"只保留源 RECEIVE"改为"源 RECEIVE 优先 + 严格候选兜底"。
+               --                 原实现把整组正数行的候选硬替换成源 RECEIVE 集合，导致同 PO+物料下的
+               --                 每一个正数行都只能匹配这一条源事务；源事务数量被前几行预占耗尽后，
+               --                 其余正数行候选归零并回写"候选接收事务均已全部开票或无可开票数量金额"，
+               --                 即使发运行上另有大量未开票 RECEIVE 也开不出来
+               --                 （如 BG260702872 / PO 26043000050 / XCD7908501SM，少匹配 31920）。
+               --                 修正口径：源 RECEIVE 排在候选前部保证退货对组毛开优先命中，
+               --                 其后追加严格口径（不放开关闭态）候选，供超出对组数量的部分正常开票。
                IF NVL(R_INVOICES_L.MATCH_QUANTITY, 0) > 0
                   AND L_POS_RETURN_PAIR_CNT > 0
                   AND L_RETURN_LINES.COUNT > 0
                   AND L_RECEIPT_LINES.COUNT > 0 THEN
                   L_POS_SOURCE_FILTERED.DELETE;
+                  L_POS_STRICT_LINES.DELETE;
+                  L_POS_STRICT_RT_MAP.DELETE;
                   L_POS_FILTER_IDX := 0;
+
+                  -- 12.A.1.05.1 V3.1：先取严格口径候选（排除关闭 PO/发运行），作为源 RECEIVE 之后的兜底白名单。
+                  --              这里复用与普通正数行完全相同的过滤口径，保证兜底部分不会突破 V2.5 的
+                  --              "正向不匹配已关闭 PO/发运行"约束。
+                  GET_PO_RECEIPT_LINES(
+                     P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
+                     P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
+                     P_VENDOR_ID          => L_VENDOR_ID,
+                     P_VENDOR_SITE_ID     => L_VENDOR_SITE_ID,
+                     P_ORG_ID             => P_ORG_ID,
+                     P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
+                     P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
+                     P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
+                     P_ALLOW_CLOSED_FOR_NEG => 'N',
+                     X_RECEIPT_LINES      => L_POS_STRICT_LINES,
+                     X_RETURN_STATUS      => L_POS_STRICT_STATUS,
+                     X_RETURN_MSG         => L_POS_STRICT_MSG);
+
+                  IF L_POS_STRICT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+                     V_RETCODE    := G_STATUS_ERROR;
+                     V_ERROR_CODE := '1041';
+                     V_ERROR_MSG  := SUBSTRB('查询退货对组正数严格候选失败，行号=' ||
+                                             R_INVOICES_L.LINE_NUMBER || '：' || L_POS_STRICT_MSG,
+                                             1,
+                                             1000);
+                     SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                           P_PROCESS_MSG     => V_ERROR_MSG);
+                     RAISE ERROR1_EXP;
+                  END IF;
+
+                  FOR I IN 1 .. L_POS_STRICT_LINES.COUNT LOOP
+                     L_POS_STRICT_RT_MAP(TO_CHAR(L_POS_STRICT_LINES(I).RCV_TRANSACTION_ID)) := 1;
+                  END LOOP;
+
+                  -- 12.A.1.05.2 V3.1：第一轮只放退货源 RECEIVE/MATCH，保证退货对组毛接收优先被匹配。
                   FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
                      L_POS_KEEP_SOURCE := FALSE;
                      FOR J IN 1 .. L_RETURN_LINES.COUNT LOOP
@@ -2759,17 +2812,41 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                         L_POS_SOURCE_FILTERED(L_POS_FILTER_IDX) := L_RECEIPT_LINES(I);
                      END IF;
                   END LOOP;
+                  L_POS_SOURCE_CNT := L_POS_FILTER_IDX;
+
+                  -- 12.A.1.05.3 V3.1：第二轮追加非源候选，但只保留严格口径也命中的 RT，
+                  --              过滤掉仅因放开关闭态才出现的无关已关闭接收（保持 V3.0 的防误吃目的）。
+                  FOR I IN 1 .. L_RECEIPT_LINES.COUNT LOOP
+                     L_POS_KEEP_SOURCE := FALSE;
+                     FOR J IN 1 .. L_RETURN_LINES.COUNT LOOP
+                        IF L_RETURN_LINES(J).SOURCE_RCV_TRANSACTION_ID =
+                           L_RECEIPT_LINES(I).RCV_TRANSACTION_ID THEN
+                           L_POS_KEEP_SOURCE := TRUE;
+                           EXIT;
+                        END IF;
+                     END LOOP;
+                     IF NOT L_POS_KEEP_SOURCE
+                        AND L_POS_STRICT_RT_MAP.EXISTS(
+                               TO_CHAR(L_RECEIPT_LINES(I).RCV_TRANSACTION_ID)) THEN
+                        L_POS_FILTER_IDX := L_POS_FILTER_IDX + 1;
+                        L_POS_SOURCE_FILTERED(L_POS_FILTER_IDX) := L_RECEIPT_LINES(I);
+                     END IF;
+                  END LOOP;
 
                   CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                     P_MSG => '退货对组正数源 RECEIVE 过滤，行号=' ||
+                     P_MSG => '退货对组正数源 RECEIVE 优先重排，行号=' ||
                               R_INVOICES_L.LINE_NUMBER ||
-                              '，过滤前候选=' || L_RECEIPT_LINES.COUNT ||
-                              '，过滤后候选=' || L_POS_SOURCE_FILTERED.COUNT ||
+                              '，PO_NUMBER=' || R_INVOICES_L.PO_NUMBER ||
+                              '，ITEM_CODE=' || R_INVOICES_L.ITEM_CODE ||
+                              '，重排前候选=' || L_RECEIPT_LINES.COUNT ||
+                              '，重排后候选=' || L_POS_SOURCE_FILTERED.COUNT ||
+                              '，其中退货源=' || NVL(L_POS_SOURCE_CNT, 0) ||
+                              '，严格候选=' || L_POS_STRICT_LINES.COUNT ||
                               '，退货候选=' || L_RETURN_LINES.COUNT,
                      P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
                      P_PACKAGE_NAME => G_PKG_NAME);
 
-                  -- 有退货源可映射时只用源 RT；若映射为空则保留原候选，避免误杀后无路可走。
+                  -- 12.A.1.05.4 重排结果非空才替换；为空时保留原候选，避免误杀后无路可走。
                   IF L_POS_SOURCE_FILTERED.COUNT > 0 THEN
                      L_RECEIPT_LINES := L_POS_SOURCE_FILTERED;
                   END IF;
