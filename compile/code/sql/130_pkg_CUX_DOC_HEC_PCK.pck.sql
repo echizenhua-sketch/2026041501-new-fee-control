@@ -804,23 +804,38 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-06   echizen_hua       Creation
      V1.1      2026-06-11   echizen_hua       接口数字字段统一按字符串解析，不再依赖 JSON number 类型
+     V1.2      2026-07-31   echizen_hua       字符串形式取不到时回退按 JSON number 解析，兼容上游直传数字
    ===============================================================*/
    FUNCTION GET_NUMBER_VALUE(P_JSON_DATA IN JSON,
                              P_KEY       IN VARCHAR2) RETURN NUMBER IS
       L_NUMBER_TEXT     VARCHAR2(200);
       L_NUMBER_TEXT_RAW VARCHAR2(200);
+      L_JSON_NUMBER     NUMBER;
    BEGIN
       L_NUMBER_TEXT     := JSON_EXT.GET_STRING(P_JSON_DATA, P_KEY);
       L_NUMBER_TEXT_RAW := L_NUMBER_TEXT;
 
       IF L_NUMBER_TEXT IS NULL THEN
-         -- 1.1 接口统一传字符串；字段缺失或空字符串时返回 NULL，由后续必填校验决定是否报错。
+         -- 1.1 兼容上游直传 JSON number：GET_STRING 只识别字符串形式，遇到 "OU_CODE":102
+         --     这类 number 会返回 NULL，此时按 number 类型再读一次，避免被误判为空值。
+         BEGIN
+            L_JSON_NUMBER := JSON_EXT.GET_NUMBER(P_JSON_DATA, P_KEY);
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_JSON_NUMBER := NULL;
+         END;
+
+         IF L_JSON_NUMBER IS NOT NULL THEN
+            RETURN L_JSON_NUMBER;
+         END IF;
+
+         -- 1.2 字段缺失、空字符串且非 JSON number 时返回 NULL，由后续必填校验决定是否报错。
          RETURN NULL;
       END IF;
 
       L_NUMBER_TEXT := TRIM(L_NUMBER_TEXT);
 
-      -- 1.2 校验数字字段文本格式，支持正负号、小数和科学计数法，非法文本返回明确字段错误。
+      -- 1.3 校验数字字段文本格式，支持正负号、小数和科学计数法，非法文本返回明确字段错误。
       IF NOT REGEXP_LIKE(L_NUMBER_TEXT,
                          '^[+-]?(([[:digit:]]+(\.[[:digit:]]*)?)|(\.[[:digit:]]+))([eE][+-]?[[:digit:]]+)?$') THEN
          LOG_MSG('数字格式无法识别: KEY=' || P_KEY || ', 原始值=' ||
@@ -831,7 +846,7 @@ END CUX_DOC_HEC_PCK;
       END IF;
 
       BEGIN
-         -- 1.3 接口统一传字符串，校验通过后必须按文本转换，避免字符串数字被 JSON number 读取为空。
+         -- 1.4 字符串形式校验通过后按文本转换，避免字符串数字被 JSON number 读取为空。
          RETURN TO_NUMBER(L_NUMBER_TEXT);
       EXCEPTION
          WHEN OTHERS THEN
