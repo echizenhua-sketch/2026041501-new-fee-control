@@ -15,6 +15,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出 0 金额付款流程。
    *     V1.1     2026-07-31  liguanhua        支持同汇率外币反冲 0 金额付款；虚拟银行账户按币种匹配。
+   *     V1.2     2026-07-31  liguanhua        付款计划方向校验排除冻结行后按合计校验。
    *===============================================================*/
 
 /*===============================================================
@@ -35,6 +36,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      V1.0      2026-06-29   echizen_hua       Creation
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
      V1.2      2026-07-31   liguanhua         支持同汇率外币；虚拟银行账户按发票币种匹配，账户名规范化比较
+     V1.3      2026-07-31   liguanhua         付款计划方向校验排除冻结行(HOLD_FLAG=Y)后按非冻结合计校验
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -175,6 +177,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      V1.0      2026-06-29   echizen_hua       Creation
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
      V1.2      2026-07-31   liguanhua         支持同汇率外币；虚拟银行账户按发票币种匹配，账户名规范化比较
+     V1.3      2026-07-31   liguanhua         付款计划方向校验排除冻结行(HOLD_FLAG=Y)后按非冻结合计校验
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -256,6 +259,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          PAYMENT_METHOD_CODE    AP_INVOICES_ALL.PAYMENT_METHOD_CODE%TYPE,
          PAYMENT_NUM            AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE,
          AMOUNT_REMAINING       AP_PAYMENT_SCHEDULES_ALL.AMOUNT_REMAINING%TYPE,
+         HOLD_FLAG              AP_PAYMENT_SCHEDULES_ALL.HOLD_FLAG%TYPE,
          VENDOR_NAME            PO_VENDORS.VENDOR_NAME%TYPE,
          VENDOR_SITE_CODE       PO_VENDOR_SITES_ALL.VENDOR_SITE_CODE%TYPE,
          ADDRESS_LINE1          PO_VENDOR_SITES_ALL.ADDRESS_LINE1%TYPE,
@@ -295,6 +299,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
                                 X_INV_LINES   OUT T_INV_TAB,
                                 X_TOTAL_REMAINING OUT NUMBER) IS
          L_LOCK_AMOUNT_REMAINING AP_PAYMENT_SCHEDULES_ALL.AMOUNT_REMAINING%TYPE;
+         L_LOCK_HOLD_FLAG        AP_PAYMENT_SCHEDULES_ALL.HOLD_FLAG%TYPE;
       BEGIN
          X_TOTAL_REMAINING := 0;
 
@@ -318,6 +323,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
                 NVL(AIA.PAYMENT_METHOD_CODE, 'CHECK'),
                 APS.PAYMENT_NUM,
                 APS.AMOUNT_REMAINING,
+                NVL(APS.HOLD_FLAG, 'N'),
                 PV.VENDOR_NAME,
                 PVSA.VENDOR_SITE_CODE,
                 PVSA.ADDRESS_LINE1,
@@ -353,9 +359,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          X_INV := X_INV_LINES(1);
 
          -- 2. 逐条锁定付款计划行，兼容一张发票存在多条待付付款计划。
+         --    冻结标志同样在锁内读取，保证方向校验依据与锁定后的实际数据一致。
          FOR I IN 1 .. X_INV_LINES.COUNT LOOP
-            SELECT APS.AMOUNT_REMAINING
-              INTO L_LOCK_AMOUNT_REMAINING
+            SELECT APS.AMOUNT_REMAINING,
+                   NVL(APS.HOLD_FLAG, 'N')
+              INTO L_LOCK_AMOUNT_REMAINING,
+                   L_LOCK_HOLD_FLAG
               FROM AP_PAYMENT_SCHEDULES_ALL APS
              WHERE APS.INVOICE_ID = X_INV_LINES(I).INVOICE_ID
                AND APS.PAYMENT_NUM = X_INV_LINES(I).PAYMENT_NUM
@@ -363,6 +372,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
              FOR UPDATE NOWAIT;
 
             X_INV_LINES(I).AMOUNT_REMAINING := L_LOCK_AMOUNT_REMAINING;
+            X_INV_LINES(I).HOLD_FLAG        := L_LOCK_HOLD_FLAG;
             X_TOTAL_REMAINING := X_TOTAL_REMAINING + NVL(L_LOCK_AMOUNT_REMAINING, 0);
          END LOOP;
 
@@ -381,18 +391,36 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
       PROCEDURE VALIDATE_SCHEDULE_DIRECTION(P_INV_LINES IN T_INV_TAB,
                                             P_EXPECT_SIGN IN NUMBER,
                                             P_ROLE        IN VARCHAR2) IS
+         L_MERGE_REMAINING NUMBER := 0;
+         L_MERGE_COUNT     NUMBER := 0;
       BEGIN
          -- 1. 校验付款计划方向，防止异常正负余额被 0 金额付款误清。
+         -- 1.1 V1.3 对齐 CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG 口径：付款计划拆分产生的
+         --      冻结行(HOLD_FLAG=Y)与合并行反向属正常形态，不再按单行方向拦截；
+         --      排除冻结行后按非冻结付款计划余额合计校验方向。
          FOR I IN 1 .. P_INV_LINES.COUNT LOOP
-            IF (P_EXPECT_SIGN > 0 AND NVL(P_INV_LINES(I).AMOUNT_REMAINING, 0) <= 0) OR
-               (P_EXPECT_SIGN < 0 AND NVL(P_INV_LINES(I).AMOUNT_REMAINING, 0) >= 0) THEN
-               RAISE_APPLICATION_ERROR(-20004,
-                                       P_ROLE || '付款计划余额方向异常，发票=' ||
-                                       P_INV_LINES(I).INVOICE_NUM || '，PAYMENT_NUM=' ||
-                                       P_INV_LINES(I).PAYMENT_NUM || '，AMOUNT_REMAINING=' ||
-                                       P_INV_LINES(I).AMOUNT_REMAINING);
+            IF NVL(P_INV_LINES(I).HOLD_FLAG, 'N') <> 'Y' THEN
+               L_MERGE_REMAINING := L_MERGE_REMAINING +
+                                    NVL(P_INV_LINES(I).AMOUNT_REMAINING, 0);
+               L_MERGE_COUNT     := L_MERGE_COUNT + 1;
             END IF;
          END LOOP;
+
+         -- 1.2 全部付款计划均为冻结行时无法判定方向，按异常拦截，避免误清冻结余额。
+         IF L_MERGE_COUNT = 0 THEN
+            RAISE_APPLICATION_ERROR(-20004,
+                                    P_ROLE || '不存在非冻结待付付款计划，发票=' ||
+                                    P_INV_LINES(1).INVOICE_NUM);
+         END IF;
+
+         IF (P_EXPECT_SIGN > 0 AND ROUND(L_MERGE_REMAINING, 2) <= 0) OR
+            (P_EXPECT_SIGN < 0 AND ROUND(L_MERGE_REMAINING, 2) >= 0) THEN
+            RAISE_APPLICATION_ERROR(-20004,
+                                    P_ROLE || '非冻结付款计划合并余额方向异常，发票=' ||
+                                    P_INV_LINES(1).INVOICE_NUM ||
+                                    '，非冻结行数=' || L_MERGE_COUNT ||
+                                    '，MERGE_REMAINING=' || L_MERGE_REMAINING);
+         END IF;
       END VALIDATE_SCHEDULE_DIRECTION;
 
       PROCEDURE VALIDATE_NO_PREPAY_DISTS(P_INV IN T_INV_REC,
