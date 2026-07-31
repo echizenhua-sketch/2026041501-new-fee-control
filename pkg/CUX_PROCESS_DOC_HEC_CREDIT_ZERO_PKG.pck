@@ -14,6 +14,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出 0 金额付款流程。
+   *     V1.1     2026-07-31  liguanhua        支持同汇率外币反冲 0 金额付款；虚拟银行账户按币种匹配。
    *===============================================================*/
 
 /*===============================================================
@@ -33,6 +34,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-29   echizen_hua       Creation
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
+     V1.2      2026-07-31   liguanhua         支持同汇率外币；虚拟银行账户按发票币种匹配，账户名规范化比较
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -172,6 +174,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-29   echizen_hua       Creation
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
+     V1.2      2026-07-31   liguanhua         支持同汇率外币；虚拟银行账户按发票币种匹配，账户名规范化比较
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -188,6 +191,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
       L_INIT_MSG             VARCHAR2(4000);
       L_PERIOD_NAME          GL_PERIOD_STATUSES.PERIOD_NAME%TYPE;
       L_BASE_CURRENCY_CODE   GL_SETS_OF_BOOKS.CURRENCY_CODE%TYPE;
+      -- 外币付款行汇率信息，本位币发票时保持 NULL，与原本位币逻辑一致。
+      L_PAY_EXCHANGE_RATE      AP_INVOICE_PAYMENTS_ALL.EXCHANGE_RATE%TYPE;
+      L_PAY_EXCHANGE_RATE_TYPE AP_INVOICE_PAYMENTS_ALL.EXCHANGE_RATE_TYPE%TYPE;
+      L_PAY_EXCHANGE_DATE      AP_INVOICE_PAYMENTS_ALL.EXCHANGE_DATE%TYPE;
       L_GL_DATE              CUX_REIMB_INVOICE_H.GL_DATE%TYPE;
       L_PAYMENT_DATE         DATE;
       L_CHECK_ID             NUMBER;
@@ -240,6 +247,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          PARTY_ID               AP_INVOICES_ALL.PARTY_ID%TYPE,
          PARTY_SITE_ID          AP_INVOICES_ALL.PARTY_SITE_ID%TYPE,
          CURRENCY_CODE          AP_INVOICES_ALL.INVOICE_CURRENCY_CODE%TYPE,
+         PAYMENT_CURRENCY_CODE  AP_INVOICES_ALL.PAYMENT_CURRENCY_CODE%TYPE,
+         EXCHANGE_RATE          AP_INVOICES_ALL.EXCHANGE_RATE%TYPE,
+         EXCHANGE_RATE_TYPE     AP_INVOICES_ALL.EXCHANGE_RATE_TYPE%TYPE,
+         EXCHANGE_DATE          AP_INVOICES_ALL.EXCHANGE_DATE%TYPE,
          SET_OF_BOOKS_ID        AP_INVOICES_ALL.SET_OF_BOOKS_ID%TYPE,
          ORG_ID                 AP_INVOICES_ALL.ORG_ID%TYPE,
          PAYMENT_METHOD_CODE    AP_INVOICES_ALL.PAYMENT_METHOD_CODE%TYPE,
@@ -298,6 +309,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
                 NVL(PV.PARTY_ID, AIA.PARTY_ID),
                 NVL(PVSA.PARTY_SITE_ID, AIA.PARTY_SITE_ID),
                 AIA.INVOICE_CURRENCY_CODE,
+                NVL(AIA.PAYMENT_CURRENCY_CODE, AIA.INVOICE_CURRENCY_CODE),
+                AIA.EXCHANGE_RATE,
+                AIA.EXCHANGE_RATE_TYPE,
+                AIA.EXCHANGE_DATE,
                 AIA.SET_OF_BOOKS_ID,
                 AIA.ORG_ID,
                 NVL(AIA.PAYMENT_METHOD_CODE, 'CHECK'),
@@ -402,11 +417,22 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
 
       PROCEDURE INSERT_INVOICE_PAYMENT(P_INV IN T_INV_REC) IS
          L_INVOICE_PAYMENT_ID NUMBER;
+         L_BASE_AMOUNT        AP_INVOICE_PAYMENTS_ALL.INVOICE_BASE_AMOUNT%TYPE;
       BEGIN
          -- 1. 为当前发票写入付款行，金额直接使用当前付款计划剩余金额。
          SELECT AP_INVOICE_PAYMENTS_S.NEXTVAL
            INTO L_INVOICE_PAYMENT_ID
            FROM DUAL;
+
+         -- 1.1 本位币发票时基础金额等于付款金额；外币发票按发票汇率折算并按本位币精度取整。
+         --      正负发票汇率已在主流程校验一致，因此两侧基础金额正负同额，合计为 0。
+         IF L_PAY_EXCHANGE_RATE IS NULL THEN
+            L_BASE_AMOUNT := P_INV.AMOUNT_REMAINING;
+         ELSE
+            L_BASE_AMOUNT := AP_UTILITIES_PKG.AP_ROUND_CURRENCY(P_INV.AMOUNT_REMAINING *
+                                                                L_PAY_EXCHANGE_RATE,
+                                                                L_BASE_CURRENCY_CODE);
+         END IF;
 
          INSERT INTO AP_INVOICE_PAYMENTS_ALL
            (ACCOUNTING_DATE,
@@ -450,13 +476,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
             P_INV.SET_OF_BOOKS_ID,
             FND_GLOBAL.USER_ID,
             SYSDATE,
+            L_PAY_EXCHANGE_DATE,
+            L_PAY_EXCHANGE_RATE,
+            L_PAY_EXCHANGE_RATE_TYPE,
             NULL,
             NULL,
-            NULL,
-            NULL,
-            NULL,
-            P_INV.AMOUNT_REMAINING,
-            P_INV.AMOUNT_REMAINING,
+            L_BASE_AMOUNT,
+            L_BASE_AMOUNT,
             NULL,
             'N',
             P_INV.ORG_ID);
@@ -675,7 +701,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          RETURN;
       END IF;
 
-      -- 4.1 只支持账套本位币零金额付款，避免外币基础金额和汇率字段被错误写入。
+      -- 4.1 取账套本位币，用于判断是否需要写付款行汇率和本位币金额。
       BEGIN
          SELECT GSOB.CURRENCY_CODE
            INTO L_BASE_CURRENCY_CODE
@@ -687,12 +713,46 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
             RETURN;
       END;
 
+      -- 4.2 外币场景：付款币种必须与发票币种一致，禁止跨币种付款，避免 PAYMENT_CROSS_RATE 折算差异。
       IF L_POS_INV.CURRENCY_CODE <> L_BASE_CURRENCY_CODE THEN
-         RAISE_ERROR('当前反冲发票0金额付款暂不支持非本位币，发票币种=' ||
-                     L_POS_INV.CURRENCY_CODE || '，账套本位币=' ||
-                     L_BASE_CURRENCY_CODE || '，正数发票=' ||
-                     L_POSITIVE_INVOICE_NUM || '，反冲发票=' || L_INVOICE_NUM);
-         RETURN;
+         IF NVL(L_POS_INV.PAYMENT_CURRENCY_CODE, L_POS_INV.CURRENCY_CODE) <> L_POS_INV.CURRENCY_CODE OR
+            NVL(L_CREDIT_INV.PAYMENT_CURRENCY_CODE, L_CREDIT_INV.CURRENCY_CODE) <> L_CREDIT_INV.CURRENCY_CODE THEN
+            RAISE_ERROR('外币反冲0金额付款不支持发票币种与付款币种不一致，发票币种=' ||
+                        L_POS_INV.CURRENCY_CODE || '，正数发票付款币种=' ||
+                        L_POS_INV.PAYMENT_CURRENCY_CODE || '，反冲发票付款币种=' ||
+                        L_CREDIT_INV.PAYMENT_CURRENCY_CODE || '，正数发票=' ||
+                        L_POSITIVE_INVOICE_NUM || '，反冲发票=' || L_INVOICE_NUM);
+            RETURN;
+         END IF;
+
+         -- 4.3 外币只支持正负发票汇率完全一致的场景：此时本位币金额正负同额抵消，无汇兑损益需要处理。
+         --     汇率或汇率类型不一致会产生汇兑差额，需财务确认汇兑科目口径后另行支持，此处直接阻断。
+         IF L_POS_INV.EXCHANGE_RATE IS NULL OR
+            L_CREDIT_INV.EXCHANGE_RATE IS NULL OR
+            L_POS_INV.EXCHANGE_RATE <> L_CREDIT_INV.EXCHANGE_RATE OR
+            NVL(L_POS_INV.EXCHANGE_RATE_TYPE, '#') <> NVL(L_CREDIT_INV.EXCHANGE_RATE_TYPE, '#') THEN
+            RAISE_ERROR('外币反冲0金额付款只支持正负发票汇率一致，正数发票汇率=' ||
+                        L_POS_INV.EXCHANGE_RATE || '/' || L_POS_INV.EXCHANGE_RATE_TYPE ||
+                        '，反冲发票汇率=' || L_CREDIT_INV.EXCHANGE_RATE || '/' ||
+                        L_CREDIT_INV.EXCHANGE_RATE_TYPE || '，正数发票=' ||
+                        L_POSITIVE_INVOICE_NUM || '，反冲发票=' || L_INVOICE_NUM);
+            RETURN;
+         END IF;
+
+         -- 4.4 外币付款行需要写入汇率信息，汇率取自 AP 发票，保证与发票本位币金额同口径。
+         L_PAY_EXCHANGE_RATE      := L_POS_INV.EXCHANGE_RATE;
+         L_PAY_EXCHANGE_RATE_TYPE := L_POS_INV.EXCHANGE_RATE_TYPE;
+         L_PAY_EXCHANGE_DATE      := NVL(L_POS_INV.EXCHANGE_DATE, L_PAYMENT_DATE);
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '外币反冲0金额付款，发票币种=' ||
+                                                       L_POS_INV.CURRENCY_CODE ||
+                                                       '，账套本位币=' || L_BASE_CURRENCY_CODE ||
+                                                       '，付款汇率=' || L_PAY_EXCHANGE_RATE ||
+                                                       '/' || L_PAY_EXCHANGE_RATE_TYPE ||
+                                                       '，汇率日期=' ||
+                                                       TO_CHAR(L_PAY_EXCHANGE_DATE, 'YYYY-MM-DD'),
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
       END IF;
 
       VALIDATE_SCHEDULE_DIRECTION(P_INV_LINES  => L_POS_INV_LINES,
@@ -741,6 +801,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
       END IF;
 
       -- 6. 获取虚拟银行账户、付款文档和 AP 打开期间。
+      -- 6.1 账户口径：必须是本公司「虚拟银行 + 应付 + 总账/总帐中转」账户，且账户币种与发票币种一致。
+      --      账户名在各 OU 存在「总账/总帐」「-/_」等写法差异，这里规范化后模糊匹配，币种作为精确条件。
+      --      同名多币种账户（如 638 同时存在 THB、USD、CNY 三个应付中转户）必须靠币种区分，否则会开错币种付款。
       BEGIN
          SELECT CBA.BANK_ACCOUNT_ID,
                 CBAU.BANK_ACCT_USE_ID,
@@ -762,16 +825,38 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
           WHERE CBA.BANK_ACCOUNT_ID = CBAU.BANK_ACCOUNT_ID
             AND CPD.INTERNAL_BANK_ACCOUNT_ID = CBA.BANK_ACCOUNT_ID
             AND CBAU.ORG_ID = L_ORG_ID
-            AND CBA.BANK_ACCOUNT_NAME = TO_CHAR(L_COMPANY_CODE) || '虚拟银行-应付总账中转'
+            AND NVL(CBAU.AP_USE_ENABLE_FLAG, 'N') = 'Y'
+            AND CBA.CURRENCY_CODE = L_POS_INV.CURRENCY_CODE
+            AND REPLACE(TRANSLATE(CBA.BANK_ACCOUNT_NAME, 'X-_', 'X'), '帐', '账') =
+                TO_CHAR(L_COMPANY_CODE) || '虚拟银行应付总账中转'
             AND CBA.BANK_ACCOUNT_NAME NOT LIKE '%失效%'
             AND NVL(CBA.END_DATE, SYSDATE + 1) > SYSDATE
             AND CPD.INACTIVE_DATE IS NULL;
       EXCEPTION
-         WHEN OTHERS THEN
+         WHEN NO_DATA_FOUND THEN
             RAISE_ERROR('未找到有效虚拟银行账户或付款文档，期望账户=' ||
-                        TO_CHAR(L_COMPANY_CODE) || '虚拟银行-应付总账中转，ORG_ID=' || L_ORG_ID);
+                        TO_CHAR(L_COMPANY_CODE) || '虚拟银行-应付总账中转，币种=' ||
+                        L_POS_INV.CURRENCY_CODE || '，ORG_ID=' || L_ORG_ID);
+            RETURN;
+         WHEN TOO_MANY_ROWS THEN
+            RAISE_ERROR('虚拟银行账户或付款文档存在多条，无法确定唯一账户，期望账户=' ||
+                        TO_CHAR(L_COMPANY_CODE) || '虚拟银行-应付总账中转，币种=' ||
+                        L_POS_INV.CURRENCY_CODE || '，ORG_ID=' || L_ORG_ID);
+            RETURN;
+         WHEN OTHERS THEN
+            RAISE_ERROR('获取虚拟银行账户或付款文档失败，期望账户=' ||
+                        TO_CHAR(L_COMPANY_CODE) || '虚拟银行-应付总账中转，币种=' ||
+                        L_POS_INV.CURRENCY_CODE || '，ORG_ID=' || L_ORG_ID ||
+                        '，错误：' || SQLERRM);
             RETURN;
       END;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '反冲发票0金额付款取用虚拟银行账户，BANK_ACCOUNT_ID=' ||
+                                                    L_BANK_ACCOUNT_ID || '，账户名=' ||
+                                                    L_BANK_ACCOUNT_NAME || '，币种=' ||
+                                                    L_POS_INV.CURRENCY_CODE,
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
 
       BEGIN
          SELECT GPS.PERIOD_NAME
@@ -849,6 +934,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          IBAN_NUMBER,
          BANK_ACCOUNT_TYPE,
          BANK_NUM,
+         EXCHANGE_RATE,
+         EXCHANGE_RATE_TYPE,
+         EXCHANGE_DATE,
+         BASE_AMOUNT,
          CHECK_VOUCHER_NUM,
          CLEARED_AMOUNT,
          CLEARED_DATE,
@@ -912,6 +1001,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          NULL,
          L_BANK_ACCOUNT_TYPE,
          NULL,
+         L_PAY_EXCHANGE_RATE,
+         L_PAY_EXCHANGE_RATE_TYPE,
+         L_PAY_EXCHANGE_DATE,
+         CASE WHEN L_PAY_EXCHANGE_RATE IS NULL THEN NULL ELSE 0 END,
          NULL,
          NULL,
          NULL,
@@ -959,10 +1052,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
                                                    X_ERRORS_PMT_AMOUNT           => NULL,
                                                    X_CHARGES_PMT_AMOUNT          => NULL,
                                                    X_PMT_CURRENCY_CODE           => L_POS_INV.CURRENCY_CODE,
-                                                   X_PMT_TO_BASE_XRATE_TYPE      => NULL,
-                                                   X_PMT_TO_BASE_XRATE_DATE      => L_PAYMENT_DATE,
-                                                   X_PMT_TO_BASE_XRATE           => NULL,
-                                                   X_TRX_BASE_AMOUNT             => NULL,
+                                                   X_PMT_TO_BASE_XRATE_TYPE      => L_PAY_EXCHANGE_RATE_TYPE,
+                                                   X_PMT_TO_BASE_XRATE_DATE      => NVL(L_PAY_EXCHANGE_DATE, L_PAYMENT_DATE),
+                                                   X_PMT_TO_BASE_XRATE           => L_PAY_EXCHANGE_RATE,
+                                                   X_TRX_BASE_AMOUNT             => CASE WHEN L_PAY_EXCHANGE_RATE IS NULL THEN NULL ELSE 0 END,
                                                    X_ERRORS_BASE_AMOUNT          => NULL,
                                                    X_CHARGES_BASE_AMOUNT         => NULL,
                                                    X_MATCHED_FLAG                => NULL,
