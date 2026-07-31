@@ -1217,19 +1217,30 @@ END CUX_DOC_HEC_PCK;
      Program Name:   VALIDATE_GL_PARENT_SEGMENTS
      Author      :   echizen_hua
      Created     :   2026-06-11
-     Purpose     :   校验总账科目组合各段不允许使用父值
+     Purpose     :   校验总账科目组合有效性
      Parameters  :
                   in     P_GL_REC        -- 日记账记录
                   in     P_PREFIX        -- 行级错误前缀
                   in out X_RETURN_MESG   -- 返回消息
      Return      :   无
      Description :
-                  按 OU_CODE 对应账套的科目结构和值集拆分 CONCATENATED_SEGMENTS，
-                  如任一段在 FND_FLEX_VALUES 中 SUMMARY_FLAG=Y，则判定为父值并返回错误。
+                  以标准弹性域 API FND_FLEX_KEYVAL.VALIDATE_SEGS
+                  ('CHECK_COMBINATION') 作为权威判定，与导入阶段
+                  CUX_EMS_GL_IMPORT.GET_CCID 保持同一口径，可覆盖段值
+                  不存在、值已失效、父值汇总、必填段缺失等全部情形。
+                  API 判定失败时再逐段扫描 FND_FLEX_VALUES，补一句中文
+                  定位说明，指出问题落在第几段、段名和具体段值。
+
+                  接收阶段固定使用 CHECK_COMBINATION，只校验不建组合；
+                  新组合仍由导入阶段的 CREATE_COMBINATION 生成。
+
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-11   echizen_hua       Creation
+     V1.1      2026-07-31   echizen_hua       改用标准弹性域 API 判定，
+                                              保留中文段级定位说明；
+                                              移除自维护的段数校验
    ===============================================================*/
    PROCEDURE VALIDATE_GL_PARENT_SEGMENTS(P_GL_REC      IN CUX_HEC_GL_INTERFACE%ROWTYPE,
                                          P_PREFIX      IN VARCHAR2,
@@ -1238,11 +1249,16 @@ END CUX_DOC_HEC_PCK;
       L_CHART_OF_ACCOUNTS_ID NUMBER;
       L_SEGMENT_VALUES       T_SEGMENT_VALUE_TBL;
       L_SEGMENT_COUNT        PLS_INTEGER := 0;
-      L_EXPECT_SEGMENT_COUNT PLS_INTEGER := 0;
-      L_PARENT_COUNT         NUMBER;
       L_CONCAT_SEGMENTS      VARCHAR2(4000);
       L_START_POS            PLS_INTEGER := 1;
       L_DOT_POS              PLS_INTEGER;
+      L_SEGMENT_VALUE        VARCHAR2(150);
+      L_API_VALID            BOOLEAN;
+      L_API_ERROR            VARCHAR2(2000);
+      L_DETAIL_MESG          VARCHAR2(2000);
+      L_VALUE_EXISTS         NUMBER;
+      L_VALUE_USABLE         NUMBER;
+      L_PARENT_COUNT         NUMBER;
    BEGIN
       IF P_GL_REC.OU_CODE IS NULL OR P_GL_REC.CONCATENATED_SEGMENTS IS NULL THEN
          RETURN;
@@ -1276,7 +1292,36 @@ END CUX_DOC_HEC_PCK;
             RETURN;
       END;
 
-      -- 2. 拆分科目组合，按点号逐段截取，保留空段以便段数和值位置校验准确。
+      -- 2. 用标准弹性域 API 做权威判定；CHECK_COMBINATION 只校验不新建组合。
+      --    该 API 会自行按结构补齐省略的尾部段和空段，因此不再自维护段数校验，
+      --    避免把标准口径认可的写法（如 102..224198.0..0）误判为段数不符。
+      BEGIN
+         L_API_VALID := FND_FLEX_KEYVAL.VALIDATE_SEGS(OPERATION        => 'CHECK_COMBINATION',
+                                                      APPL_SHORT_NAME  => 'SQLGL',
+                                                      KEY_FLEX_CODE    => 'GL#',
+                                                      STRUCTURE_NUMBER => L_CHART_OF_ACCOUNTS_ID,
+                                                      CONCAT_SEGMENTS  => P_GL_REC.CONCATENATED_SEGMENTS);
+
+         IF NOT L_API_VALID THEN
+            L_API_ERROR := SUBSTRB(FND_FLEX_KEYVAL.ERROR_MESSAGE(), 1, 500);
+         END IF;
+      EXCEPTION
+         WHEN OTHERS THEN
+            -- 2.1 API 本身调用异常时按校验失败处理，避免异常科目组合被静默放行。
+            L_API_VALID := FALSE;
+            L_API_ERROR := '标准弹性域校验异常:' || SUBSTRB(SQLERRM, 1, 300);
+            LOG_MSG('日记账科目组合标准校验异常，OU_CODE=' || P_GL_REC.OU_CODE ||
+                    '，CONCATENATED_SEGMENTS=' || P_GL_REC.CONCATENATED_SEGMENTS ||
+                    '，SQLERRM=' || SQLERRM,
+                    'VALIDATE_GL_PARENT_SEGMENTS');
+      END;
+
+      IF L_API_VALID THEN
+         RETURN;
+      END IF;
+
+      -- 3. 判定失败后拆分科目组合，逐段给出中文定位说明，便于费控侧按段修数据。
+      --    标准 API 的报错文本可能是英文且不含段序号，这里只做定位补充，不改变判定结论。
       L_CONCAT_SEGMENTS := P_GL_REC.CONCATENATED_SEGMENTS || '.';
       LOOP
          L_DOT_POS := INSTR(L_CONCAT_SEGMENTS, '.', L_START_POS);
@@ -1289,25 +1334,9 @@ END CUX_DOC_HEC_PCK;
          L_START_POS := L_DOT_POS + 1;
       END LOOP;
 
-      SELECT COUNT(1)
-        INTO L_EXPECT_SEGMENT_COUNT
-        FROM FND_ID_FLEX_SEGMENTS FIF
-       WHERE FIF.APPLICATION_ID = 101
-         AND FIF.ID_FLEX_CODE = 'GL#'
-         AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
-         AND FIF.ENABLED_FLAG = 'Y';
-
-      IF L_SEGMENT_COUNT <> L_EXPECT_SEGMENT_COUNT THEN
-         APPEND_RETURN_MSG(P_PREFIX || '.CONCATENATED_SEGMENTS: 科目组合段数不正确，当前段数=' ||
-                           L_SEGMENT_COUNT || '，应为=' || L_EXPECT_SEGMENT_COUNT ||
-                           '，值=' || P_GL_REC.CONCATENATED_SEGMENTS || '; ',
-                           X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 3. 逐段检查 SUMMARY_FLAG，父值不能作为接收接口的明细科目段值。
       FOR REC_SEG IN (SELECT FIF.SEGMENT_NUM,
-                             FIF.APPLICATION_COLUMN_NAME,
+                             FIF.SEGMENT_NAME,
+                             FIF.REQUIRED_FLAG,
                              FIF.FLEX_VALUE_SET_ID
                         FROM FND_ID_FLEX_SEGMENTS FIF
                        WHERE FIF.APPLICATION_ID = 101
@@ -1315,26 +1344,83 @@ END CUX_DOC_HEC_PCK;
                          AND FIF.ID_FLEX_NUM = L_CHART_OF_ACCOUNTS_ID
                          AND FIF.ENABLED_FLAG = 'Y'
                        ORDER BY FIF.SEGMENT_NUM) LOOP
-         SELECT COUNT(1)
-           INTO L_PARENT_COUNT
-           FROM FND_FLEX_VALUES FFV
-          WHERE FFV.FLEX_VALUE_SET_ID = REC_SEG.FLEX_VALUE_SET_ID
-            AND FFV.FLEX_VALUE = L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM)
-            AND NVL(FFV.SUMMARY_FLAG, 'N') = 'Y';
+         -- 3.1 报文段数可能少于结构段数，缺失的尾部段按空值参与定位判断。
+         IF L_SEGMENT_VALUES.EXISTS(REC_SEG.SEGMENT_NUM) THEN
+            L_SEGMENT_VALUE := L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM);
+         ELSE
+            L_SEGMENT_VALUE := NULL;
+         END IF;
 
-         IF L_PARENT_COUNT > 0 THEN
-            APPEND_RETURN_MSG(P_PREFIX || '.CONCATENATED_SEGMENTS: 第' ||
-                              REC_SEG.SEGMENT_NUM || '段值【' ||
-                              L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM) ||
-                              '】为父值，不允许接收; ',
-                              X_RETURN_MESG);
-            LOG_MSG('日记账科目组合父值校验失败，OU_CODE=' || P_GL_REC.OU_CODE ||
-                    '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
-                    '，SEGMENT_NUM=' || REC_SEG.SEGMENT_NUM ||
-                    '，SEGMENT_VALUE=' || L_SEGMENT_VALUES(REC_SEG.SEGMENT_NUM),
-                    'VALIDATE_GL_PARENT_SEGMENTS');
+         IF L_SEGMENT_VALUE IS NULL THEN
+            -- 3.2 空段本身不一定是错误，标准 API 会按结构补默认值，
+            --     只有必填段在 API 已判失败时才提示，作为定位线索。
+            IF NVL(REC_SEG.REQUIRED_FLAG, 'N') = 'Y' THEN
+               APPEND_RETURN_MSG('第' || REC_SEG.SEGMENT_NUM || '段【' ||
+                                 REC_SEG.SEGMENT_NAME || '】未传值; ',
+                                 L_DETAIL_MESG);
+            END IF;
+         ELSE
+            -- 3.3 区分三种失败原因：值不存在、值存在但已停用或过期、值为父值汇总科目。
+            SELECT COUNT(1),
+                   SUM(CASE
+                         WHEN NVL(FFV.ENABLED_FLAG, 'N') = 'Y'
+                          AND (FFV.START_DATE_ACTIVE IS NULL OR
+                               TRUNC(FFV.START_DATE_ACTIVE) <= TRUNC(SYSDATE))
+                          AND (FFV.END_DATE_ACTIVE IS NULL OR
+                               TRUNC(FFV.END_DATE_ACTIVE) >= TRUNC(SYSDATE)) THEN
+                          1
+                         ELSE
+                          0
+                       END),
+                   SUM(CASE
+                         WHEN NVL(FFV.SUMMARY_FLAG, 'N') = 'Y' THEN
+                          1
+                         ELSE
+                          0
+                       END)
+              INTO L_VALUE_EXISTS,
+                   L_VALUE_USABLE,
+                   L_PARENT_COUNT
+              FROM FND_FLEX_VALUES FFV
+             WHERE FFV.FLEX_VALUE_SET_ID = REC_SEG.FLEX_VALUE_SET_ID
+               AND FFV.FLEX_VALUE = L_SEGMENT_VALUE;
+
+            IF L_VALUE_EXISTS = 0 THEN
+               APPEND_RETURN_MSG('第' || REC_SEG.SEGMENT_NUM || '段【' ||
+                                 REC_SEG.SEGMENT_NAME || '】值【' || L_SEGMENT_VALUE ||
+                                 '】在值集中不存在; ',
+                                 L_DETAIL_MESG);
+            ELSIF NVL(L_PARENT_COUNT, 0) > 0 THEN
+               APPEND_RETURN_MSG('第' || REC_SEG.SEGMENT_NUM || '段【' ||
+                                 REC_SEG.SEGMENT_NAME || '】值【' || L_SEGMENT_VALUE ||
+                                 '】为父值，不允许接收; ',
+                                 L_DETAIL_MESG);
+            ELSIF NVL(L_VALUE_USABLE, 0) = 0 THEN
+               APPEND_RETURN_MSG('第' || REC_SEG.SEGMENT_NUM || '段【' ||
+                                 REC_SEG.SEGMENT_NAME || '】值【' || L_SEGMENT_VALUE ||
+                                 '】已停用或不在有效期内; ',
+                                 L_DETAIL_MESG);
+            END IF;
          END IF;
       END LOOP;
+
+      -- 4. 输出最终错误：以标准 API 结论为准，附中文段级定位说明。
+      APPEND_RETURN_MSG(P_PREFIX || '.CONCATENATED_SEGMENTS: 科目组合校验失败，值=' ||
+                        P_GL_REC.CONCATENATED_SEGMENTS ||
+                        CASE
+                          WHEN L_DETAIL_MESG IS NOT NULL THEN
+                           '，' || L_DETAIL_MESG
+                          ELSE
+                           '，'
+                        END || 'ERP提示:' || L_API_ERROR || '; ',
+                        X_RETURN_MESG);
+
+      LOG_MSG('日记账科目组合校验失败，OU_CODE=' || P_GL_REC.OU_CODE ||
+              '，CHART_OF_ACCOUNTS_ID=' || L_CHART_OF_ACCOUNTS_ID ||
+              '，CONCATENATED_SEGMENTS=' || P_GL_REC.CONCATENATED_SEGMENTS ||
+              '，段级定位=' || NVL(L_DETAIL_MESG, '无') ||
+              '，API提示=' || L_API_ERROR,
+              'VALIDATE_GL_PARENT_SEGMENTS');
    END VALIDATE_GL_PARENT_SEGMENTS;
 
    /*===============================================================
