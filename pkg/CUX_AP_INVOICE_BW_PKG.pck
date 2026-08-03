@@ -1,5 +1,4 @@
-﻿
-  CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_INVOICE_BW_PKG" IS
+CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_INVOICE_BW_PKG" IS
   /**************************************************************************
   REM Copyright (c) 2017 ALPHA Corporation China.
   REM                All rights reserved.
