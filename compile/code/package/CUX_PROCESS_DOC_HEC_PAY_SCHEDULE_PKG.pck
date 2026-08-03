@@ -17,6 +17,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.1     2026-07-16  echizen_hua      CREATE 非冻结行物理合并；汇总校验改合并金额。
    *     V1.2     2026-07-21  echizen_hua      FREEZE/RELEASE/后置创建支持传入 LOCK_REQUEST_ID；锁号优先实时 CONC_REQUEST_ID。
    *     V1.3     2026-08-03  echizen_hua      主入口公司编码 ALL 视为显式全公司范围，不再触发空参全量护栏。
+   *     V1.4     2026-08-03  echizen_hua      CREATE 非冻结合并 ATTRIBUTE2 超长改为按 SOURCE_ID 边界截断，截断明细记日志。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -938,8 +939,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       L_MERGE_HAS                 BOOLEAN;
       L_LINE_METHOD               VARCHAR2(30);
       L_INVOICE_TYPE_LOOKUP_CODE  AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE%TYPE;
+      -- V1.4 2026-08-03 echizen_hua: 合并 ATTRIBUTE2 超长时按 SOURCE_ID 边界截断的临时变量。
+      L_TRUNC_ATTR2               VARCHAR2(4000);
+      L_CUT_ATTR2                 VARCHAR2(4000);
+      L_TOKEN_POS                 PLS_INTEGER;
+      L_SEP_POS                   PLS_INTEGER;
+      L_TOKEN                     VARCHAR2(4000);
+      L_CANDIDATE                 VARCHAR2(4000);
       L_EXCEPTION EXCEPTION;
-      -- APS.ATTRIBUTE2 标准长度上限，合并 SOURCE_ID 超长时整组失败不截断。
+      -- APS.ATTRIBUTE2 标准长度上限；V1.4 起合并 SOURCE_ID 超长时按边界截断，不再整组失败。
       G_APS_ATTR2_MAX    CONSTANT PLS_INTEGER := 150;
    -- CREATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -1201,7 +1209,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                   END;
                END LOOP;
 
-               -- 3.2 非冻结合并行：符号校验 + ATTRIBUTE2 长度校验 + 写 1 条 APS
+               -- 3.2 非冻结合并行：符号校验 + ATTRIBUTE2 超长边界截断 + 写 1 条 APS
                IF L_MERGE_HAS THEN
                   IF L_MERGE_ATTR2 IS NULL THEN
                      L_MSG       := '非冻结付款计划合并失败：SOURCE_ID 全部为空，发票号=' ||
@@ -1211,15 +1219,60 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                      RAISE L_EXCEPTION;
                   END IF;
 
+                  -- V1.4 2026-08-03 echizen_hua: 合并 ATTRIBUTE2 超长改为按 SOURCE_ID 边界截断。
+                  --    保留前部可容纳的完整 SOURCE_ID，不切断单个 SOURCE_ID；
+                  --    被截断的尾部 SOURCE_ID 将失去 APS 链接，截断明细记入并发日志供稽核。
                   IF LENGTH(L_MERGE_ATTR2) > G_APS_ATTR2_MAX THEN
-                     L_MSG       := '非冻结付款计划合并 ATTRIBUTE2 超长，不允许截断，发票号=' ||
-                                    REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
-                                    '，LENGTH=' || LENGTH(L_MERGE_ATTR2) ||
-                                    '，MAX=' || G_APS_ATTR2_MAX ||
-                                    '，ATTR2=' || SUBSTR(L_MERGE_ATTR2, 1, 200);
-                     LOG_PAY_SCHEDULE(L_MSG);
-                     X_ERR_COUNT := X_ERR_COUNT + 1;
-                     RAISE L_EXCEPTION;
+                     L_TRUNC_ATTR2 := NULL;
+                     L_CUT_ATTR2   := NULL;
+                     L_TOKEN_POS   := 1;
+
+                     -- 3.2.1 逐段遍历以 - 分隔的 SOURCE_ID，长度允许则累入截断结果，否则记入被截断尾部。
+                     LOOP
+                        L_SEP_POS := INSTR(L_MERGE_ATTR2, '-', L_TOKEN_POS);
+                        IF L_SEP_POS = 0 THEN
+                           L_TOKEN := SUBSTR(L_MERGE_ATTR2, L_TOKEN_POS);
+                        ELSE
+                           L_TOKEN := SUBSTR(L_MERGE_ATTR2, L_TOKEN_POS, L_SEP_POS - L_TOKEN_POS);
+                        END IF;
+
+                        L_CANDIDATE := CASE
+                                          WHEN L_TRUNC_ATTR2 IS NULL THEN L_TOKEN
+                                          ELSE L_TRUNC_ATTR2 || '-' || L_TOKEN
+                                       END;
+
+                        IF LENGTH(L_CANDIDATE) <= G_APS_ATTR2_MAX THEN
+                           L_TRUNC_ATTR2 := L_CANDIDATE;
+                        ELSE
+                           IF L_CUT_ATTR2 IS NULL THEN
+                              L_CUT_ATTR2 := L_TOKEN;
+                           ELSE
+                              L_CUT_ATTR2 := L_CUT_ATTR2 || '-' || L_TOKEN;
+                           END IF;
+                        END IF;
+
+                        EXIT WHEN L_SEP_POS = 0;
+                        L_TOKEN_POS := L_SEP_POS + 1;
+                     END LOOP;
+
+                     -- 3.2.2 单个 SOURCE_ID 即超长的极端情形防御：保持整组失败，避免写入残缺链接。
+                     IF L_TRUNC_ATTR2 IS NULL THEN
+                        L_MSG       := '非冻结付款计划合并 ATTRIBUTE2 截断失败：单个 SOURCE_ID 超长，发票号=' ||
+                                       REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                       '，ATTR2=' || SUBSTR(L_MERGE_ATTR2, 1, 200);
+                        LOG_PAY_SCHEDULE(L_MSG);
+                        X_ERR_COUNT := X_ERR_COUNT + 1;
+                        RAISE L_EXCEPTION;
+                     END IF;
+
+                     -- 3.2.3 记录原长度、截断后取值与被截断尾部，便于核对失去链接的接口行。
+                     LOG_PAY_SCHEDULE('非冻结付款计划合并 ATTRIBUTE2 超长，按 SOURCE_ID 边界截断，发票号=' ||
+                                      REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM ||
+                                      '，ORIGINAL_LENGTH=' || LENGTH(L_MERGE_ATTR2) ||
+                                      '，TRUNC_LENGTH=' || LENGTH(L_TRUNC_ATTR2) ||
+                                      '，MAX=' || G_APS_ATTR2_MAX ||
+                                      '，TRUNCATED_SOURCE_IDS=' || SUBSTR(L_CUT_ATTR2, 1, 3000));
+                     L_MERGE_ATTR2 := L_TRUNC_ATTR2;
                   END IF;
 
                   -- 非 CREDIT：合并金额方向须与发票未付金额方向一致；合并为 0 且未付非 0 则失败
