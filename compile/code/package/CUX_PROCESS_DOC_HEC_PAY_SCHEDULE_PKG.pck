@@ -16,6 +16,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出付款计划流程。
    *     V1.1     2026-07-16  echizen_hua      CREATE 非冻结行物理合并；汇总校验改合并金额。
    *     V1.2     2026-07-21  echizen_hua      FREEZE/RELEASE/后置创建支持传入 LOCK_REQUEST_ID；锁号优先实时 CONC_REQUEST_ID。
+   *     V1.3     2026-08-03  echizen_hua      主入口公司编码 ALL 视为显式全公司范围，不再触发空参全量护栏。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -3092,15 +3093,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       L_PENDING_CNT   NUMBER := 0;
       L_COMPANY_CODE_PARAM VARCHAR2(240);
       L_COMPANY_CODE   NUMBER;
+      -- V1.3 2026-08-03: ALL 显式全公司标记（Y/N），区分显式全量与三参数全空的隐式全量。
+      L_ALL_COMPANY    VARCHAR2(1) := 'N';
    -- PROCESS_PAYMENT_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       RETCODE := '0';
       ERRBUF  := NULL;
 
-      -- 1.0 公司编码参数兼容并发请求传入 ALL 的场景，ALL 按全公司处理。
+      -- 1.0 公司编码参数兼容并发请求传入 ALL 的场景；V1.3 起 ALL 为显式全公司范围，不按空参处理。
       L_COMPANY_CODE_PARAM := TRIM(REPLACE(P_COMPANY_CODE, CHR(0), ''));
-      IF L_COMPANY_CODE_PARAM IS NULL OR UPPER(L_COMPANY_CODE_PARAM) = 'ALL' THEN
+      IF L_COMPANY_CODE_PARAM IS NULL THEN
          L_COMPANY_CODE := NULL;
+      ELSIF UPPER(L_COMPANY_CODE_PARAM) = 'ALL' THEN
+         -- 1.1 V1.3 2026-08-03: ALL 为显式全公司执行，置 L_ALL_COMPANY 标记，空参护栏对其放行。
+         L_COMPANY_CODE := NULL;
+         L_ALL_COMPANY  := 'Y';
       ELSE
          BEGIN
             L_COMPANY_CODE := TO_NUMBER(L_COMPANY_CODE_PARAM);
@@ -3113,7 +3120,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          END;
       END IF;
 
-       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理 HEC 付款计划，P_COMPANY_CODE=' || NVL(TO_CHAR(L_COMPANY_CODE), '全部') ||
+       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始处理 HEC 付款计划，P_COMPANY_CODE=' || CASE WHEN L_ALL_COMPANY = 'Y' THEN 'ALL(全部公司)' ELSE NVL(TO_CHAR(L_COMPANY_CODE), '全部') END ||
                 '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
                 '，P_USER=' || P_USER ||
                 '，P_ALLOW_FULL_RUN=' || P_ALLOW_FULL_RUN ||
@@ -3125,10 +3132,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                    默认拒绝三参数全空的直接调用，避免绕过并发入口保护后误全量处理。
            v1.2 2026-05-09 12:45:00 增加 P_MAX_ROWS 可选批量上限；默认不限制，
                                    用于上线初期按批处理付款计划，降低单次请求影响面。
+           v1.3 2026-08-03 00:00:00 公司编码显式传 ALL 按全公司范围执行，不再命中空参护栏；
+                                   仅三参数真正全空且未显式 P_ALLOW_FULL_RUN=Y 时才拒绝。
         * @Author echizen_hua
         * @Date 2026-05-09 12:45:00
         **/
-       IF L_COMPANY_CODE IS NULL AND P_INVOICE_NUM IS NULL AND P_USER IS NULL AND
+       -- 1.2 V1.3 2026-08-03: 护栏仅拦截三参数全空的隐式全量；显式 ALL（L_ALL_COMPANY='Y'）放行。
+       IF L_COMPANY_CODE IS NULL AND L_ALL_COMPANY <> 'Y' AND P_INVOICE_NUM IS NULL AND P_USER IS NULL AND
           NVL(P_ALLOW_FULL_RUN, 'N') <> 'Y' THEN
           RETCODE := '2';
           ERRBUF  := '付款计划处理参数为空，默认禁止全量执行；如确需全量处理，请显式传入 P_ALLOW_FULL_RUN=Y。';
