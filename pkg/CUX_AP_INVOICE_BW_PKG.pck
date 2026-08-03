@@ -603,18 +603,21 @@ END CUX_AP_INVOICE_BW_PKG;
                  in  P_INVOICE_ID           -- AP 发票主键
     Return      :   无
     Description :   B 类 OCR 发票兼容税票类型描述传入，先按发票代码精确
-                    回写，未命中时按 ATTRIBUTE2+OU 兜底回写。
+                    回写，未命中时按 ATTRIBUTE2+OU 兜底回写；兜底命中多条
+                    底账映射（同号码不同发票代码）时不批量更新，只报错。
     Update History
     Version    Date         Name             Description
     --------  ----------   ---------------  --------------------
     V1.0      2019-09-29   IS_CHENMANQIONG  Creation
     V1.1      2026-08-03   echizen_hua       增加 ATTRIBUTE2+OU 兜底回写
+    V1.2      2026-08-03   echizen_hua       兜底前校验命中行数，多行时报错不误更新
   ===============================================================*/
   PROCEDURE UPDATE_BW_INVOICE(X_RETURN_STATUS        OUT VARCHAR2,
                               X_RETURN_MSG           OUT VARCHAR2,
                               P_INVOICE_INTERFACE_ID IN NUMBER,
                               P_INVOICE_ID           IN NUMBER) IS
     L_SAVEPOINT_NAME CONSTANT VARCHAR2(30) := 'UPDATE_BW_INVOICE_SP';
+    L_FALLBACK_COUNT NUMBER; --兜底匹配到的底账映射行数
 
     CURSOR CUR_DATA IS
     --增值税类报销单 —— OCR报销单
@@ -687,13 +690,30 @@ END CUX_AP_INVOICE_BW_PKG;
              AND NVL(API.INVOICE_CODE, '999') = NVL(REC_DATA.ATTRIBUTE3, '999'); --modify by vinsion@2024-01-30 允许发票代码为空
           -- 1.1 保留发票代码精确回写；未命中时按 ATTRIBUTE2+OU 兜底。
           IF SQL%ROWCOUNT = 0 THEN
-            LOG_MSG('按发票代码精确回写底账映射未命中，改按 ATTRIBUTE2+OU 兜底，' ||
-                    'ORG_ID=' || REC_DATA.ORGANIZATION_ID ||
-                    '，INVOICE_NUMBER=' || REC_DATA.ATTRIBUTE2);
-            UPDATE CUX_AP_INVOICE_MAPPING API
-               SET API.AP_INVOICE_ID = P_INVOICE_ID, API.IF_CHOICE = 'Y'
+            -- 1.2 兜底前先按 ORG_ID+INVOICE_NUMBER 统计命中行数：该组合非唯一键，
+            --     同号码下允许存在多条不同 INVOICE_CODE 的底账映射，命中多行时不能批量误更新，只能报错让人工核对。
+            SELECT COUNT(1)
+              INTO L_FALLBACK_COUNT
+              FROM CUX_AP_INVOICE_MAPPING API
              WHERE API.ORG_ID = REC_DATA.ORGANIZATION_ID
                AND API.INVOICE_NUMBER = REC_DATA.ATTRIBUTE2;
+
+            IF L_FALLBACK_COUNT = 1 THEN
+              LOG_MSG('按发票代码精确回写底账映射未命中，改按 ATTRIBUTE2+OU 兜底，' ||
+                      'ORG_ID=' || REC_DATA.ORGANIZATION_ID ||
+                      '，INVOICE_NUMBER=' || REC_DATA.ATTRIBUTE2);
+              UPDATE CUX_AP_INVOICE_MAPPING API
+                 SET API.AP_INVOICE_ID = P_INVOICE_ID, API.IF_CHOICE = 'Y'
+               WHERE API.ORG_ID = REC_DATA.ORGANIZATION_ID
+                 AND API.INVOICE_NUMBER = REC_DATA.ATTRIBUTE2;
+            ELSIF L_FALLBACK_COUNT > 1 THEN
+              LOG_MSG('按 ATTRIBUTE2+OU 兜底匹配到多条底账映射，跳过回写，' ||
+                      'ORG_ID=' || REC_DATA.ORGANIZATION_ID ||
+                      '，INVOICE_NUMBER=' || REC_DATA.ATTRIBUTE2 ||
+                      '，命中行数=' || L_FALLBACK_COUNT);
+              X_RETURN_STATUS := 'E';
+              X_RETURN_MSG    := '发票号码' || REC_DATA.ATTRIBUTE2 || '按 ATTRIBUTE2+OU 兜底对应到多条底账库数据';
+            END IF;
           END IF;
         ELSE
           UPDATE CUX_AP_INVOICE_MAPPING API
