@@ -400,11 +400,13 @@
      Description:
                    查询 CUX_GL_BAL_JE_LINES_V 视图，关联科目组合及各段描述值集，
                    支持按期间或公司+期间过滤返回 JSON 数组。
+                   返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-19    vinsion          Creation
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
+     V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4067,11 +4069,13 @@ END CUX_DATABASE_HEC_PKG_V2;
                    查询 CUX_GL_BAL_JE_LINES_V 视图，
                    关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述，
                    支持按期间或公司+期间过滤。
+                   返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-19    vinsion          Creation
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
+     V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4091,6 +4095,8 @@ END CUX_DATABASE_HEC_PKG_V2;
       CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME  VARCHAR2,
                               I_COMPANY_CODE VARCHAR2) IS
          SELECT GCC.CONCATENATED_SEGMENTS,
+                GCC.SEGMENT1, -- V1.2 账套OU（科目段1）
+                GCC.SEGMENT3, -- V1.2 科目段（科目段3）
                 S1.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：公司描述
                 S2.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：事业部描述
                 S3.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：会计科目描述
@@ -4251,6 +4257,10 @@ END CUX_DATABASE_HEC_PKG_V2;
                            JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS) ||
                            ',"concatenatedSegmentsDesc":' ||
                            JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC) ||
+                           ',"ou":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SEGMENT1) || -- V1.2 账套OU(SEGMENT1)
+                           ',"accountSegment":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SEGMENT3) || -- V1.2 科目段(SEGMENT3)
                            ',"createdByName":' ||
                            JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CREATED_BY_NAME) ||
                            ',"defaultEffectiveDate":' ||
