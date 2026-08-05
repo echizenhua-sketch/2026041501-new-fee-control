@@ -394,13 +394,17 @@
      Purpose     :   获取日记账分录明细行
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据
+                                              -- P_PERIOD_NAME: 会计期间（下限过滤）
+                                              -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含日记账分录明细数据
      Description:
-                   查询 CUX_GL_BAL_JE_LINES_V 视图，关联科目组合及各段描述值集。
+                   查询 CUX_GL_BAL_JE_LINES_V 视图，关联科目组合及各段描述值集，
+                   支持按期间或公司+期间过滤返回 JSON 数组。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-19    vinsion          Creation
+     V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4056,14 +4060,18 @@ END CUX_DATABASE_HEC_PKG_V2;
      Purpose     :   获取日记账分录明细行
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据
+                                              -- P_PERIOD_NAME: 会计期间（下限过滤）
+                                              -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    查询 CUX_GL_BAL_JE_LINES_V 视图，
-                   关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述。
+                   关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述，
+                   支持按期间或公司+期间过滤。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-19    vinsion          Creation
+     V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4078,7 +4086,10 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
 			L_JSON_DATA           JSON;
 			L_PERIOD_NAME         VARCHAR2(100);
-      CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME VARCHAR2) IS
+      -- V1.1 公司编码（科目段1），为空表示不限公司，仅按期间过滤
+      L_COMPANY_CODE        VARCHAR2(100);
+      CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME  VARCHAR2,
+                              I_COMPANY_CODE VARCHAR2) IS
          SELECT GCC.CONCATENATED_SEGMENTS,
                 S1.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：公司描述
                 S2.DESCRIPTION || '.' || -- vinsion@2026-05-19 新增：事业部描述
@@ -4154,8 +4165,9 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND S6.FLEX_VALUE(+) = GCC.SEGMENT6
             AND S7.FLEX_VALUE_SET_ID(+) = 1016141
             AND S7.FLEX_VALUE(+) = GCC.SEGMENT7
-						AND L.period_name >= I_PERIOD_NAME
-						AND rownum <= 10;
+						AND L.PERIOD_NAME >= I_PERIOD_NAME
+            -- V1.1 可选公司过滤：公司编码为空时按期间返回全部公司分录
+            AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE);
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
@@ -4192,12 +4204,21 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_JSON_DATA         := JSON(P_REQUEST_DATA);
       L_PERIOD_NAME       := JSON_EXT.GET_STRING(L_JSON_DATA, 'P_PERIOD_NAME');
 
+      -- 9.1 解析公司编码（可选参数，为空表示不限公司，仅按期间过滤）
+      L_COMPANY_CODE      := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'P_COMPANY_CODE'));
+
+      -- 9.2 记录关键入参，便于接口日志核对
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 期间=' ||
+                                NVL(L_PERIOD_NAME, 'NULL') || ', 公司编码=' ||
+                                NVL(L_COMPANY_CODE, '未指定'));
+
       -- 9 创建返回数据临时 CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
 
       -- 10 写入 JSON 数组开始标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
-      OPEN CUR_BAL_JE_LINES(L_PERIOD_NAME);
+      -- V1.1 按期间+公司编码打开游标（公司编码可为空，表示不限公司）
+      OPEN CUR_BAL_JE_LINES(L_PERIOD_NAME, L_COMPANY_CODE);
 
       -- 11 循环处理业务数据
       LOOP
