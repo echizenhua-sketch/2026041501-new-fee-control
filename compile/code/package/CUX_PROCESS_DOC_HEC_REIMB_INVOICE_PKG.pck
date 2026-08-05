@@ -36,6 +36,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V2.9     2026-07-30  echizen_hua      负数/退货匹配写 AP 接口补 PO_DISTRIBUTION_ID 与 UOM；负向接口落到源 RECEIVE，避免 AP 拒收 RETURN TO RECEIVING
    *     V3.0     2026-07-30  echizen_hua      同票退货对组正数：候选查询前识别对组，放开关闭态并只留退货源 RECEIVE，保证全退场景正数可毛开
    *     V3.1     2026-07-31  echizen_hua      退货对组正数改为源 RECEIVE 优先 + 严格候选兜底，修复同组正数行被锁死在单一源 RECEIVE 导致其余行少匹配
+   *     V3.2     2026-08-05  echizen_hua      按订单类型(ATTRIBUTE1)切换接收日期匹配口径：采购支付/OEM/模具流程按库存接收日期(DELIVER)严格匹配并按期内入库量封顶，推广物料及其余类型维持暂收日期
    *===============================================================*/
 
 /*===============================================================
@@ -103,6 +104,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    -- 费用类 PO 行类型：该类型行 ITEM_ID 常为空，SKU 物料 ID 存于 ATTRIBUTE7。
    G_EXPENSE_LINE_TYPE_ID CONSTANT NUMBER := 1020;
 
+   -- V3.2：PO 匹配接收日期口径。RECEIVE=暂收接收日期（RECEIVE 事务日期，V3.1 及以前默认口径）；
+   --       DELIVER=库存接收日期（RECEIVE 子树上 DELIVER 事务日期），用于采购类订单流程。
+   G_DATE_BASIS_RECEIVE CONSTANT VARCHAR2(10) := 'RECEIVE';
+   G_DATE_BASIS_DELIVER CONSTANT VARCHAR2(10) := 'DELIVER';
+   -- V3.2：库存接收日期口径的订单类型前缀（发票头 ATTRIBUTE1，HEC 传"单据类型-流程名"）。
+   --       PROD 实际值括号全半角不一致（采购支付流程为全角括号，OEM/模具为半角括号），
+   --       因此统一按流程名前缀匹配，不比较括号及其内容。
+   G_DELIVER_BASIS_PREFIX_1 CONSTANT VARCHAR2(150) := '对公支付单-采购支付流程';
+   G_DELIVER_BASIS_PREFIX_2 CONSTANT VARCHAR2(150) := '对公支付单-OEM采购流程';
+   G_DELIVER_BASIS_PREFIX_3 CONSTANT VARCHAR2(150) := '对公支付单-模具采购流程';
+   -- V3.2：暂收接收日期口径的显式订单类型前缀（与默认口径一致，保留以便日志追溯）。
+   G_RECEIVE_BASIS_PREFIX_1 CONSTANT VARCHAR2(150) := '对公支付单-推广物料采购流程';
+
    TYPE T_RECEIPT_LINE_REC IS RECORD(
       RCV_TRANSACTION_ID    NUMBER,
       PO_HEADER_ID          NUMBER,
@@ -124,7 +138,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       INVENTORY_ITEM_ID     NUMBER,
       ITEM_DESCRIPTION      VARCHAR2(240),
       UNIT_PRICE            NUMBER,
-      UNIT_OF_MEASURE       VARCHAR2(25));
+      UNIT_OF_MEASURE       VARCHAR2(25),
+      -- V3.2：DELIVER 口径下该 RECEIVE 事务子树在接收期间内的入库(DELIVER)数量，作为可匹配数量封顶值；
+      --       RECEIVE 口径或退货候选（GET_PO_RETURN_LINES）下为 NULL。
+      DELIVERED_QTY_IN_RANGE NUMBER);
 
    TYPE T_RECEIPT_LINE_TBL IS TABLE OF T_RECEIPT_LINE_REC INDEX BY PLS_INTEGER;
 
@@ -288,6 +305,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   in     P_CURRENCY_CODE      -- 发票币种
                   in     P_RECEIVE_START_DATE -- 接收开始日期
                   in     P_RECEIVE_END_DATE   -- 接收结束日期
+                  in     P_DATE_BASIS         -- 日期口径：RECEIVE 暂收接收日期 / DELIVER 库存接收日期
                   out    X_DIAG_MSG           -- 诊断结论，无法定位时返回 NULL
 
      Return      :   无
@@ -304,6 +322,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-07-27   echizen_hua       Creation
+     V1.1      2026-08-05   echizen_hua       新增 P_DATE_BASIS：DELIVER 口径按入库日期诊断
    ===============================================================*/
    PROCEDURE DIAGNOSE_PO_MATCH_MISS(P_PO_NUMBER          IN  VARCHAR2,
                                     P_ITEM_CODE          IN  VARCHAR2,
@@ -313,6 +332,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                     P_CURRENCY_CODE      IN  VARCHAR2,
                                     P_RECEIVE_START_DATE IN  DATE,
                                     P_RECEIVE_END_DATE   IN  DATE,
+                                    P_DATE_BASIS         IN  VARCHAR2 DEFAULT 'RECEIVE',
                                     X_DIAG_MSG           OUT VARCHAR2) IS
       L_BASE_COUNT   PLS_INTEGER := 0;
       L_SITE_LIST    VARCHAR2(500);
@@ -323,6 +343,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_MSG          VARCHAR2(2000);
       -- V2.4 2026-07-27：PL/SQL 不支持裸 EXISTS，改用计数变量承接日期范围内接收数
       L_IN_RANGE_CNT PLS_INTEGER := 0;
+      -- V3.2：DELIVER 口径诊断变量：PO 入库事务总数、入库日期范围、期内入库事务数
+      L_DELIVER_TOTAL_CNT    PLS_INTEGER := 0;
+      L_DELIVER_IN_RANGE_CNT PLS_INTEGER := 0;
+      L_DELIVER_RANGE        VARCHAR2(200);
    BEGIN
       X_DIAG_MSG := NULL;
 
@@ -411,24 +435,87 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   '，PO 接收事务实际币种=' || L_CCY_LIST;
       END IF;
 
-      -- 4.4 接收日期范围：接收都在传入区间外
-      SELECT COUNT(*)
-        INTO L_IN_RANGE_CNT
-        FROM (SELECT 1
-                FROM RCV_TRANSACTIONS RT, PO_HEADERS_ALL PH
-               WHERE RT.PO_HEADER_ID = PH.PO_HEADER_ID
-                 AND PH.SEGMENT1     = P_PO_NUMBER
-                 AND PH.ORG_ID       = P_ORG_ID
-                 AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
-                 AND TRUNC(RT.TRANSACTION_DATE)
-                         BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
-                 AND ROWNUM = 1);
+      -- 4.4 接收日期范围：按口径判断是暂收日期还是库存接收日期把候选滤掉。
+      IF NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE) = G_DATE_BASIS_DELIVER THEN
+         -- 4.4.1 V3.2 DELIVER 口径：统计 PO 上 DELIVER 入库事务的日期分布。
+         --       DELIVER 事务保留 PO_LINE_ID，直接按 PO 行关联物料过滤；
+         --       该口径不区分未开票与否，只回答"入库日期是否在区间内"。
+         SELECT COUNT(*),
+                TO_CHAR(MIN(TRUNC(D.TRANSACTION_DATE)), 'YYYY-MM-DD') || '~' ||
+                TO_CHAR(MAX(TRUNC(D.TRANSACTION_DATE)), 'YYYY-MM-DD')
+           INTO L_DELIVER_TOTAL_CNT, L_DELIVER_RANGE
+           FROM RCV_TRANSACTIONS             D,
+                PO_HEADERS_ALL               PH,
+                PO.PO_LINES_ALL              PL,
+                PO_LINE_LOCATIONS_ALL        PS,
+                MTL_SYSTEM_ITEMS_B           MSI,
+                MTL_PARAMETERS               MP
+          WHERE D.PO_HEADER_ID         = PH.PO_HEADER_ID
+            AND D.PO_LINE_ID           = PL.PO_LINE_ID
+            AND D.PO_LINE_LOCATION_ID  = PS.LINE_LOCATION_ID
+            AND D.TRANSACTION_TYPE     = 'DELIVER'
+            -- 物料关联口径与基准集合一致（费用行支持 ATTRIBUTE7）
+            AND MSI.INVENTORY_ITEM_ID  =
+                CASE
+                   WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
+                      NVL(PL.ITEM_ID,
+                          CASE
+                             WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
+                                TO_NUMBER(TRIM(PL.ATTRIBUTE7))
+                             ELSE
+                                NULL
+                          END)
+                   ELSE
+                      PL.ITEM_ID
+                END
+            AND PS.SHIP_TO_ORGANIZATION_ID = MP.ORGANIZATION_ID
+            AND MSI.ORGANIZATION_ID    = MP.MASTER_ORGANIZATION_ID
+            AND PH.SEGMENT1            = P_PO_NUMBER
+            AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
+            AND PH.ORG_ID              = P_ORG_ID;
 
-      IF L_IN_RANGE_CNT = 0 THEN
-         L_MSG := L_MSG || '；接收日期不在范围内：传入范围=' ||
-                  TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') || '~' ||
-                  TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
-                  '，PO 实际接收日期范围=' || L_DATE_RANGE;
+         SELECT COUNT(*)
+           INTO L_DELIVER_IN_RANGE_CNT
+           FROM (SELECT 1
+                   FROM RCV_TRANSACTIONS D, PO_HEADERS_ALL PH
+                  WHERE D.PO_HEADER_ID = PH.PO_HEADER_ID
+                    AND PH.SEGMENT1    = P_PO_NUMBER
+                    AND PH.ORG_ID      = P_ORG_ID
+                    AND D.TRANSACTION_TYPE = 'DELIVER'
+                    AND TRUNC(D.TRANSACTION_DATE)
+                            BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
+                    AND ROWNUM = 1);
+
+         -- 4.4.2 未入库与入库日期越界分别给出可读结论。
+         IF L_DELIVER_TOTAL_CNT = 0 THEN
+            L_MSG := L_MSG || '；接收均未入库（无库存接收事务），库存接收日期口径不匹配，' ||
+                     'PO 实际暂收日期范围=' || L_DATE_RANGE;
+         ELSIF L_DELIVER_IN_RANGE_CNT = 0 THEN
+            L_MSG := L_MSG || '；库存接收日期不在范围内：传入范围=' ||
+                     TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') || '~' ||
+                     TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
+                     '，PO 实际库存接收日期范围=' || L_DELIVER_RANGE;
+         END IF;
+      ELSE
+         -- 4.4.3 RECEIVE 口径：保持 V2.3 原有诊断逻辑。
+         SELECT COUNT(*)
+           INTO L_IN_RANGE_CNT
+           FROM (SELECT 1
+                   FROM RCV_TRANSACTIONS RT, PO_HEADERS_ALL PH
+                  WHERE RT.PO_HEADER_ID = PH.PO_HEADER_ID
+                    AND PH.SEGMENT1     = P_PO_NUMBER
+                    AND PH.ORG_ID       = P_ORG_ID
+                    AND RT.TRANSACTION_TYPE IN ('RECEIVE', 'MATCH')
+                    AND TRUNC(RT.TRANSACTION_DATE)
+                            BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
+                    AND ROWNUM = 1);
+
+         IF L_IN_RANGE_CNT = 0 THEN
+            L_MSG := L_MSG || '；接收日期不在范围内：传入范围=' ||
+                     TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') || '~' ||
+                     TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
+                     '，PO 实际接收日期范围=' || L_DATE_RANGE;
+         END IF;
       END IF;
 
       -- 4.5 关闭状态诊断（V3.0）：区分真正阻断正数匹配的关闭码与仅关接收。
@@ -471,6 +558,51 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             P_PACKAGE_NAME => G_PKG_NAME);
    END DIAGNOSE_PO_MATCH_MISS;
 
+   /*===============================================================
+     Program Name:   GET_RECEIPT_DATE_BASIS
+     Author      :   echizen_hua
+     Created     :   2026-08-05
+     Purpose     :   按发票头 ATTRIBUTE1（订单类型/流程名）解析 PO 匹配接收日期口径
+     Parameters  :
+                  in     P_ATTRIBUTE1 -- 发票头 ATTRIBUTE1，HEC 传"单据类型-流程名"，可为空
+     Return      :   G_DATE_BASIS_DELIVER 或 G_DATE_BASIS_RECEIVE
+     Description :
+                  对公支付单-采购支付流程（开发采购部、ODM管理部、制造部）、
+                  对公支付单-OEM采购流程(包括进口)、对公支付单-模具采购流程(包括进口)
+                  按库存接收日期(DELIVER)匹配；对公支付单-推广物料采购流程及其余
+                  订单类型（含空值）维持暂收接收日期(RECEIVE)口径，与 V3.1 及以前一致。
+                  订单类型按流程名前缀匹配，不区分括号全半角及流程名后缀。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-05   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_RECEIPT_DATE_BASIS(P_ATTRIBUTE1 IN VARCHAR2) RETURN VARCHAR2 IS
+      L_ORDER_TYPE VARCHAR2(1500);
+   BEGIN
+      -- 1. 订单类型取发票头 ATTRIBUTE1，TRIM 后按流程名前缀匹配；NULL 走默认口径。
+      L_ORDER_TYPE := TRIM(P_ATTRIBUTE1);
+
+      -- 2. 采购支付/OEM/模具采购流程命中库存接收日期口径。
+      IF L_ORDER_TYPE LIKE G_DELIVER_BASIS_PREFIX_1 || '%'
+         OR L_ORDER_TYPE LIKE G_DELIVER_BASIS_PREFIX_2 || '%'
+         OR L_ORDER_TYPE LIKE G_DELIVER_BASIS_PREFIX_3 || '%' THEN
+         RETURN G_DATE_BASIS_DELIVER;
+      END IF;
+
+      -- 3. 推广物料采购流程显式命中暂收口径；其余订单类型默认同口径（现状不变）。
+      RETURN G_DATE_BASIS_RECEIVE;
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 4. 解析异常不影响主流程，回落默认暂收口径并留痕。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => 'GET_RECEIPT_DATE_BASIS 解析订单类型异常，回落暂收口径，ATTRIBUTE1=' ||
+                     NVL(SUBSTRB(P_ATTRIBUTE1, 1, 150), '<空>') || '，错误：' || SQLERRM,
+            P_MODULE => 'GET_RECEIPT_DATE_BASIS',
+            P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN G_DATE_BASIS_RECEIVE;
+   END GET_RECEIPT_DATE_BASIS;
+
    PROCEDURE GET_PO_RECEIPT_LINES(P_PO_NUMBER          IN  VARCHAR2,
                                   P_ITEM_CODE          IN  VARCHAR2,
                                   P_VENDOR_ID          IN  NUMBER,
@@ -480,11 +612,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                   P_RECEIVE_START_DATE IN  DATE,
                                   P_RECEIVE_END_DATE   IN  DATE,
                                   P_ALLOW_CLOSED_FOR_NEG IN VARCHAR2 DEFAULT 'N',
+                                  -- V3.2：接收日期口径：RECEIVE 暂收(默认/现状) / DELIVER 库存接收。
+                                  P_DATE_BASIS         IN  VARCHAR2 DEFAULT 'RECEIVE',
                                   X_RECEIPT_LINES      OUT T_RECEIPT_LINE_TBL,
                                   X_RETURN_STATUS      OUT VARCHAR2,
                                   X_RETURN_MSG         OUT VARCHAR2) IS
       L_IDX PLS_INTEGER := 0;
    -- GET_PO_RECEIPT_LINES 主处理开始：清空 OUT 集合，按入参拼装游标并 BULK 收集候选事务。
+   -- V3.2：P_DATE_BASIS=DELIVER 时，日期过滤改为 RECEIVE 子树上的 DELIVER 入库日期；
+   --       已暂收未入库（无 DELIVER）的接收一律排除，不回落暂收日期；
+   --       DELIVERED_QTY_IN_RANGE 输出期内入库数量，供调用方做跨期分发数量封顶。
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MSG    := NULL;
@@ -493,90 +630,112 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       -- 1. 候选接收事务查询：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 第 1182 行过滤口径一致，
       --    通过可选 PO 号 + 可选物料 + 供应商 + OU + 币种 + 日期范围收敛到可开票事务。
       -- 1.0 V1.2 2026-07-20：费用类 PO 行(LINE_TYPE_ID=1020) ITEM_ID 为空时，用 ATTRIBUTE7 作为 SKU 物料 ID。
+      -- 1.06 V3.2 2026-08-05：日期过滤移到外层按 P_DATE_BASIS 分支；内联视图先计算
+      --      DELIVERED_QTY_IN_RANGE（期内入库量），避免子树汇总子查询在谓词与 SELECT 中重复求值。
       FOR R IN (
-         SELECT RT.TRANSACTION_ID         RCV_TRANSACTION_ID,
-                RT.PO_HEADER_ID,
-                RT.PO_LINE_ID,
-                RT.PO_LINE_LOCATION_ID,
-                -- 1.05 V2.9：优先取 RT 上分配；为空时回落发运行首个分配，供 AP 接收匹配使用。
-                NVL(RT.PO_DISTRIBUTION_ID,
-                    (SELECT MIN(PD.PO_DISTRIBUTION_ID)
-                       FROM PO_DISTRIBUTIONS_ALL PD
-                      WHERE PD.LINE_LOCATION_ID = RT.PO_LINE_LOCATION_ID)) PO_DISTRIBUTION_ID,
-                RT.PO_RELEASE_ID,
-                RT.AMOUNT                 RT_AMOUNT,
-                RT.AMOUNT_BILLED          RT_AMOUNT_BILLED,
-                PS.RECEIPT_REQUIRED_FLAG,
-                PS.MATCHING_BASIS,
-                RT.TRANSACTION_TYPE,
-                RT.PARENT_TRANSACTION_ID,
-                RT.TRANSACTION_ID         SOURCE_RCV_TRANSACTION_ID,
-                RT.TRANSACTION_DATE,
-                ABS(NVL(RT.QUANTITY, 0))  QUANTITY,
-                SH.RECEIPT_NUM            RECEIPT_NUMBER,
-                PS.SHIP_TO_LOCATION_ID,
-                -- 1.1 回写 AP 接口的物料 ID：始终取 PO 行 ITEM_ID。
-                --     费用行 ITEM_ID 通常为空，只传物料描述，避免 AP 导入 INCONSISTENT PO LINE INFO。
-                --     匹配过滤仍用下方 JOIN 的有效物料（ATTRIBUTE7）。
-                PL.ITEM_ID                INVENTORY_ITEM_ID,
-                PL.ITEM_DESCRIPTION,
-                NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
-                RT.UNIT_OF_MEASURE        UNIT_OF_MEASURE
-           FROM RCV_TRANSACTIONS             RT,
-                RCV_SHIPMENT_HEADERS         SH,
-                PO_HEADERS_ALL               PH,
-                PO.PO_LINES_ALL              PL,
-                PO_LINE_LOCATIONS_ALL        PS,
-                MTL_SYSTEM_ITEMS_B           MSI,
-                MTL_PARAMETERS               MP
-          WHERE RT.SHIPMENT_HEADER_ID    = SH.SHIPMENT_HEADER_ID
-            AND RT.PO_HEADER_ID          = PH.PO_HEADER_ID
-            AND RT.PO_LINE_ID            = PL.PO_LINE_ID
-            AND RT.PO_LINE_LOCATION_ID   = PS.LINE_LOCATION_ID
-            -- 1.2 物料关联改为有效物料 ID，支持费用类 PO 行 ATTRIBUTE7 存 SKU
-            AND MSI.INVENTORY_ITEM_ID    =
-                CASE
-                   WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
-                      NVL(PL.ITEM_ID,
-                          CASE
-                             WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
-                                TO_NUMBER(TRIM(PL.ATTRIBUTE7))
-                             ELSE
-                                NULL
-                          END)
-                   ELSE
-                      PL.ITEM_ID
-                END
-            AND PS.SHIP_TO_ORGANIZATION_ID = MP.ORGANIZATION_ID
-            -- 物料走主组织 SEGMENT1：与项目内 CUX_AP_INVOICE_MATCH_PVT 一致
-            AND MSI.ORGANIZATION_ID      = MP.MASTER_ORGANIZATION_ID
-            -- AP MATCH_OPTION='R' 标准接口匹配的是 RECEIVE/MATCH，DELIVER 不参与
-            AND RT.TRANSACTION_TYPE      IN ('RECEIVE', 'MATCH')
-            AND SH.RECEIPT_SOURCE_CODE   = 'VENDOR'
-            AND PH.TYPE_LOOKUP_CODE      = 'STANDARD'
-            AND PS.APPROVED_FLAG         = 'Y'
-            -- 排除已关闭的 PO 头与发运行
-            -- 1.3 V1.5 2026-07-21 echizen_hua: 放开发运行 CANCEL_FLAG 限制。
-            --     发运行取消剩余未交数量后，已接收未开票事务仍挂在原发运行上，需允许匹配开票
-            --     （如 BG260701521 / PO 26051800025）。仍排除 CLOSED / CLOSED FOR INVOICE / FINALLY CLOSED。
-            -- 1.4 V2.5 2026-07-29：仅负数冲减路径可显式放开关闭状态。
-            --     业务确认关闭状态符合预期时，负数行用于冲减历史已开票数量；
-            --     正数开票仍保持原过滤，避免已关闭 PO/发运行继续产生新的正向 AP 接口行。
-            AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
-                 NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED'))
-            AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
-                 NVL(PS.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'CLOSED FOR INVOICE', 'FINALLY CLOSED'))
-            -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
-            AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
-            AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
-            AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
-            -- V1.6 2026-05-20 echizen_hua: 补供应商地点过滤，避免同供应商不同地点的接收事务被误匹配。
-            AND RT.VENDOR_ID             = P_VENDOR_ID
-            AND RT.VENDOR_SITE_ID        = P_VENDOR_SITE_ID
-            AND PH.ORG_ID                = P_ORG_ID
-            AND TRUNC(RT.TRANSACTION_DATE)
-                    BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
-          ORDER BY RT.TRANSACTION_DATE, RT.TRANSACTION_ID, RT.ROWID)
+         SELECT V.*
+           FROM (SELECT RT.TRANSACTION_ID         RCV_TRANSACTION_ID,
+                        RT.PO_HEADER_ID,
+                        RT.PO_LINE_ID,
+                        RT.PO_LINE_LOCATION_ID,
+                        -- 1.05 V2.9：优先取 RT 上分配；为空时回落发运行首个分配，供 AP 接收匹配使用。
+                        NVL(RT.PO_DISTRIBUTION_ID,
+                            (SELECT MIN(PD.PO_DISTRIBUTION_ID)
+                               FROM PO_DISTRIBUTIONS_ALL PD
+                              WHERE PD.LINE_LOCATION_ID = RT.PO_LINE_LOCATION_ID)) PO_DISTRIBUTION_ID,
+                        RT.PO_RELEASE_ID,
+                        RT.AMOUNT                 RT_AMOUNT,
+                        RT.AMOUNT_BILLED          RT_AMOUNT_BILLED,
+                        PS.RECEIPT_REQUIRED_FLAG,
+                        PS.MATCHING_BASIS,
+                        RT.TRANSACTION_TYPE,
+                        RT.PARENT_TRANSACTION_ID,
+                        RT.TRANSACTION_ID         SOURCE_RCV_TRANSACTION_ID,
+                        RT.TRANSACTION_DATE,
+                        ABS(NVL(RT.QUANTITY, 0))  QUANTITY,
+                        SH.RECEIPT_NUM            RECEIPT_NUMBER,
+                        PS.SHIP_TO_LOCATION_ID,
+                        -- 1.1 回写 AP 接口的物料 ID：始终取 PO 行 ITEM_ID。
+                        --     费用行 ITEM_ID 通常为空，只传物料描述，避免 AP 导入 INCONSISTENT PO LINE INFO。
+                        --     匹配过滤仍用下方 JOIN 的有效物料（ATTRIBUTE7）。
+                        PL.ITEM_ID                INVENTORY_ITEM_ID,
+                        PL.ITEM_DESCRIPTION,
+                        NVL(PS.PRICE_OVERRIDE, PL.UNIT_PRICE) UNIT_PRICE,
+                        RT.UNIT_OF_MEASURE        UNIT_OF_MEASURE,
+                        RT.ROWID                  ROW_ID,
+                        -- 1.07 V3.2：DELIVER 口径输出该 RECEIVE 子树在期内的 DELIVER 数量（期内入库量封顶值）；
+                        --      RECEIVE 口径输出 NULL，保持原行为。子树遍历兼容 RECEIVE->DELIVER
+                        --      与 RECEIVE->ACCEPT->DELIVER 两种链路（CONNECT BY 与包内 V2.6 写法一致）。
+                        CASE
+                           WHEN NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE) = G_DATE_BASIS_DELIVER THEN
+                              (SELECT SUM(ABS(NVL(D.QUANTITY, 0)))
+                                 FROM RCV_TRANSACTIONS D
+                                WHERE D.TRANSACTION_TYPE = 'DELIVER'
+                                  AND TRUNC(D.TRANSACTION_DATE)
+                                          BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
+                                START WITH D.PARENT_TRANSACTION_ID = RT.TRANSACTION_ID
+                              CONNECT BY NOCYCLE PRIOR D.TRANSACTION_ID = D.PARENT_TRANSACTION_ID)
+                        END DELIVERED_QTY_IN_RANGE
+                   FROM RCV_TRANSACTIONS             RT,
+                        RCV_SHIPMENT_HEADERS         SH,
+                        PO_HEADERS_ALL               PH,
+                        PO.PO_LINES_ALL              PL,
+                        PO_LINE_LOCATIONS_ALL        PS,
+                        MTL_SYSTEM_ITEMS_B           MSI,
+                        MTL_PARAMETERS               MP
+                  WHERE RT.SHIPMENT_HEADER_ID    = SH.SHIPMENT_HEADER_ID
+                    AND RT.PO_HEADER_ID          = PH.PO_HEADER_ID
+                    AND RT.PO_LINE_ID            = PL.PO_LINE_ID
+                    AND RT.PO_LINE_LOCATION_ID   = PS.LINE_LOCATION_ID
+                    -- 1.2 物料关联改为有效物料 ID，支持费用类 PO 行 ATTRIBUTE7 存 SKU
+                    AND MSI.INVENTORY_ITEM_ID    =
+                        CASE
+                           WHEN PL.LINE_TYPE_ID = G_EXPENSE_LINE_TYPE_ID THEN
+                              NVL(PL.ITEM_ID,
+                                  CASE
+                                     WHEN REGEXP_LIKE(TRIM(PL.ATTRIBUTE7), '^[0-9]+$') THEN
+                                        TO_NUMBER(TRIM(PL.ATTRIBUTE7))
+                                     ELSE
+                                        NULL
+                                  END)
+                           ELSE
+                              PL.ITEM_ID
+                        END
+                    AND PS.SHIP_TO_ORGANIZATION_ID = MP.ORGANIZATION_ID
+                    -- 物料走主组织 SEGMENT1：与项目内 CUX_AP_INVOICE_MATCH_PVT 一致
+                    AND MSI.ORGANIZATION_ID      = MP.MASTER_ORGANIZATION_ID
+                    -- AP MATCH_OPTION='R' 标准接口匹配的是 RECEIVE/MATCH，DELIVER 不参与
+                    AND RT.TRANSACTION_TYPE      IN ('RECEIVE', 'MATCH')
+                    AND SH.RECEIPT_SOURCE_CODE   = 'VENDOR'
+                    AND PH.TYPE_LOOKUP_CODE      = 'STANDARD'
+                    AND PS.APPROVED_FLAG         = 'Y'
+                    -- 排除已关闭的 PO 头与发运行
+                    -- 1.3 V1.5 2026-07-21 echizen_hua: 放开发运行 CANCEL_FLAG 限制。
+                    --     发运行取消剩余未交数量后，已接收未开票事务仍挂在原发运行上，需允许匹配开票
+                    --     （如 BG260701521 / PO 26051800025）。仍排除 CLOSED / CLOSED FOR INVOICE / FINALLY CLOSED。
+                    -- 1.4 V2.5 2026-07-29：仅负数冲减路径可显式放开关闭状态。
+                    --     业务确认关闭状态符合预期时，负数行用于冲减历史已开票数量；
+                    --     正数开票仍保持原过滤，避免已关闭 PO/发运行继续产生新的正向 AP 接口行。
+                    AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
+                         NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED'))
+                    AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
+                         NVL(PS.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'CLOSED FOR INVOICE', 'FINALLY CLOSED'))
+                    -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
+                    AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
+                    AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
+                    AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
+                    -- V1.6 2026-05-20 echizen_hua: 补供应商地点过滤，避免同供应商不同地点的接收事务被误匹配。
+                    AND RT.VENDOR_ID             = P_VENDOR_ID
+                    AND RT.VENDOR_SITE_ID        = P_VENDOR_SITE_ID
+                    AND PH.ORG_ID                = P_ORG_ID) V
+          -- 1.08 V3.2：日期过滤按口径分支。RECEIVE 口径与原谓词完全一致；DELIVER 口径要求
+          --      期内存在入库事务（DELIVERED_QTY_IN_RANGE > 0），已暂收未入库严格排除、不兜底。
+          WHERE (NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE) = G_DATE_BASIS_RECEIVE
+                 AND TRUNC(V.TRANSACTION_DATE)
+                         BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE)
+             OR (NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE) = G_DATE_BASIS_DELIVER
+                 AND V.DELIVERED_QTY_IN_RANGE > 0)
+          ORDER BY V.TRANSACTION_DATE, V.RCV_TRANSACTION_ID, V.ROW_ID)
       LOOP
          -- 2. 命中事务追加到候选集合，由调用方再按 MATCHING_BASIS / 可开票数量过滤。
          L_IDX := L_IDX + 1;
@@ -601,6 +760,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          X_RECEIPT_LINES(L_IDX).ITEM_DESCRIPTION      := R.ITEM_DESCRIPTION;
          X_RECEIPT_LINES(L_IDX).UNIT_PRICE            := R.UNIT_PRICE;
          X_RECEIPT_LINES(L_IDX).UNIT_OF_MEASURE       := R.UNIT_OF_MEASURE;
+         -- 2.1 V3.2：带出期内入库数量封顶值（RECEIVE 口径为 NULL）。
+         X_RECEIPT_LINES(L_IDX).DELIVERED_QTY_IN_RANGE := R.DELIVERED_QTY_IN_RANGE;
       END LOOP;
 
       -- 3. 仅记录命中数量到日志，由调用方根据 COUNT=0 抛错（错误码 1042）。
@@ -616,7 +777,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   '，EXPENSE_LINE_TYPE_ID=' || G_EXPENSE_LINE_TYPE_ID ||
                   '，DATE=' || TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') ||
                   '~' || TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
-                  '，ALLOW_CLOSED_FOR_NEG=' || NVL(P_ALLOW_CLOSED_FOR_NEG, 'N'),
+                  '，ALLOW_CLOSED_FOR_NEG=' || NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') ||
+                  '，DATE_BASIS=' || NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE),
          P_MODULE => 'GET_PO_RECEIPT_LINES',
          P_PACKAGE_NAME => G_PKG_NAME);
    EXCEPTION
@@ -907,6 +1069,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      V2.4      2026-07-27   echizen_hua       全量收集所有失败组并逐行回写；候选为空接入只读诊断
      V2.5      2026-07-29   echizen_hua       负数冲减候选放开关闭状态；正向 POS_EFFECTIVE 仍用原关闭过滤
      V2.6      2026-07-30   echizen_hua       RETURN TO RECEIVING 存在时只按退货事务数量预检，不 fallback 旧冲减逻辑
+     V3.2      2026-08-05   echizen_hua       新增 P_DATE_BASIS；DELIVER 口径负向可冲减与正向可用量按期内入库量封顶
    ===============================================================*/
    PROCEDURE PRECHECK_NEGATIVE_PO_MATCH(P_INVOICE_INTERFACE_ID IN  NUMBER,
                                         P_ORG_ID               IN  NUMBER,
@@ -915,6 +1078,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                         P_CURRENCY_CODE        IN  VARCHAR2,
                                         P_RECEIVE_START_DATE   IN  DATE,
                                         P_RECEIVE_END_DATE     IN  DATE,
+                                        P_DATE_BASIS           IN  VARCHAR2 DEFAULT 'RECEIVE',
                                         X_RETURN_STATUS        OUT VARCHAR2,
                                         X_RETURN_MSG           OUT VARCHAR2,
                                         X_FAIL_LINE_ID         OUT NUMBER,
@@ -1164,6 +1328,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                  P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
                                  P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
                                  P_ALLOW_CLOSED_FOR_NEG => 'Y',
+                                 P_DATE_BASIS           => P_DATE_BASIS,
                                  X_RECEIPT_LINES      => L_RECEIPT_LINES,
                                  X_RETURN_STATUS      => L_GET_STATUS,
                                  X_RETURN_MSG         => L_GET_MSG);
@@ -1193,6 +1358,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                  P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
                                  P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
                                  P_ALLOW_CLOSED_FOR_NEG => 'N',
+                                 P_DATE_BASIS           => P_DATE_BASIS,
                                  X_RECEIPT_LINES      => L_POS_RECEIPT_LINES,
                                  X_RETURN_STATUS      => L_POS_GET_STATUS,
                                  X_RETURN_MSG         => L_POS_GET_MSG);
@@ -1224,6 +1390,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                P_CURRENCY_CODE      => P_CURRENCY_CODE,
                P_RECEIVE_START_DATE => P_RECEIVE_START_DATE,
                P_RECEIVE_END_DATE   => P_RECEIVE_END_DATE,
+               P_DATE_BASIS         => P_DATE_BASIS,
                X_DIAG_MSG           => L_DIAG_MSG);
 
             RECORD_GROUP_FAIL(
@@ -1301,6 +1468,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                       P_RCV_TRANSACTION_ID => L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
                                       P_DIRECTION_FLAG     => 'N');
                   L_BILLED_NET  := GREATEST(NVL(L_BILLED_QTY, 0) - L_OCC_NEG_QTY, 0);
+                  -- V3.2：DELIVER 口径下负向可冲减量严格受期内入库量封顶（退货路径候选该字段为 NULL，不受影响）。
+                  IF NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE) = G_DATE_BASIS_DELIVER
+                     AND L_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE IS NOT NULL THEN
+                     L_BILLED_NET := LEAST(L_BILLED_NET, L_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE);
+                  END IF;
                   L_BILLED_SUM  := L_BILLED_SUM + L_BILLED_NET;
 
                   IF L_OCC_POS_QTY > 0 OR L_OCC_NEG_QTY > 0 THEN
@@ -1333,6 +1505,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                       P_DIRECTION_FLAG     => 'P');
 
                   L_POS_AVAIL_NET := GREATEST(NVL(L_QTY_INVOICED, 0) - L_OCC_POS_QTY, 0);
+                  -- V3.2：DELIVER 口径下正向可开票量严格受期内入库量封顶，保证预检与实处理同口径。
+                  IF NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE) = G_DATE_BASIS_DELIVER
+                     AND L_POS_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE IS NOT NULL THEN
+                     L_POS_AVAIL_NET := LEAST(L_POS_AVAIL_NET, L_POS_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE);
+                  END IF;
                   L_POS_AVAIL_SUM := L_POS_AVAIL_SUM + L_POS_AVAIL_NET;
 
                   IF L_OCC_POS_QTY > 0 THEN
@@ -1615,6 +1792,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_RCV_MATCH_RESERVED_QTY  NUMBER;        -- 本次实际预占的 PO 接收数量
       L_RCV_MATCH_STATUS      VARCHAR2(1);     -- PO 接收数量预占方法返回状态
       L_RCV_MATCH_MSG         VARCHAR2(2000);  -- PO 接收数量预占方法返回消息
+      L_DATE_BASIS            VARCHAR2(10);     -- V3.2 本票接收日期匹配口径：RECEIVE 暂收 / DELIVER 库存接收
       L_IS_NEGATIVE_MATCH     BOOLEAN := FALSE; -- V1.6 MATCH_QUANTITY 是否为负数冲减
       L_NEG_USE_RETURN_MATCH BOOLEAN := FALSE; -- V2.6 负数行是否直接绑定 RETURN TO RECEIVING
       L_POS_USE_RETURN_GROSS BOOLEAN := FALSE; -- V2.7 正数行是否按退货源 RECEIVE/MATCH 毛接收匹配
@@ -2537,6 +2715,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                L_CCY_PRECISION := 2;
          END;
 
+         -- 11.45 V3.2 2026-08-05：按发票头 ATTRIBUTE1（订单类型/流程名）解析接收日期匹配口径：
+         --       采购支付/OEM/模具采购流程按库存接收日期(DELIVER)严格匹配并按期内入库量封顶；
+         --       推广物料采购流程及其余订单类型维持暂收接收日期(RECEIVE)口径（现状）。
+         L_DATE_BASIS := GET_RECEIPT_DATE_BASIS(R_INVOICES_H.ATTRIBUTE1);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => '发票头订单类型=' || NVL(R_INVOICES_H.ATTRIBUTE1, '<空>') ||
+                     '，接收日期匹配口径=' || L_DATE_BASIS,
+            P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+            P_PACKAGE_NAME => G_PKG_NAME);
+
          -- 11.5 V2.0 2026-07-24 echizen_hua: 同票闭环合并预检。
          --      按 PO+ITEM 汇总 POS_EFFECTIVE + ERP_BILLED 是否 >= NEG_DECLARED；
          --      AMOUNT 负匹配 1046；不足/信息不完整 1045；失败整单不写接口。
@@ -2550,6 +2738,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                     P_CURRENCY_CODE        => R_INVOICES_H.ENTERED_CURRENCY_CODE,
                                     P_RECEIVE_START_DATE   => R_INVOICES_H.RECEIVE_START_DATE,
                                     P_RECEIVE_END_DATE     => R_INVOICES_H.RECEIVE_END_DATE,
+                                    P_DATE_BASIS           => L_DATE_BASIS,
                                     X_RETURN_STATUS        => X_RETURN_STATUS,
                                     X_RETURN_MSG           => X_RETURN_MSG,
                                     X_FAIL_LINE_ID         => L_NEG_PRECHECK_FAIL_LINE_ID,
@@ -2726,6 +2915,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                                        AND L_RETURN_LINES.COUNT > 0 THEN 'Y'
                                                   ELSE 'N'
                                                END,
+                     P_DATE_BASIS         => L_DATE_BASIS,
                      X_RECEIPT_LINES      => L_RECEIPT_LINES,
                      X_RETURN_STATUS      => X_RETURN_STATUS,
                      X_RETURN_MSG         => X_RETURN_MSG);
@@ -2777,6 +2967,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
                      P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
                      P_ALLOW_CLOSED_FOR_NEG => 'N',
+                     P_DATE_BASIS         => L_DATE_BASIS,
                      X_RECEIPT_LINES      => L_POS_STRICT_LINES,
                      X_RETURN_STATUS      => L_POS_STRICT_STATUS,
                      X_RETURN_MSG         => L_POS_STRICT_MSG);
@@ -2867,6 +3058,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
                      P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
                      P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
+                     P_DATE_BASIS         => L_DATE_BASIS,
                      X_DIAG_MSG           => L_PO_MATCH_DIAG_MSG);
 
                   L_CURRENT_SKIP_MSG := SUBSTRB('未匹配到可开票接收事务，行号=' ||
@@ -3007,6 +3199,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                      END IF;
                   END IF;
 
+                  -- 12.A.2.1.4 V3.2：库存接收日期口径下，候选可匹配数量严格按期内入库数量封顶；
+                  --             跨期分发的接收只匹配期内 DELIVER 部分；退货绑定模式与 RECEIVE 口径不受影响。
+                  IF L_DATE_BASIS = G_DATE_BASIS_DELIVER
+                     AND L_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE IS NOT NULL
+                     AND L_QTY_INVOICED IS NOT NULL THEN
+                     L_QTY_INVOICED := LEAST(L_QTY_INVOICED, L_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE);
+                  END IF;
+
                   -- 12.A.2.2 按 MATCHING_BASIS 分支：AMOUNT 用接收净金额，QUANTITY 用数量 × 单价
                   IF L_RECEIPT_LINES(I).MATCHING_BASIS = 'AMOUNT' THEN
                      -- AMOUNT 匹配：
@@ -3029,6 +3229,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                               P_PROCESS_MSG     => V_ERROR_MSG);
                         RAISE ERROR1_EXP;
                      ELSE
+                        -- V3.2：库存接收日期口径要求严格按入库数量匹配；AMOUNT 基无数量维度，
+                        --       无法确定期内入库对应金额，跳过该候选并留痕（RECEIVE 口径行为不变）。
+                        IF L_DATE_BASIS = G_DATE_BASIS_DELIVER THEN
+                           CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                              P_MSG => '库存接收日期口径跳过 AMOUNT 匹配基候选，行号='
+                                       || R_INVOICES_L.LINE_NUMBER ||
+                                       '，RT_ID=' || L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
+                              P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                              P_PACKAGE_NAME => G_PKG_NAME);
+                           CONTINUE;
+                        END IF;
                         L_AMOUNT_OUT := ROUND(
                                           NVL(L_RECEIPT_LINES(I).RT_AMOUNT, 0)
                                           - NVL(L_RECEIPT_LINES(I).RT_AMOUNT_BILLED, 0),
@@ -3094,6 +3305,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                               L_SESSION_POS_QTY := 0;
                            END IF;
                            L_EFFECTIVE_BILLED_QTY := NVL(L_BILLED_QTY, 0) + L_SESSION_POS_QTY;
+                           -- V3.2：DELIVER 口径下负向冲减上限同样受期内入库量严格约束。
+                           IF L_DATE_BASIS = G_DATE_BASIS_DELIVER
+                              AND L_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE IS NOT NULL THEN
+                              L_EFFECTIVE_BILLED_QTY := LEAST(L_EFFECTIVE_BILLED_QTY,
+                                                              L_RECEIPT_LINES(I).DELIVERED_QTY_IN_RANGE);
+                           END IF;
                            IF NVL(L_EFFECTIVE_BILLED_QTY, 0) <= 0 THEN
                               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
                                  P_MSG => '跳过 QTY 无可冲减已开票事务，RT_ID=' ||
