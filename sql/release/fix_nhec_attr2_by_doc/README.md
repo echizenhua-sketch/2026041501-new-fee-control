@@ -28,3 +28,4 @@
 | BG260702330 | 2405523 | P1 NULL->130074-...-130094（50 行超列宽，截断前 21 个 SOURCE_ID，DML 在 ../fix_nhec_aps_attr2_link_bg260702330_prod_sqlplus.sql） |
 | BG260701658 | 2404508 | P1 NULL->72417-...-72441（51 行超列宽，截断前 25 个 SOURCE_ID，DML 在 ../fix_nhec_aps_attr2_link_2docs_prod_sqlplus.sql） |
 | BG260702272 | 2405539 | P1 NULL->130502-...-130522（31 行超列宽，截断前 21 个 SOURCE_ID，DML 在 ../fix_nhec_aps_attr2_link_2docs_prod_sqlplus.sql） |
+| BG260702544 | 2406528 | P1 NULL->138888-...-138908（166 行超列宽，截断前 21 个 SOURCE_ID；发票未付款，先补链待支付后自动回传，DML 在 ../fix_nhec_aps_attr2_link_bg260702544_prod_sqlplus.sql） |
