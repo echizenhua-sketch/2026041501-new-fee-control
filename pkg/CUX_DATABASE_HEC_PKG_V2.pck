@@ -4173,7 +4173,8 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND S6.FLEX_VALUE(+) = GCC.SEGMENT6
             AND S7.FLEX_VALUE_SET_ID(+) = 1016141
             AND S7.FLEX_VALUE(+) = GCC.SEGMENT7
-						AND L.PERIOD_NAME >= I_PERIOD_NAME
+						-- V1.4 期间精确过滤：只返回指定会计期（原 >= 增量语义会跨期返回全部期间数据）
+						AND L.PERIOD_NAME = I_PERIOD_NAME
             -- V1.1 可选公司过滤：公司编码为空时按期间返回全部公司分录
             AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE)
             -- V1.3 仅返回已过账日记账行（STATUS = 'P'）
