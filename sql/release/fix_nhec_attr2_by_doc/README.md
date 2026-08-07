@@ -26,3 +26,5 @@
 | HL2026062924 | 2397297 | P1 NULL->41006; NEW->COMPLETED |
 | ZYQ2026062301 | 2395757 | P1 NULL->48033 |
 | BG260702330 | 2405523 | P1 NULL->130074-...-130094（50 行超列宽，截断前 21 个 SOURCE_ID，DML 在 ../fix_nhec_aps_attr2_link_bg260702330_prod_sqlplus.sql） |
+| BG260701658 | 2404508 | P1 NULL->72417-...-72441（51 行超列宽，截断前 25 个 SOURCE_ID，DML 在 ../fix_nhec_aps_attr2_link_2docs_prod_sqlplus.sql） |
+| BG260702272 | 2405539 | P1 NULL->130502-...-130522（31 行超列宽，截断前 21 个 SOURCE_ID，DML 在 ../fix_nhec_aps_attr2_link_2docs_prod_sqlplus.sql） |
