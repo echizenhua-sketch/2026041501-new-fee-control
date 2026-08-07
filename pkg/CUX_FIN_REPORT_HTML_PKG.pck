@@ -1,5 +1,4 @@
 CREATE OR REPLACE PACKAGE "APPS"."CUX_FIN_REPORT_HTML_PKG" IS
-PACKAGE        "CUX_FIN_REPORT_HTML_PKG" IS
 
   /*===============================================================
   *   Copyright (C) SIE Consulting Co., Ltd All rights reserved
@@ -442,7 +441,6 @@ END CUX_FIN_REPORT_HTML_PKG;
 
 /
 CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_FIN_REPORT_HTML_PKG" IS
-PACKAGE BODY        "CUX_FIN_REPORT_HTML_PKG" IS
 
    G_PKG_NAME VARCHAR2(240) := 'CUX_FIN_REPORT_HTML_PKG';
    G_LANG     VARCHAR2(240) := USERENV('LANG');
