@@ -407,6 +407,7 @@
      V1.0      2026-05-19    vinsion          Creation
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
      V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
+     V1.3      2026-08-07    echizen_hua      仅返回已过账日记账行（STATUS = 'P'）。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4068,7 +4069,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      Description:
                    查询 CUX_GL_BAL_JE_LINES_V 视图，
                    关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述，
-                   支持按期间或公司+期间过滤。
+                   支持按期间或公司+期间过滤；仅返回已过账（STATUS = 'P'）的日记账行。
                    返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
      Update History
      Version    Date         Name             Description
@@ -4076,6 +4077,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.0      2026-05-19    vinsion          Creation
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
      V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
+     V1.3      2026-08-07    echizen_hua      仅返回已过账日记账行（STATUS = 'P'）。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4173,7 +4175,9 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND S7.FLEX_VALUE(+) = GCC.SEGMENT7
 						AND L.PERIOD_NAME >= I_PERIOD_NAME
             -- V1.1 可选公司过滤：公司编码为空时按期间返回全部公司分录
-            AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE);
+            AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE)
+            -- V1.3 仅返回已过账日记账行（STATUS = 'P'）
+            AND L.STATUS = 'P';
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
