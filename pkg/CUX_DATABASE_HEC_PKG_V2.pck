@@ -394,12 +394,13 @@
      Purpose     :   获取日记账分录明细行
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据
-                                              -- P_PERIOD_NAME: 会计期间（下限过滤）
+                                               -- P_PERIOD_NAME: 会计期间（精确匹配）
                                               -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含日记账分录明细数据
      Description:
                    查询 CUX_GL_BAL_JE_LINES_V 视图，关联科目组合及各段描述值集，
-                   支持按期间或公司+期间过滤返回 JSON 数组。
+                   支持按指定会计期（精确匹配）或公司+期间过滤返回 JSON 数组。
+                   排除费控AP发票凭证：ENTITY_CODE='AP_INVOICES' 且发票 SOURCE='CUX_EMS_INVOICE' 的子账凭证行不返回。
                    返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
      Update History
      Version    Date         Name             Description
@@ -408,7 +409,9 @@
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
      V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
      V1.3      2026-08-07    echizen_hua      仅返回已过账日记账行（STATUS = 'P'）。
+     V1.4      2026-08-07    echizen_hua      期间精确过滤：只返回指定会计期（原 >= 增量语义会跨期返回全部期间数据）。
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
+     V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4064,14 +4067,15 @@ END CUX_DATABASE_HEC_PKG_V2;
      Purpose     :   获取日记账分录明细行
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据
-                                              -- P_PERIOD_NAME: 会计期间（下限过滤）
+                                               -- P_PERIOD_NAME: 会计期间（精确匹配）
                                               -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    查询 CUX_GL_BAL_JE_LINES_V 视图，
                    关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述，
-                   支持按期间或公司+期间过滤；仅返回已过账（STATUS = 'P'）的日记账行；
+                   支持按指定会计期（精确匹配）或公司+期间过滤；仅返回已过账（STATUS = 'P'）的日记账行；
                    科目范围限制：仅取组合属性DETAIL_BUDGETING_ALLOWED=Y（ALPHA_GL_ACC值集第一属性）的科目分录。
+                   排除费控AP发票凭证：ENTITY_CODE='AP_INVOICES' 且发票 SOURCE='CUX_EMS_INVOICE' 的子账凭证行不返回。
                    返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
      Update History
      Version    Date         Name             Description
@@ -4080,7 +4084,9 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
      V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
      V1.3      2026-08-07    echizen_hua      仅返回已过账日记账行（STATUS = 'P'）。
+     V1.4      2026-08-07    echizen_hua      期间精确过滤：只返回指定会计期（原 >= 增量语义会跨期返回全部期间数据）。
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
+     V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4184,7 +4190,16 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND L.STATUS = 'P'
             -- V1.5 科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目
             --      （该属性按科目组合维护，存于GL_CODE_COMBINATIONS_KFV.DETAIL_BUDGETING_ALLOWED）
-            AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y';
+            AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
+            -- V1.6 排除费控系统(HEC)创建的AP发票凭证
+            -- SOURCE_ID 在本视图跨 ENTITY_CODE 复用（AP_PAYMENTS=CHECK_ID/RECEIPTS=CASH_RECEIPT_ID 等），
+            -- 必须先限定 AP_INVOICES 再关联发票表，否则会撞号误删 AR 收款、AR 调整分录
+            AND (L.ENTITY_CODE IS NULL
+                 OR L.ENTITY_CODE <> 'AP_INVOICES'
+                 OR NOT EXISTS (SELECT 1
+                                      FROM AP_INVOICES_ALL AI
+                                     WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                       AND AI.SOURCE     = 'CUX_EMS_INVOICE'));
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
