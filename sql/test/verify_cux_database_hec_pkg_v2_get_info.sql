@@ -573,83 +573,106 @@ SELECT *
  WHERE ROWNUM <= 20;
 
 -- ---- V1.6 基线核验（对齐 CUR_BAL_JE_LINES：期间精确匹配 + STATUS='P' + DETAIL_BUDGETING_ALLOWED='Y' + 排除费控AP发票凭证）----
--- UAT 参考基线（2026-08-08 实测）：过滤前 10773 行 / 11 凭证；过滤后 10456 行 / 9 凭证；费控残留 0。
--- 数据增长时以 live 结果为准；重点核对：费控残留=0、撞号行保留、不平衡凭证数变化。
-WITH BASE AS (
-  SELECT L.*
-    FROM CUX_GL_BAL_JE_LINES_V L, GL_CODE_COMBINATIONS_KFV GCC
-   WHERE L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
-     AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
-     AND L.STATUS = 'P'
-     AND L.PERIOD_NAME = '2026-05'
-)
-SELECT '过滤前' SCOPE, COUNT(*) CNT, COUNT(DISTINCT JE_HEADER_ID) VOUCHERS FROM BASE
-UNION ALL
-SELECT '过滤后(V1.6)', COUNT(*), COUNT(DISTINCT JE_HEADER_ID)
-  FROM BASE L
- WHERE (L.ENTITY_CODE IS NULL OR L.ENTITY_CODE <> 'AP_INVOICES'
-        OR NOT EXISTS (SELECT 1 FROM AP_INVOICES_ALL AI
-                        WHERE AI.INVOICE_ID = L.SOURCE_ID
-                          AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-UNION ALL
-SELECT '费控残留(期望0)', COUNT(*), COUNT(DISTINCT JE_HEADER_ID)
-  FROM BASE L
- WHERE L.ENTITY_CODE = 'AP_INVOICES'
-   AND EXISTS (SELECT 1 FROM AP_INVOICES_ALL AI
-               WHERE AI.INVOICE_ID = L.SOURCE_ID
-                 AND AI.SOURCE = 'CUX_EMS_INVOICE');
+-- 以下改写为三个独立的单次扫描 SELECT（Q1/Q2/Q3），兼容 MCP query / execute_batch 工具（不使用 WITH CTE）。
+-- UAT 参考基线（2026-08-08 实测）：Q1: BASE_ROWS=10773, BASE_VOUCHERS=11, AFTER_ROWS=10456, AFTER_VOUCHERS=9, HEC_ROWS=317;
+-- Q2: COLLIDE_TOTAL=0, V16_EXCLUDED_COLLIDE=0; Q3: VOUCHERS=11, UNBAL_BEFORE=10, MIXED_VOUCHERS=2, UNBAL_AFTER=8。
+-- 数据增长时以 live 结果为准；重点核对：HEC_ROWS 为本次排除的费控行数、撞号行不被排除（V16_EXCLUDED_COLLIDE=0）、不新增不平衡。
 
--- 撞号保留检查：非 AP_INVOICES 行不得因 SOURCE_ID 撞上费控 INVOICE_ID 而被排除（过滤前后行数一致）
-WITH BASE AS (
-  SELECT L.*
-    FROM CUX_GL_BAL_JE_LINES_V L, GL_CODE_COMBINATIONS_KFV GCC
-   WHERE L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
-     AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
-     AND L.STATUS = 'P'
-     AND L.PERIOD_NAME = '2026-05'
-)
-SELECT '撞号行过滤前' SCOPE, COUNT(*) CNT
-  FROM BASE L
- WHERE L.ENTITY_CODE <> 'AP_INVOICES'
-   AND EXISTS (SELECT 1 FROM AP_INVOICES_ALL AI
-               WHERE AI.INVOICE_ID = L.SOURCE_ID
-                 AND AI.SOURCE = 'CUX_EMS_INVOICE')
-UNION ALL
-SELECT '撞号行过滤后(须与过滤前一致)', COUNT(*)
-  FROM BASE L
- WHERE L.ENTITY_CODE <> 'AP_INVOICES'
-   AND EXISTS (SELECT 1 FROM AP_INVOICES_ALL AI
-               WHERE AI.INVOICE_ID = L.SOURCE_ID
-                 AND AI.SOURCE = 'CUX_EMS_INVOICE')
-   AND (L.ENTITY_CODE IS NULL OR L.ENTITY_CODE <> 'AP_INVOICES'
-        OR NOT EXISTS (SELECT 1 FROM AP_INVOICES_ALL AI
-                        WHERE AI.INVOICE_ID = L.SOURCE_ID
-                          AND AI.SOURCE = 'CUX_EMS_INVOICE'));
+-- Q1 基线对比：过滤前后行数/凭证数 + 费控行数（HEC_ROWS = V1.6 排除的费控AP发票凭证行数）
+SELECT COUNT(*) BASE_ROWS,
+       COUNT(DISTINCT L.JE_HEADER_ID) BASE_VOUCHERS,
+       SUM(CASE WHEN (L.ENTITY_CODE IS NULL
+                      OR L.ENTITY_CODE <> 'AP_INVOICES'
+                      OR NOT EXISTS (SELECT 1
+                                       FROM AP_INVOICES_ALL AI
+                                      WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                        AND AI.SOURCE = 'CUX_EMS_INVOICE'))
+                THEN 1 ELSE 0 END) AFTER_ROWS,
+       COUNT(DISTINCT CASE WHEN (L.ENTITY_CODE IS NULL
+                                 OR L.ENTITY_CODE <> 'AP_INVOICES'
+                                 OR NOT EXISTS (SELECT 1
+                                                  FROM AP_INVOICES_ALL AI
+                                                 WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                                   AND AI.SOURCE = 'CUX_EMS_INVOICE'))
+                           THEN L.JE_HEADER_ID END) AFTER_VOUCHERS,
+       SUM(CASE WHEN L.ENTITY_CODE = 'AP_INVOICES'
+                 AND EXISTS (SELECT 1
+                               FROM AP_INVOICES_ALL AI
+                              WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                AND AI.SOURCE = 'CUX_EMS_INVOICE')
+                THEN 1 ELSE 0 END) HEC_ROWS
+  FROM CUX_GL_BAL_JE_LINES_V L, GL_CODE_COMBINATIONS_KFV GCC
+ WHERE L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+   AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
+   AND L.STATUS = 'P'
+   AND L.PERIOD_NAME = '2026-05';
 
--- 借贷平衡复核：V1.5 科目过滤后凭证级借贷不保证平衡（科目过滤自身语义）；
--- 此处对比 V1.6 过滤前后不平衡凭证数，确认排除不新增不平衡（UAT 2026-05 实测：10 -> 8）
-WITH BASE AS (
-  SELECT L.*
-    FROM CUX_GL_BAL_JE_LINES_V L, GL_CODE_COMBINATIONS_KFV GCC
-   WHERE L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
-     AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
-     AND L.STATUS = 'P'
-     AND L.PERIOD_NAME = '2026-05'
-)
-SELECT '过滤前不平衡凭证(差额>0.005)' SCOPE, COUNT(*) CNT
-  FROM (SELECT JE_HEADER_ID
-          FROM BASE
-         GROUP BY JE_HEADER_ID
-        HAVING ABS(SUM(NVL(ACCOUNTED_DR,0)) - SUM(NVL(ACCOUNTED_CR,0))) > 0.005)
-UNION ALL
-SELECT '过滤后不平衡凭证', COUNT(*)
-  FROM (SELECT JE_HEADER_ID
-          FROM BASE L
-         WHERE (L.ENTITY_CODE IS NULL OR L.ENTITY_CODE <> 'AP_INVOICES'
-                OR NOT EXISTS (SELECT 1 FROM AP_INVOICES_ALL AI
-                                WHERE AI.INVOICE_ID = L.SOURCE_ID
-                                  AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-         GROUP BY JE_HEADER_ID
-        HAVING ABS(SUM(NVL(ACCOUNTED_DR,0)) - SUM(NVL(ACCOUNTED_CR,0))) > 0.005);
+-- Q2 撞号保留检查：非 AP_INVOICES 行即使 SOURCE_ID 撞上费控 INVOICE_ID，也不得被 V1.6 排除（V16_EXCLUDED_COLLIDE 期望 0）
+SELECT SUM(CASE WHEN L.ENTITY_CODE <> 'AP_INVOICES'
+                 AND EXISTS (SELECT 1
+                               FROM AP_INVOICES_ALL AI
+                              WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                AND AI.SOURCE = 'CUX_EMS_INVOICE')
+                THEN 1 ELSE 0 END) COLLIDE_TOTAL,
+       SUM(CASE WHEN L.ENTITY_CODE <> 'AP_INVOICES'
+                 AND EXISTS (SELECT 1
+                               FROM AP_INVOICES_ALL AI
+                              WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                AND AI.SOURCE = 'CUX_EMS_INVOICE')
+                 AND NOT (L.ENTITY_CODE IS NULL
+                          OR L.ENTITY_CODE <> 'AP_INVOICES'
+                          OR NOT EXISTS (SELECT 1
+                                           FROM AP_INVOICES_ALL AI
+                                          WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                            AND AI.SOURCE = 'CUX_EMS_INVOICE'))
+                THEN 1 ELSE 0 END) V16_EXCLUDED_COLLIDE
+  FROM CUX_GL_BAL_JE_LINES_V L, GL_CODE_COMBINATIONS_KFV GCC
+ WHERE L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+   AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
+   AND L.STATUS = 'P'
+   AND L.PERIOD_NAME = '2026-05';
+
+-- Q3 借贷平衡复核：V1.5 科目过滤后凭证级借贷不保证平衡（科目过滤自身语义）；
+-- 对比 V1.6 过滤前后不平衡凭证数（差额>0.005），确认排除不新增不平衡（UAT 2026-05 实测：UNBAL_BEFORE=10 -> UNBAL_AFTER=8）
+SELECT COUNT(*) VOUCHERS,
+       SUM(CASE WHEN ABS(DR - CR) > 0.005 THEN 1 ELSE 0 END) UNBAL_BEFORE,
+       SUM(CASE WHEN HEC_CNT > 0 AND KEPT_CNT > 0 THEN 1 ELSE 0 END) MIXED_VOUCHERS,
+       SUM(CASE WHEN KEPT_CNT > 0 AND ABS(KDR - KCR) > 0.005 THEN 1 ELSE 0 END) UNBAL_AFTER
+  FROM (SELECT L.JE_HEADER_ID,
+               SUM(NVL(L.ACCOUNTED_DR, 0)) DR,
+               SUM(NVL(L.ACCOUNTED_CR, 0)) CR,
+               SUM(CASE WHEN L.ENTITY_CODE = 'AP_INVOICES'
+                         AND EXISTS (SELECT 1
+                                       FROM AP_INVOICES_ALL AI
+                                      WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                        AND AI.SOURCE = 'CUX_EMS_INVOICE')
+                        THEN 1 ELSE 0 END) HEC_CNT,
+               SUM(CASE WHEN (L.ENTITY_CODE IS NULL
+                              OR L.ENTITY_CODE <> 'AP_INVOICES'
+                              OR NOT EXISTS (SELECT 1
+                                               FROM AP_INVOICES_ALL AI
+                                              WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                                AND AI.SOURCE = 'CUX_EMS_INVOICE'))
+                        THEN 1 ELSE 0 END) KEPT_CNT,
+               SUM(CASE WHEN (L.ENTITY_CODE IS NULL
+                              OR L.ENTITY_CODE <> 'AP_INVOICES'
+                              OR NOT EXISTS (SELECT 1
+                                               FROM AP_INVOICES_ALL AI
+                                              WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                                AND AI.SOURCE = 'CUX_EMS_INVOICE'))
+                        THEN NVL(L.ACCOUNTED_DR, 0) ELSE 0 END) KDR,
+               SUM(CASE WHEN (L.ENTITY_CODE IS NULL
+                              OR L.ENTITY_CODE <> 'AP_INVOICES'
+                              OR NOT EXISTS (SELECT 1
+                                               FROM AP_INVOICES_ALL AI
+                                              WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                                AND AI.SOURCE = 'CUX_EMS_INVOICE'))
+                        THEN NVL(L.ACCOUNTED_CR, 0) ELSE 0 END) KCR
+          FROM CUX_GL_BAL_JE_LINES_V L, GL_CODE_COMBINATIONS_KFV GCC
+         WHERE L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+           AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
+           AND L.STATUS = 'P'
+           AND L.PERIOD_NAME = '2026-05'
+         GROUP BY L.JE_HEADER_ID);
 
 
