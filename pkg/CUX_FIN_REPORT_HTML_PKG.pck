@@ -20442,6 +20442,7 @@ E_SET_ID = 1014154*/
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2015-08-19   NIECHUNJIE          Created
    *     V1.1     2026-08-07   ECHIZEN_HUA         修复AP付款分支CUX_CM_CASH负数行金额被ABS取反导致现金流量符号错误(BG260701687)
+   *     V1.2     2026-08-08   ECHIZEN_HUA         负数付款(退款)再乘SIGN(AC.AMOUNT)，避免SIGN(银行余额)二次取反(LJN260501应为+8900)
      ===============================================================*/
    FUNCTION GET_CASH_FLOW_DAILY_STR(RETCODE                OUT VARCHAR2,
                                     ERRORMODULE            OUT VARCHAR2,
@@ -20607,8 +20608,8 @@ E_SET_ID = 1014154*/
                             /*,DECODE(CC.AMOUNT,NULL,(NVL(XL.ACCOUNTED_DR, 0)-NVL(XL.ACCOUNTED_CR, 0)),SIGN(NVL(XL.ACCOUNTED_DR, 0)-NVL(XL.ACCOUNTED_CR, 0))*ABS(CC.AMOUNT)*(ABS(IP.AMOUNT)/decode(ABS(AC.AMOUNT),0,1,ABS(AC.AMOUNT)))*   --by sie_lhb 20150310
                             (NVL(XL.ACCOUNTED_DR, 0)-NVL(XL.ACCOUNTED_CR, 0))/(NVL(XL.ENTERED_DR, 0)-NVL(XL.ENTERED_CR, 0))) ACCOUNTED_BALANCE*/
 
-                            ,DECODE(CC.AMOUNT,NULL,A.ACCOUNTED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * ROUND(CC.AMOUNT * NVL(AC.EXCHANGE_RATE,1),2)) ACCOUNTED_BALANCE --modify by yangchangwei20150819 --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign
-                            ,DECODE(CC.AMOUNT,NULL,A.ENTERED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * CC.AMOUNT) ENTERED_BALANCE --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign
+                            ,DECODE(CC.AMOUNT,NULL,A.ACCOUNTED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * SIGN(AC.AMOUNT) * ROUND(CC.AMOUNT * NVL(AC.EXCHANGE_RATE,1),2)) ACCOUNTED_BALANCE --modify by yangchangwei20150819 --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign --fix by echizen_hua 20260808 add SIGN(AC.AMOUNT) keep refund direction
+                            ,DECODE(CC.AMOUNT,NULL,A.ENTERED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * SIGN(AC.AMOUNT) * CC.AMOUNT) ENTERED_BALANCE --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign --fix by echizen_hua 20260808 add SIGN(AC.AMOUNT) keep refund direction
                             ,CC.CASH_NUMBER CASH_FLOW
                             ,CUX_FIN_PKG.Get_Cash_Flow(CC.CASH_NUMBER) FLOW_DESC
                             ,CC.BUSINESS_ORG DIV_NUM
@@ -20813,8 +20814,8 @@ E_SET_ID = 1014154*/
                             /*,DECODE(CC.AMOUNT,NULL,(NVL(XL.ACCOUNTED_DR, 0)-NVL(XL.ACCOUNTED_CR, 0)),SIGN(NVL(XL.ACCOUNTED_DR, 0)-NVL(XL.ACCOUNTED_CR, 0))*ABS(CC.AMOUNT)*(ABS(IP.AMOUNT)/decode(ABS(AC.AMOUNT),0,1,ABS(AC.AMOUNT)))*   --by sie_lhb 20150310
 
                             (NVL(XL.ACCOUNTED_DR, 0)-NVL(XL.ACCOUNTED_CR, 0))/(NVL(XL.ENTERED_DR, 0)-NVL(XL.ENTERED_CR, 0))) ACCOUNTED_BALANCE*/
-                            ,DECODE(CC.AMOUNT,NULL,A.ACCOUNTED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * ROUND(CC.AMOUNT * NVL(AC.EXCHANGE_RATE,1),2)) ACCOUNTED_BALANCE --modify by yangchangwei20150819 --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign
-                            ,DECODE(CC.AMOUNT,NULL,A.ENTERED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * CC.AMOUNT) ENTERED_BALANCE --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign
+                            ,DECODE(CC.AMOUNT,NULL,A.ACCOUNTED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * SIGN(AC.AMOUNT) * ROUND(CC.AMOUNT * NVL(AC.EXCHANGE_RATE,1),2)) ACCOUNTED_BALANCE --modify by yangchangwei20150819 --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign --fix by echizen_hua 20260808 add SIGN(AC.AMOUNT) keep refund direction
+                            ,DECODE(CC.AMOUNT,NULL,A.ENTERED_BALANCE,SIGN(A.ACCOUNTED_BALANCE) * SIGN(AC.AMOUNT) * CC.AMOUNT) ENTERED_BALANCE --fix by echizen_hua 20260807 remove ABS keep negative CC.AMOUNT sign --fix by echizen_hua 20260808 add SIGN(AC.AMOUNT) keep refund direction
                             ,CC.CASH_NUMBER CASH_FLOW
                             ,CUX_FIN_PKG.Get_Cash_Flow(CC.CASH_NUMBER) FLOW_DESC
                             ,CC.BUSINESS_ORG DIV_NUM
