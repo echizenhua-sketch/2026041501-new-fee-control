@@ -113,15 +113,17 @@ UAT 实测对比（2026-05，`STATUS='P'`，含 V1.5 科目过滤 `GCC.DETAIL_BU
 
 借贷平衡口径（重要变化）：原"过滤后借贷差额为 0"的结论在无科目过滤时成立。V1.5 科目过滤（`DETAIL_BUDGETING_ALLOWED='Y'`）上线后，科目过滤自身按科目摘除部分分录，凭证级借贷**不再保证平衡**：UAT 2026-05 实测过滤前 11 个凭证已有 10 个不平衡；本方案过滤后剩 9 个凭证、8 个不平衡，未新增不平衡类型。2 个混合凭证的不平衡额发生变化（5098801: -276,966.77 → -298,141.58；5099801: +25,734.24 → -132,743.36），原因是详预算科目上残留的费控行在该凭证内不构成借贷闭环。费控需求方需接受"仅返回详预算科目行、凭证级借贷不等"的口径。
 
-### 3.3 待确认口径：费控发票的付款凭证是否一并排除
+### 3.3 费控发票的付款凭证一并排除（原待确认口径，已确认）
+
+> 口径已于 2026-08-08 经费控需求方确认：付款凭证一并排除，混票付款单按整单排除。落地实现与实测基线见 3.4。
 
 本方案只排除 `ENTITY_CODE='AP_INVOICES'` 的发票凭证，**未排除**这些发票付款后产生的 `ENTITY_CODE='AP_PAYMENTS'` 付款凭证。
 
 UAT 实测（2026-01 起）：按 `AP_INVOICE_PAYMENTS_ALL.CHECK_ID` 追溯，费控发票对应的付款凭证有 **13276 行 / 240 个凭证**。这些行不会被 3 节的条件带走（直接用 `SOURCE_ID` 关联发票表命中 0 行，已验证）。
 
-**注意**："命中 0 行"目前仅 UAT 验证；PROD 的 `CHECK_ID` 与费控 `INVOICE_ID` 撞号情况未实测。若采纳下方可选口径，须先在 PROD 复核撞号情况。
+**注意**："命中 0 行"目前仅 UAT 验证；PROD 的 `CHECK_ID` 与费控 `INVOICE_ID` 撞号情况未实测。若采纳下方可选口径，须先在 PROD 复核撞号情况。（已复核：2026-08-08 UAT/PROD 实测验证脚本 Q2 `V17_EXCLUDED_COLLIDE=0`，撞号行未被误排除，见 3.4。）
 
-需与费控需求方确认口径后再决定是否追加。若需一并排除：
+该口径已确认追加（2026-08-08），采用写法如下（已实现为 V1.7，见 3.4）：
 
 ```sql
 -- 可选：一并排除费控发票产生的付款凭证
@@ -134,7 +136,55 @@ AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
                         AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
 ```
 
-**风险提示**：一张付款单可能同时支付费控与非费控发票，上述 `EXISTS` 会把整张付款单的分录全部排除。若需精确到"仅排除费控发票对应的付款金额行"，需按 `XLA_AE_LINES` 追溯到发票级别，复杂度显著上升。确认口径时须明确这一点。
+**风险提示**：一张付款单可能同时支付费控与非费控发票，上述 `EXISTS` 会把整张付款单的分录全部排除。若需精确到"仅排除费控发票对应的付款金额行"，需按 `XLA_AE_LINES` 追溯到发票级别，复杂度显著上升。确认口径时须明确这一点。（已确认：按整单排除口径执行，见 3.4。）
+
+### 3.4 V1.7 扩展：费控付款凭证与费控 GL 直连日记账排除（需求方已确认）
+
+**背景**：费控需求方确认 `CUX_DOC_HEC_PCK` 等费控接口进入 EBS 的数据所产生的**全部总账凭证**都要排除。逐接口核实后，费控数据进入总账的触点及覆盖情况如下：
+
+| 费控触点 | EBS 落点 | 总账凭证形态 | 覆盖 |
+|---|---|---|---|
+| 报销/预付发票导入（`CUX_EMS_AP_INTERFACE_PKG`） | AP 发票 `SOURCE='CUX_EMS_INVOICE'` | `ENTITY_CODE='AP_INVOICES'` 子账凭证 | V1.6 已排除 |
+| 付款计划回传 | AP 付款单（`AP_CHECKS_ALL`） | `ENTITY_CODE='AP_PAYMENTS'` 子账凭证 | V1.7 排除 |
+| 核销/取消核销 | 挂回被核销发票 | 发票实体凭证 | 随发票实体由 V1.6 覆盖 |
+| GL 直连导入（`CUX_EMS_GL_IMPORT.IMPORT_HEC_GL_INTERFACE`） | GL 日记账 `USER_JE_SOURCE_NAME='费控导入'` | 普通日记账（视图段1） | V1.7 排除 |
+
+V1.7 在游标 `CUR_BAL_JE_LINES` 的 V1.6 条件后追加两段：
+
+```sql
+-- V1.7 排除费控发票产生的AP付款凭证：SOURCE_ID 在 AP_PAYMENTS 实体下为 CHECK_ID，
+-- 经 AP_INVOICE_PAYMENTS_ALL 追溯所付发票，发票 SOURCE='CUX_EMS_INVOICE' 即费控付款
+AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
+         AND EXISTS (SELECT 1
+                       FROM AP_INVOICE_PAYMENTS_ALL AIP,
+                            AP_INVOICES_ALL         AI
+                      WHERE AIP.CHECK_ID  = L.SOURCE_ID
+                        AND AI.INVOICE_ID = AIP.INVOICE_ID
+                        AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+-- V1.7 排除费控GL直连导入的日记账（USER_JE_SOURCE_NAME 由接口逐行传递，已核实）
+AND (L.USER_JE_SOURCE_NAME IS NULL
+     OR L.USER_JE_SOURCE_NAME <> '费控导入')
+```
+
+**判定依据**：
+
+- 付款追溯链先限定 `ENTITY_CODE='AP_PAYMENTS'` 再经 `AP_INVOICE_PAYMENTS_ALL`（CHECK_ID ↔ INVOICE_ID 多对多）关联发票，防 SOURCE_ID 撞号（同 2.2 口径）。
+- GL 直连标识：`IMPORT_HEC_GL_INTERFACE` 将接口表 `USER_JE_SOURCE_NAME` 逐行写入 GL 接口表并传递至 `GL_JE_HEADERS`；`'费控导入'` 为费控专用来源名。`'费用导入'`、`'EMS导入'`、`'中台导入'` 等其它导入来源**不在排除范围**（需求方已确认）。
+- 混票付款单按**整单排除**执行（3.3 风险提示口径，需求方已确认接受）：只要付款单支付过任一张费控发票，该付款单全部分录排除。
+
+**实测基线（2026-05、`STATUS='P'`，含 V1.5 科目过滤，2026-08-08 live）**：
+
+| 环境 | Q1 BASE（行/凭证） | V1.6 后 | V1.7 后 | 新增排除 PAY/GL |
+|---|---|---|---|---|
+| UAT | 10773 / 11 | 10456 / 9 | **10455 / 8** | 1 行 / 0 行 |
+| PROD | 48282 / 390 | 46133 / 352 | **46132 / 351** | 1 行 / 0 行 |
+
+**边界说明**：
+
+- PROD 自 2026 年起费控付款共 12 行分录 / 10 个凭证，涉及 12 张支票均为纯费控付款、无混票，"整单排除"当前无额外误删面。
+- GL 直连两环境当前期间命中 0 行（接口表仅 2 行 NEW 未导入），条件为前瞻防御。
+- 不平衡凭证不新增：UAT 10 → 8（V1.6 已述口径），V1.7 后 NEW_UNBAL=0；PROD 374 → 337，NEW_UNBAL=0。
+- Q2 撞号保留检查两环境 `V17_EXCLUDED_COLLIDE=0`，非费控实体行未因 SOURCE_ID 撞号被误排除。
 
 ## 4. 影响与同步修改
 
@@ -154,6 +204,12 @@ AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
 
 ```sql
 -- V1.6 2026-08-08 echizen_hua 排除费控AP发票凭证（ENTITY_CODE='AP_INVOICES' 且发票 SOURCE='CUX_EMS_INVOICE'）。
+```
+
+V1.7（2026-08-08 需求方确认 3.4 节后追加）：
+
+```sql
+-- V1.7 2026-08-08 echizen_hua 排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
 ```
 
 包规范（约第 391-411 行）与包体（约第 4060-4081 行）两处注释头都要同步。
@@ -201,7 +257,7 @@ PROD 数据库现状已是 **V1.5**（`ALL_OBJECTS@TO_EBS_PROD_APPS` 显示 PACK
 1. 按 `CLAUDE.md` 第 8 节 Git 闭环先提交并推送 `origin/main`，再编译。
 2. 编译包（Oracle MCP `execute_batch`，或 SQLPlus 前先设 `NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8`）。
 3. 查询 `ALL_OBJECTS` / `ALL_ERRORS` 确认 `CUX_DATABASE_HEC_PKG_V2` 状态为 `VALID` 且无编译错误。
-4. 执行修正后的验证脚本，对照第 3 节实测基线核对行数与凭证数（2026-05：UAT 10773/11 → 10456/9，费控残留 0；PROD 同窗口 48282/390 → 46133/352）。
+4. 执行修正后的验证脚本，对照第 3 节实测基线核对行数与凭证数（V1.7 口径，2026-05：UAT 10773/11 → 10455/8（费控发票 317 行、费控付款 1 行、GL 直连 0 行）；PROD 同窗口 48282/390 → 46132/351（费控发票 2149 行、费控付款 1 行、GL 直连 0 行））。
 5. 抽查费控凭证：取 `JE_SOURCE='Payables'`、`ENTITY_CODE='AP_INVOICES'`、`SOURCE_ID` 对应 `SOURCE='CUX_EMS_INVOICE'` 的发票行，确认不再出现在结果中。
 6. 反向抽查防误删：执行验证脚本的撞号行检查，确认非 `AP_INVOICES` 行不因撞号被排除（过滤前后行数一致；UAT 当前窗口实测为 0）。注：`5095805` 凭证不在 V1.5 科目范围内，不进入基线。
 7. 借贷平衡复核：按 `JE_HEADER_ID` 汇总，对比过滤前后差额 >0.005 的不平衡凭证数（UAT 2026-05 参考：10 → 8）；V1.5 科目过滤语义下凭证级借贷不保证平衡，重点确认不新增不平衡。
