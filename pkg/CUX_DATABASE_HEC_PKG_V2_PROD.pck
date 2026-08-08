@@ -412,6 +412,7 @@ PACKAGE        "CUX_DATABASE_HEC_PKG_V2" IS
      V1.4      2026-08-07    echizen_hua      期间精确过滤：只返回指定会计期（原 >= 增量语义会跨期返回全部期间数据）。
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
+     V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4085,6 +4086,7 @@ PACKAGE BODY        "CUX_DATABASE_HEC_PKG_V2" IS
      V1.4      2026-08-07    echizen_hua      期间精确过滤：只返回指定会计期（原 >= 增量语义会跨期返回全部期间数据）。
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
+     V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4197,7 +4199,19 @@ PACKAGE BODY        "CUX_DATABASE_HEC_PKG_V2" IS
                  OR NOT EXISTS (SELECT 1
                                       FROM AP_INVOICES_ALL AI
                                      WHERE AI.INVOICE_ID = L.SOURCE_ID
-                                       AND AI.SOURCE     = 'CUX_EMS_INVOICE'));
+                                       AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+            -- V1.7 排除费控发票产生的AP付款凭证（CUX_PAYMENT_SCHEDULES 付款计划驱动的付款单）
+            -- 一张付款单若同时支付费控与非费控发票，整张付款凭证会被排除（需求方已确认口径）
+            AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
+                     AND EXISTS (SELECT 1
+                                   FROM AP_INVOICE_PAYMENTS_ALL AIP,
+                                        AP_INVOICES_ALL         AI
+                                  WHERE AIP.CHECK_ID  = L.SOURCE_ID
+                                    AND AI.INVOICE_ID = AIP.INVOICE_ID
+                                    AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+            -- V1.7 排除费控GL直连日记账（RECEIVE_GL_INTERFACE -> CUX_HEC_GL_INTERFACE -> GL导入，来源名固定'费控导入'）
+            AND (L.USER_JE_SOURCE_NAME IS NULL
+                 OR L.USER_JE_SOURCE_NAME <> '费控导入');
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
