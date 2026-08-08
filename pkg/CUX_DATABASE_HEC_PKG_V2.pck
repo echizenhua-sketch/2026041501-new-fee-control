@@ -408,6 +408,7 @@
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
      V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
      V1.3      2026-08-07    echizen_hua      仅返回已过账日记账行（STATUS = 'P'）。
+     V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4069,7 +4070,8 @@ END CUX_DATABASE_HEC_PKG_V2;
      Description:
                    查询 CUX_GL_BAL_JE_LINES_V 视图，
                    关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述，
-                   支持按期间或公司+期间过滤；仅返回已过账（STATUS = 'P'）的日记账行。
+                   支持按期间或公司+期间过滤；仅返回已过账（STATUS = 'P'）的日记账行；
+                   科目范围限制：仅取组合属性DETAIL_BUDGETING_ALLOWED=Y（ALPHA_GL_ACC值集第一属性）的科目分录。
                    返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
      Update History
      Version    Date         Name             Description
@@ -4078,6 +4080,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.1      2026-08-05    echizen_hua      去掉rownum<=10测试限制；新增P_COMPANY_CODE可选参数，支持公司+期间过滤，未传公司仅按期间过滤。
      V1.2      2026-08-05    echizen_hua      返回JSON新增账套OU(ou,SEGMENT1)与科目段(accountSegment,SEGMENT3)字段。
      V1.3      2026-08-07    echizen_hua      仅返回已过账日记账行（STATUS = 'P'）。
+     V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4178,7 +4181,10 @@ END CUX_DATABASE_HEC_PKG_V2;
             -- V1.1 可选公司过滤：公司编码为空时按期间返回全部公司分录
             AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE)
             -- V1.3 仅返回已过账日记账行（STATUS = 'P'）
-            AND L.STATUS = 'P';
+            AND L.STATUS = 'P'
+            -- V1.5 科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目
+            --      （该属性按科目组合维护，存于GL_CODE_COMBINATIONS_KFV.DETAIL_BUDGETING_ALLOWED）
+            AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y';
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
