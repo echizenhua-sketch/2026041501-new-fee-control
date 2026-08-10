@@ -28,7 +28,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                in     P_COMPANY_CODE   -- 公司编码（科目段1，可选，为空则不限公司）
                in     P_MODE           -- 来源：REQUEST=并发请求 / ONLINE=在线回源
      Return      :   无
-     Description :   原子替换：旧行标 O -> 重算 -> 插入新 C 行 -> 删旧 O 行 -> COMMIT。
+     Description :   原子替换：旧行标 O -> 重算 -> 删旧行释放唯一键 -> 插入新 C 行 -> COMMIT。
                     重算异常 ROLLBACK，旧 C 行自动恢复，输出永不缺数据。
                     并发保护：30 分钟内已有 RUNNING 刷新则跳过，建议并发程序单实例运行。
      Update History
@@ -590,8 +590,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
         FROM CUX_BAL_JE_LINES_CACHE
        WHERE PERIOD_NAME = P_PERIOD_NAME
          AND COMPANY_CODE = L_COMPANY_KEY;
+      -- 30 删除旧 P/O 行释放唯一键（原子替换前提；失败整体回滚，旧 C 行自动恢复）
+      DELETE FROM CUX_BAL_JE_LINES_CACHE
+       WHERE PERIOD_NAME = P_PERIOD_NAME
+         AND COMPANY_CODE = L_COMPANY_KEY;
 
-      -- 30 插入新 C 行（当前有效缓存）
+      -- 31 插入新 C 行（当前有效缓存）
       INSERT INTO CUX_BAL_JE_LINES_CACHE
         (CACHE_ID,
          PERIOD_NAME,
@@ -629,16 +633,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
          FND_GLOBAL.USER_ID,
          SYSDATE);
 
-      -- 31 删除旧 O 行（原子替换收尾）
+      -- 32 删除旧 O 行（兜底清理，通常已在步骤30清除）
       DELETE FROM CUX_BAL_JE_LINES_CACHE
        WHERE PERIOD_NAME = P_PERIOD_NAME
          AND COMPANY_CODE = L_COMPANY_KEY
          AND STATUS = 'O';
 
-      -- 32 一次性提交，缓存对外生效
+      -- 33 一次性提交，缓存对外生效
       COMMIT;
 
-      -- 33 记录处理节点日志
+      -- 34 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 刷新完成, 期间=' ||
                                 P_PERIOD_NAME || ', 公司编码=' || L_COMPANY_KEY ||
                                 ', 条数=' || L_TOTAL_COUNT || ', 耗时=' ||
