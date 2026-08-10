@@ -75,7 +75,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
      V1.0      2026-08-10    echizen_hua      Creation
    ===============================================================*/
 
-   G_PKG_NAME       CONSTANT VARCHAR2(30) := 'CUX_PROC_BAL_JE_LINES_CACHE_PKG';
+   G_PKG_NAME       CONSTANT VARCHAR2(60) := 'CUX_PROC_BAL_JE_LINES_CACHE_PKG';
    G_FETCH_LIMIT    CONSTANT PLS_INTEGER := 200;
    G_LOG_INTERVAL   CONSTANT PLS_INTEGER := 200;
 
@@ -397,12 +397,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 4 缓存键统一：公司编码为空 -> 'ALL'（唯一索引中 NULL 不参与唯一约束，用 ALL 表示不限公司）
       L_COMPANY_KEY := NVL(TRIM(P_COMPANY_CODE), 'ALL');
 
-      -- 5 并发保护：30 分钟内已有 RUNNING 刷新则跳过（建议并发程序单实例运行）
+      -- 5 并发保护：30 分钟内已有真实刷新进行中（旧行已标 O）则跳过；
+      --   P 占位行(在线未命中预约)是当前请求自己的任务，不参与互斥
       SELECT COUNT(*)
         INTO L_RUNNING_CNT
         FROM CUX_BAL_JE_LINES_CACHE
        WHERE PERIOD_NAME = P_PERIOD_NAME
          AND COMPANY_CODE = L_COMPANY_KEY
+         AND STATUS = 'O'
          AND REFRESH_STATUS = 'RUNNING'
          AND REFRESH_START_DATE >= SYSDATE - 30 / 1440;
 
@@ -430,8 +432,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 10 写入 JSON 数组开始标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_DATA, 1, '[');
 
-      -- 11 按期间+公司编码打开游标
-      OPEN CUR_BAL_JE_LINES(P_PERIOD_NAME, L_COMPANY_KEY);
+      -- 11 按期间+公司编码打开游标（入参用原始公司编码，NULL=不限公司；'ALL' 仅作缓存键）
+      OPEN CUR_BAL_JE_LINES(P_PERIOD_NAME, TRIM(P_COMPANY_CODE));
 
       -- 12 循环处理业务数据
       LOOP
@@ -652,7 +654,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
          -- 36 组装错误信息
          L_ERR_MSG := SUBSTR(SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 4000);
 
-         -- 37 自治事务记录失败状态，便于排查
+         -- 37 记录失败状态（回滚后占位/旧行仍为 RUNNING，只标记 RUNNING 行，避免误标有效缓存）
          BEGIN
             UPDATE CUX_BAL_JE_LINES_CACHE
                SET REFRESH_STATUS    = 'FAILED',
@@ -660,7 +662,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                    REFRESH_END_DATE  = SYSDATE,
                    REFRESH_REQUEST_ID = FND_GLOBAL.CONC_REQUEST_ID
              WHERE PERIOD_NAME = P_PERIOD_NAME
-               AND COMPANY_CODE = L_COMPANY_KEY;
+               AND COMPANY_CODE = L_COMPANY_KEY
+               AND REFRESH_STATUS = 'RUNNING';
             COMMIT;
          EXCEPTION
             WHEN OTHERS THEN
