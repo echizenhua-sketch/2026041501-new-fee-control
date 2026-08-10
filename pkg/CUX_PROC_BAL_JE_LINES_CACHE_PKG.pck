@@ -41,6 +41,31 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                            P_MODE         IN VARCHAR2 DEFAULT 'REQUEST');
 
    /*===============================================================
+     Program Name:   REFRESH_CACHE_CP
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   并发程序 CUXBALJECACHEREFRESH 标准入口
+     Parameters  :
+               out    P_ERRBUF         -- 标准并发程序错误缓冲
+               out    P_RETCODE        -- 标准并发程序返回码 0=成功 2=失败
+               in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选）
+               in     P_MODE           -- 来源：REQUEST=并发请求
+     Return      :   无
+     Description :   EBS FNDLIBR 调用 PL/SQL 并发程序时固定传 ERRBUF/RETCODE
+                    + SRS 参数（2+N），本入口补齐标准签名后转调 REFRESH_CACHE。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   PROCEDURE REFRESH_CACHE_CP(P_ERRBUF        OUT VARCHAR2,
+                              P_RETCODE       OUT VARCHAR2,
+                              P_PERIOD_NAME   IN  VARCHAR2,
+                              P_COMPANY_CODE  IN  VARCHAR2 DEFAULT NULL,
+                              P_MODE          IN  VARCHAR2 DEFAULT 'REQUEST');
+
+   /*===============================================================
      Program Name:   PURGE_EXPIRED_CACHE
      Author      :   echizen_hua
      Created     :   2026-08-10
@@ -735,6 +760,63 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
          -- 10 重新抛出异常
          RAISE;
    END PURGE_EXPIRED_CACHE;
+
+   /*===============================================================
+     Program Name:   REFRESH_CACHE_CP
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   并发程序 CUXBALJECACHEREFRESH 标准入口
+     Parameters  :
+               out    P_ERRBUF         -- 标准并发程序错误缓冲
+               out    P_RETCODE        -- 标准并发程序返回码 0=成功 2=失败
+               in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选）
+               in     P_MODE           -- 来源：REQUEST=并发请求
+     Return      :   无
+     Description :   补齐 FNDLIBR 要求的 ERRBUF/RETCODE 签名后转调 REFRESH_CACHE；
+                    异常不外抛，以 P_RETCODE=2 上报，保证并发请求正常收尾。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   PROCEDURE REFRESH_CACHE_CP(P_ERRBUF        OUT VARCHAR2,
+                              P_RETCODE       OUT VARCHAR2,
+                              P_PERIOD_NAME   IN  VARCHAR2,
+                              P_COMPANY_CODE  IN  VARCHAR2 DEFAULT NULL,
+                              P_MODE          IN  VARCHAR2 DEFAULT 'REQUEST') IS
+   BEGIN
+
+      -- 1 记录并发入口开始日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE_CP 开始, 期间=' ||
+                                P_PERIOD_NAME || ', 公司=' ||
+                                NVL(P_COMPANY_CODE, '空'));
+
+      -- 2 转调实际刷新逻辑（原子替换旧行、重算、写缓存、更新刷新状态）
+      REFRESH_CACHE(P_PERIOD_NAME  => P_PERIOD_NAME,
+                    P_COMPANY_CODE => P_COMPANY_CODE,
+                    P_MODE         => P_MODE);
+
+      -- 3 成功时回写标准返回码
+      P_RETCODE := '0';
+      P_ERRBUF  := NULL;
+
+      -- 4 记录并发入口完成日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE_CP 完成, 期间=' ||
+                                P_PERIOD_NAME);
+
+   EXCEPTION
+      WHEN OTHERS THEN
+
+         -- 5 失败时回写标准返回码与错误信息，不再外抛
+         P_RETCODE := '2';
+         P_ERRBUF  := REPLACE_LINE_FEED(SUBSTR(SQLERRM, 1, 2000));
+
+         -- 6 记录失败日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE_CP 失败, 错误=' ||
+                                   P_ERRBUF);
+
+   END REFRESH_CACHE_CP;
 
 END CUX_PROC_BAL_JE_LINES_CACHE_PKG;
 /
