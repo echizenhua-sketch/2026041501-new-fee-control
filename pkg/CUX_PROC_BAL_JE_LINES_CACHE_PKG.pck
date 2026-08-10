@@ -1,0 +1,733 @@
+CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
+
+   /*===============================================================
+     Program Name:   CUX_PROC_BAL_JE_LINES_CACHE_PKG
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   GET_BAL_JE_LINES 余额分录结果缓存刷新包
+     Parameters  :   无
+     Return      :   无
+     Description :   重算 CUX_GL_BAL_JE_LINES_V 余额分录 JSON 报文并写入
+                    CUX_BAL_JE_LINES_CACHE 缓存表，供输出接口 GET_BAL_JE_LINES
+                    命中直接返回，避免每次 19s 实时重算。
+                    游标与 JSON 拼装逻辑与 CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES
+                    保持一致（红线：禁止改变业务逻辑）。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+
+   /*===============================================================
+     Program Name:   REFRESH_CACHE
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   重算并刷新指定期间+公司的余额分录缓存
+     Parameters  :
+               in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选，为空则不限公司）
+               in     P_MODE           -- 来源：REQUEST=并发请求 / ONLINE=在线回源
+     Return      :   无
+     Description :   原子替换：旧行标 O -> 重算 -> 插入新 C 行 -> 删旧 O 行 -> COMMIT。
+                    重算异常 ROLLBACK，旧 C 行自动恢复，输出永不缺数据。
+                    并发保护：30 分钟内已有 RUNNING 刷新则跳过，建议并发程序单实例运行。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
+                           P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                           P_MODE         IN VARCHAR2 DEFAULT 'REQUEST');
+
+   /*===============================================================
+     Program Name:   PURGE_EXPIRED_CACHE
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   清理过期缓存数据
+     Parameters  :
+               in     P_KEEP_DAYS      -- 保留天数，默认7天
+     Return      :   无
+     Description :   删除 STATUS='O'（刷新残留）以及 LAST_UPDATE_DATE 早于
+                    当前时间-P_KEEP_DAYS 的缓存行，防止缓存表无限增长。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   PROCEDURE PURGE_EXPIRED_CACHE(P_KEEP_DAYS IN NUMBER DEFAULT 7);
+
+END CUX_PROC_BAL_JE_LINES_CACHE_PKG;
+/
+CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
+
+   /*===============================================================
+     Program Name:   CUX_PROC_BAL_JE_LINES_CACHE_PKG
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   GET_BAL_JE_LINES 余额分录结果缓存刷新包（包体）
+     Parameters  :   无
+     Return      :   无
+     Description :   重算并写入缓存表，逻辑与主包 GET_BAL_JE_LINES 保持一致。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+
+   G_PKG_NAME       CONSTANT VARCHAR2(30) := 'CUX_PROC_BAL_JE_LINES_CACHE_PKG';
+   G_FETCH_LIMIT    CONSTANT PLS_INTEGER := 200;
+   G_LOG_INTERVAL   CONSTANT PLS_INTEGER := 200;
+
+   /*===============================================================
+     Program Name:   REPLACE_LINE_FEED
+     Author      :   echizen
+     Created     :   2026-04-17
+     Purpose     :   去掉换行符
+     Parameters  :
+                   in   P_VARCHAR           -- 输入字符串
+     Return     :   VARCHAR2               -- 去掉换行符后的字符串
+     Description:
+                   统一去掉回车和换行，避免日志和返回报文出现多行文本。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-04-17    echizen          Creation
+   ===============================================================*/
+   FUNCTION REPLACE_LINE_FEED(P_VARCHAR IN VARCHAR2) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
+   BEGIN
+
+      -- 2 返回处理结果
+      RETURN REPLACE(REPLACE(P_VARCHAR, CHR(10), ''), CHR(13), '');
+   END REPLACE_LINE_FEED;
+
+   /*===============================================================
+     Program Name:   ESCAPE_JSON_TEXT
+     Author      :   echizen
+     Created     :   2026-04-17
+     Purpose     :   JSON 特殊字符转义
+     Parameters  :
+                   in   P_TEXT              -- 原始文本
+     Return     :   VARCHAR2               -- 可安全放入 JSON 字符串的文本
+     Description:
+                   统一处理反斜杠、双引号、TAB、回车换行，避免拼接出的 JSON 非法。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-04-17    echizen          Creation
+   ===============================================================*/
+   FUNCTION ESCAPE_JSON_TEXT(P_TEXT IN VARCHAR2) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
+   BEGIN
+
+      -- 2 返回处理结果
+      RETURN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(NVL(P_TEXT, ''), '\', '\\'), '"', '\"'),
+                                     CHR(9),
+                                     '\t'),
+                             CHR(10),
+                             ''),
+                     CHR(13),
+                     '');
+   END ESCAPE_JSON_TEXT;
+
+   /*===============================================================
+     Program Name:   JSON_STRING_OR_NULL
+     Author      :   echizen
+     Created     :   2026-04-21
+     Purpose     :   将文本转换为 JSON 字符串或 null
+     Parameters  :
+                   in   P_VALUE             -- 原始文本
+     Return     :   VARCHAR2               -- JSON 字符串片段
+     Description:
+                   当输入为空时返回 JSON null，否则返回完成转义并带双引号的 JSON 字符串。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-04-21    echizen          Creation
+   ===============================================================*/
+   FUNCTION JSON_STRING_OR_NULL(P_VALUE IN VARCHAR2) RETURN VARCHAR2 IS
+
+      -- 1 开始主流程
+   BEGIN
+
+      -- 2 判断当前业务条件
+      IF P_VALUE IS NULL THEN
+
+         -- 3 返回处理结果
+         RETURN 'null';
+      END IF;
+
+      -- 4 序列化非空值
+      RETURN '"' || ESCAPE_JSON_TEXT(P_VALUE) || '"';
+   END JSON_STRING_OR_NULL;
+
+   /*===============================================================
+     Program Name:   JSON_NUMBER_OR_NULL
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   将数值转换为 JSON 数字字面量或 null
+     Parameters  :
+                   in   P_VALUE             -- 原始数值
+     Return     :   VARCHAR2               -- JSON 数字片段
+     Description:
+                   当输入为空时返回 JSON null，否则返回标准 JSON 数字字面量。
+                   Oracle TO_CHAR 对 |值|<1 的数值返回 .31 这类省略前导零的文本，
+                   属非法 JSON 数字（费控网关 fastjson 解析报 syntax error），此处补前导零；
+                   负数 -.31 补为 -0.31。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   FUNCTION JSON_NUMBER_OR_NULL(P_VALUE IN NUMBER) RETURN VARCHAR2 IS
+
+      -- 局部变量：TO_CHAR 后的数字文本
+      L_NUM_TEXT VARCHAR2(100);
+
+      -- 1 开始主流程
+   BEGIN
+
+      -- 2 空值返回 JSON null
+      IF P_VALUE IS NULL THEN
+         RETURN 'null';
+      END IF;
+
+      -- 3 数值转文本并去除首尾空格
+      L_NUM_TEXT := TRIM(TO_CHAR(P_VALUE));
+
+      -- 4 补前导零：Oracle 对 |值|<1 省略前导零（.31 / -.31），JSON 数字必须带前导零
+      IF SUBSTR(L_NUM_TEXT, 1, 1) = '.' THEN
+         L_NUM_TEXT := '0' || L_NUM_TEXT;
+      ELSIF SUBSTR(L_NUM_TEXT, 1, 2) = '-.' THEN
+         L_NUM_TEXT := '-0' || SUBSTR(L_NUM_TEXT, 2);
+      END IF;
+
+      -- 5 返回 JSON 数字字面量
+      RETURN L_NUM_TEXT;
+   END JSON_NUMBER_OR_NULL;
+
+   /*===============================================================
+     Program Name:   APPEND_BUFFER
+     Author      :   echizen
+     Created     :   2026-04-17
+     Purpose     :   批量写入 CLOB 缓冲区
+     Parameters  :
+                   in out P_TARGET_CLOB     -- 目标 CLOB
+                   in out P_BUFFER          -- 文本缓冲区
+     Return     :   无
+     Description:
+                   将 VARCHAR2 缓冲区一次性刷入 CLOB，减少频繁 LOB APPEND 开销。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-04-17    echizen          Creation
+   ===============================================================*/
+   PROCEDURE APPEND_BUFFER(P_TARGET_CLOB IN OUT NOCOPY CLOB,
+                           P_BUFFER      IN OUT NOCOPY VARCHAR2) IS
+
+      -- 1 开始主流程
+   BEGIN
+
+      -- 2 判断当前业务条件并追加缓冲
+      IF P_BUFFER IS NOT NULL THEN
+         DBMS_LOB.WRITEAPPEND(P_TARGET_CLOB, LENGTH(P_BUFFER), P_BUFFER);
+         P_BUFFER := NULL;
+      END IF;
+   END APPEND_BUFFER;
+
+   /*===============================================================
+     Program Name:   REFRESH_CACHE
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   重算并刷新指定期间+公司的余额分录缓存
+     Parameters  :
+               in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选，为空则不限公司）
+               in     P_MODE           -- 来源：REQUEST=并发请求 / ONLINE=在线回源
+     Return      :   无
+     Description :   原子替换旧缓存，重算失败自动回滚保留旧数据。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
+                           P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                           P_MODE         IN VARCHAR2 DEFAULT 'REQUEST') IS
+
+      -- 局部变量
+      L_COMPANY_KEY      VARCHAR2(100);
+      L_START_TIME       NUMBER;
+      L_ELAPSED_SEC      NUMBER;
+      L_RUNNING_CNT      NUMBER := 0;
+      L_TOTAL_COUNT      PLS_INTEGER := 0;
+      L_IS_FIRST_RECORD  BOOLEAN := TRUE;
+      L_JSON_BUFFER      VARCHAR2(32767);
+      L_LINE_JSON        VARCHAR2(32767);
+      L_RETURN_DATA      CLOB;
+      L_CACHE_ID         NUMBER;
+      L_VERSION_NUMBER   NUMBER := 1;
+      L_ERR_MSG          VARCHAR2(4000);
+
+      -- 游标：与主包 CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES 完全一致（红线：禁止改业务逻辑）
+      CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME  VARCHAR2,
+                              I_COMPANY_CODE VARCHAR2) IS
+         SELECT GCC.CONCATENATED_SEGMENTS,
+                GCC.SEGMENT1, -- 账套OU（科目段1）
+                GCC.SEGMENT3, -- 科目段（科目段3）
+                S1.DESCRIPTION || '.' ||
+                S2.DESCRIPTION || '.' ||
+                S3.DESCRIPTION || '.' ||
+                S4.DESCRIPTION || '.' ||
+                S5.DESCRIPTION || '.' ||
+                S6.DESCRIPTION || '.' ||
+                S7.DESCRIPTION AS CONCATENATED_SEGMENTS_DESC,
+                L.CREATED_BY_NAME,
+                L.DEFAULT_EFFECTIVE_DATE,
+                L.BATCH_NAME,
+                L.HEADER_NAME,
+                L.HEADER_DESC,
+                L.USER_JE_SOURCE_NAME,
+                L.STATUS_DESC,
+                L.STATUS,
+                L.JE_LINE_NUM,
+                L.CURRENCY_CODE,
+                L.VOUCHER_NUMBER,
+                L.USER_JE_CATEGORY_NAME,
+                L.LINE_DESC,
+                L.ENTERED_DR,
+                L.ENTERED_CR,
+                L.ACCOUNTED_DR,
+                L.ACCOUNTED_CR,
+                L.JE_HEADER_ID,
+                L.JE_BATCH_ID,
+                L.AE_HEADER_ID,
+                L.CODE_COMBINATION_ID,
+                L.CHART_OF_ACCOUNTS_ID,
+                L.PERIOD_START_DATE,
+                L.PERIOD_YEAR,
+                L.PERIOD_NUM,
+                L.LEDGER_ID,
+                L.SUBLEGER_FLAG,
+                L.PERIOD_NAME,
+                L.JE_SOURCE,
+                L.JE_CATEGORY,
+                L.SOURCE_ID,
+                L.ENTITY_CODE,
+                L.ATTRIBUTE4,
+                L.CONTEXT,
+                L.ATTRIBUTE11,
+                L.ATTRIBUTE12,
+                L.XLAT.XX_NUMBER AS XLAT_XX_NUMBER,
+                L.XLAT.ACCOUNT_NUMBER AS XLAT_ACCOUNT_NUMBER,
+                L.XLAT.PARTY_NAME AS XLAT_PARTY_NAME,
+                L.XLAT.CREATED_BY_NAME AS XLAT_CREATED_BY_NAME,
+                L.XLAT.TXN_DESC AS XLAT_TXN_DESC
+           FROM CUX_GL_BAL_JE_LINES_V    L,
+                GL_CODE_COMBINATIONS_KFV GCC,
+                FND_FLEX_VALUES_VL       S1,
+                FND_FLEX_VALUES_VL       S2,
+                FND_FLEX_VALUES_VL       S3,
+                FND_FLEX_VALUES_VL       S4,
+                FND_FLEX_VALUES_VL       S5,
+                FND_FLEX_VALUES_VL       S6,
+                FND_FLEX_VALUES_VL       S7
+          WHERE 1 = 1
+            AND L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+            AND S1.FLEX_VALUE_SET_ID(+) = 1015871
+            AND S1.FLEX_VALUE(+) = GCC.SEGMENT1
+            AND S2.FLEX_VALUE_SET_ID(+) = 1015872
+            AND S2.FLEX_VALUE(+) = GCC.SEGMENT2
+            AND S3.FLEX_VALUE_SET_ID(+) = 1015873
+            AND S3.FLEX_VALUE(+) = GCC.SEGMENT3
+            AND S4.FLEX_VALUE_SET_ID(+) = 1016139
+            AND S4.FLEX_VALUE(+) = GCC.SEGMENT4
+            AND S5.FLEX_VALUE_SET_ID(+) = 1015877
+            AND S5.FLEX_VALUE(+) = GCC.SEGMENT5
+            AND S6.FLEX_VALUE_SET_ID(+) = 1015878
+            AND S6.FLEX_VALUE(+) = GCC.SEGMENT6
+            AND S7.FLEX_VALUE_SET_ID(+) = 1016141
+            AND S7.FLEX_VALUE(+) = GCC.SEGMENT7
+            -- V1.4 期间精确过滤：只返回指定会计期
+            AND L.PERIOD_NAME = I_PERIOD_NAME
+            -- V1.1 可选公司过滤：公司编码为空时按期间返回全部公司分录
+            AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE)
+            -- V1.3 仅返回已过账日记账行（STATUS = 'P'）
+            AND L.STATUS = 'P'
+            -- V1.5 科目范围过滤：仅取 DETAIL_BUDGETING_ALLOWED=Y 的科目
+            AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
+            -- V1.6 排除费控系统(HEC)创建的AP发票凭证
+            AND (L.ENTITY_CODE IS NULL
+                 OR L.ENTITY_CODE <> 'AP_INVOICES'
+                 OR NOT EXISTS (SELECT 1
+                                      FROM AP_INVOICES_ALL AI
+                                     WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                       AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+            -- V1.7/V1.8 排除费控发票产生的AP付款凭证（NULL-safe 正向写法）
+            AND (L.ENTITY_CODE IS NULL
+                 OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                 OR NOT EXISTS (SELECT 1
+                            FROM AP_INVOICE_PAYMENTS_ALL AIP,
+                               AP_INVOICES_ALL         AI
+                           WHERE AIP.CHECK_ID  = L.SOURCE_ID
+                           AND AI.INVOICE_ID = AIP.INVOICE_ID
+                           AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+            -- V1.7 排除费控GL直连日记账（来源名固定'费控导入'）
+            AND (L.USER_JE_SOURCE_NAME IS NULL
+                 OR L.USER_JE_SOURCE_NAME <> '费控导入');
+      TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
+      L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
+
+   -- 1 开始主流程
+   BEGIN
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 开始处理, 期间=' ||
+                                NVL(P_PERIOD_NAME, 'NULL') || ', 公司编码=' ||
+                                NVL(P_COMPANY_CODE, '未指定') || ', 模式=' || P_MODE);
+
+      -- 3 必填参数校验
+      IF P_PERIOD_NAME IS NULL THEN
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 期间不能为空');
+         RAISE_APPLICATION_ERROR(-20001, '期间不能为空');
+      END IF;
+
+      -- 4 缓存键统一：公司编码为空 -> 'ALL'（唯一索引中 NULL 不参与唯一约束，用 ALL 表示不限公司）
+      L_COMPANY_KEY := NVL(TRIM(P_COMPANY_CODE), 'ALL');
+
+      -- 5 并发保护：30 分钟内已有 RUNNING 刷新则跳过（建议并发程序单实例运行）
+      SELECT COUNT(*)
+        INTO L_RUNNING_CNT
+        FROM CUX_BAL_JE_LINES_CACHE
+       WHERE PERIOD_NAME = P_PERIOD_NAME
+         AND COMPANY_CODE = L_COMPANY_KEY
+         AND REFRESH_STATUS = 'RUNNING'
+         AND REFRESH_START_DATE >= SYSDATE - 30 / 1440;
+
+      -- 6 判断是否已有刷新进行中
+      IF L_RUNNING_CNT > 0 THEN
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 已有刷新进行中，跳过本次刷新');
+         RETURN;
+      END IF;
+
+      -- 7 旧行标 O（释放唯一键，标记待替换；重算失败 ROLLBACK 后自动恢复）
+      UPDATE CUX_BAL_JE_LINES_CACHE
+         SET STATUS            = 'O',
+             REFRESH_STATUS    = 'RUNNING',
+             REFRESH_START_DATE = SYSDATE,
+             REFRESH_REQUEST_ID = FND_GLOBAL.CONC_REQUEST_ID
+       WHERE PERIOD_NAME = P_PERIOD_NAME
+         AND COMPANY_CODE = L_COMPANY_KEY;
+
+      -- 8 记录重算开始时间
+      L_START_TIME := DBMS_UTILITY.GET_TIME;
+
+      -- 9 创建返回数据临时 CLOB
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_DATA, TRUE);
+
+      -- 10 写入 JSON 数组开始标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_DATA, 1, '[');
+
+      -- 11 按期间+公司编码打开游标
+      OPEN CUR_BAL_JE_LINES(P_PERIOD_NAME, L_COMPANY_KEY);
+
+      -- 12 循环处理业务数据
+      LOOP
+
+         -- 13 批量读取游标数据
+         FETCH CUR_BAL_JE_LINES BULK COLLECT
+            INTO L_BAL_JE_LINES_TAB LIMIT G_FETCH_LIMIT;
+
+         -- 14 无数据时退出循环
+         EXIT WHEN L_BAL_JE_LINES_TAB.COUNT = 0;
+
+         -- 15 逐条处理当前批次记录
+         FOR I IN 1 .. L_BAL_JE_LINES_TAB.COUNT
+         LOOP
+
+            -- 16 清空当前 JSON 缓冲
+            L_JSON_BUFFER := NULL;
+
+            -- 17 控制 JSON 数组分隔符
+            IF L_IS_FIRST_RECORD THEN
+               L_IS_FIRST_RECORD := FALSE;
+            ELSE
+
+               -- 18 设置 JSON 输出缓冲
+               L_JSON_BUFFER := ',';
+            END IF;
+
+            -- 19 拼装当前记录 JSON 对象（与主包 GET_BAL_JE_LINES 逐字段一致）
+            L_LINE_JSON := '{' || '"concatenatedSegments":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS) ||
+                           ',"concatenatedSegmentsDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC) ||
+                           ',"ou":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SEGMENT1) ||
+                           ',"accountSegment":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SEGMENT3) ||
+                           ',"createdByName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CREATED_BY_NAME) ||
+                           ',"defaultEffectiveDate":' ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).DEFAULT_EFFECTIVE_DATE, 'YYYY-MM-DD')) ||
+                           ',"batchName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).BATCH_NAME) ||
+                           ',"headerName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_NAME) ||
+                           ',"headerDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_DESC) ||
+                           ',"userJeSourceName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_SOURCE_NAME) ||
+                           ',"statusDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS_DESC) ||
+                           ',"status":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS) ||
+                           ',"jeLineNum":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_LINE_NUM), 'null') ||
+                           ',"currencyCode":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CURRENCY_CODE) ||
+                           ',"voucherNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).VOUCHER_NUMBER) ||
+                           ',"userJeCategoryName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_CATEGORY_NAME) ||
+                           ',"lineDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).LINE_DESC) ||
+                           ',"enteredDr":' ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTERED_DR) ||
+                           ',"enteredCr":' ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTERED_CR) ||
+                           ',"accountedDr":' ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ACCOUNTED_DR) ||
+                           ',"accountedCr":' ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ACCOUNTED_CR) ||
+                           ',"jeHeaderId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_HEADER_ID), 'null') ||
+                           ',"jeBatchId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_BATCH_ID), 'null') ||
+                           ',"aeHeaderId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).AE_HEADER_ID), 'null') ||
+                           ',"codeCombinationId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CODE_COMBINATION_ID), 'null') ||
+                           ',"chartOfAccountsId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CHART_OF_ACCOUNTS_ID), 'null') ||
+                           ',"periodStartDate":' ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_START_DATE, 'YYYY-MM-DD')) ||
+                           ',"periodYear":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_YEAR), 'null') ||
+                           ',"periodNum":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_NUM), 'null') ||
+                           ',"ledgerId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).LEDGER_ID), 'null') ||
+                           ',"sublegerFlag":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SUBLEGER_FLAG) ||
+                           ',"periodName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).PERIOD_NAME) ||
+                           ',"jeSource":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_SOURCE) ||
+                           ',"jeCategory":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_CATEGORY) ||
+                           ',"sourceId":' ||
+                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).SOURCE_ID), 'null') ||
+                           ',"entityCode":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTITY_CODE) ||
+                           ',"attribute4":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE4) ||
+                           ',"context":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONTEXT) ||
+                           ',"attribute11":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE11) ||
+                           ',"attribute12":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE12) ||
+                           ',"xlatXxNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_XX_NUMBER) ||
+                           ',"xlatAccountNumber":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_ACCOUNT_NUMBER) ||
+                           ',"xlatPartyName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_PARTY_NAME) ||
+                           ',"xlatCreatedByName":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_CREATED_BY_NAME) ||
+                           ',"xlatTxnDesc":' ||
+                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_TXN_DESC) || '}';
+
+            -- 20 设置 JSON 输出缓冲
+            L_JSON_BUFFER := L_JSON_BUFFER || L_LINE_JSON;
+
+            -- 21 累计处理记录数量
+            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 22 写入 JSON 缓冲内容
+            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_DATA, P_BUFFER => L_JSON_BUFFER);
+
+            -- 23 按间隔输出处理进度
+            IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+
+               -- 24 记录处理节点日志
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 已处理 ' ||
+                                         L_TOTAL_COUNT || ' 条分录明细记录');
+            END IF;
+         END LOOP;
+      END LOOP;
+
+      -- 25 关闭业务数据游标
+      CLOSE CUR_BAL_JE_LINES;
+
+      -- 26 写入 JSON 数组结束标记
+      DBMS_LOB.WRITEAPPEND(L_RETURN_DATA, 1, ']');
+
+      -- 27 计算重算耗时（秒）
+      L_ELAPSED_SEC := ROUND((DBMS_UTILITY.GET_TIME - L_START_TIME) / 100, 2);
+
+      -- 28 生成新缓存ID
+      SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_CACHE_ID FROM DUAL;
+
+      -- 29 版本号递增：取该键最大版本+1
+      SELECT NVL(MAX(VERSION_NUMBER), 0) + 1
+        INTO L_VERSION_NUMBER
+        FROM CUX_BAL_JE_LINES_CACHE
+       WHERE PERIOD_NAME = P_PERIOD_NAME
+         AND COMPANY_CODE = L_COMPANY_KEY;
+
+      -- 30 插入新 C 行（当前有效缓存）
+      INSERT INTO CUX_BAL_JE_LINES_CACHE
+        (CACHE_ID,
+         PERIOD_NAME,
+         COMPANY_CODE,
+         RET_DATA,
+         RECORD_COUNT,
+         STATUS,
+         VERSION_NUMBER,
+         GENERATED_BY,
+         REFRESH_START_DATE,
+         REFRESH_END_DATE,
+         REFRESH_STATUS,
+         REFRESH_MESSAGE,
+         REFRESH_REQUEST_ID,
+         CREATION_DATE,
+         CREATED_BY,
+         LAST_UPDATED_BY,
+         LAST_UPDATE_DATE)
+      VALUES
+        (L_CACHE_ID,
+         P_PERIOD_NAME,
+         L_COMPANY_KEY,
+         L_RETURN_DATA,
+         L_TOTAL_COUNT,
+         'C',
+         L_VERSION_NUMBER,
+         P_MODE,
+         SYSDATE,
+         SYSDATE,
+         'SUCCESS',
+         '重算完成, 耗时=' || L_ELAPSED_SEC || '秒, 条数=' || L_TOTAL_COUNT,
+         FND_GLOBAL.CONC_REQUEST_ID,
+         SYSDATE,
+         FND_GLOBAL.USER_ID,
+         FND_GLOBAL.USER_ID,
+         SYSDATE);
+
+      -- 31 删除旧 O 行（原子替换收尾）
+      DELETE FROM CUX_BAL_JE_LINES_CACHE
+       WHERE PERIOD_NAME = P_PERIOD_NAME
+         AND COMPANY_CODE = L_COMPANY_KEY
+         AND STATUS = 'O';
+
+      -- 32 一次性提交，缓存对外生效
+      COMMIT;
+
+      -- 33 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 刷新完成, 期间=' ||
+                                P_PERIOD_NAME || ', 公司编码=' || L_COMPANY_KEY ||
+                                ', 条数=' || L_TOTAL_COUNT || ', 耗时=' ||
+                                L_ELAPSED_SEC || '秒');
+
+   -- 34 进入异常处理流程
+   EXCEPTION
+      WHEN OTHERS THEN
+
+         -- 35 回滚本次刷新（旧 C 行自动恢复，输出永不缺数据）
+         ROLLBACK;
+
+         -- 36 组装错误信息
+         L_ERR_MSG := SUBSTR(SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, 1, 4000);
+
+         -- 37 自治事务记录失败状态，便于排查
+         BEGIN
+            UPDATE CUX_BAL_JE_LINES_CACHE
+               SET REFRESH_STATUS    = 'FAILED',
+                   REFRESH_MESSAGE   = L_ERR_MSG,
+                   REFRESH_END_DATE  = SYSDATE,
+                   REFRESH_REQUEST_ID = FND_GLOBAL.CONC_REQUEST_ID
+             WHERE PERIOD_NAME = P_PERIOD_NAME
+               AND COMPANY_CODE = L_COMPANY_KEY;
+            COMMIT;
+         EXCEPTION
+            WHEN OTHERS THEN
+               NULL;
+         END;
+
+         -- 38 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 刷新失败, 期间=' ||
+                                   NVL(P_PERIOD_NAME, 'NULL') || ', 公司编码=' ||
+                                   L_COMPANY_KEY || ', 错误=' || REPLACE_LINE_FEED(L_ERR_MSG));
+
+         -- 39 重新抛出异常
+         RAISE;
+   END REFRESH_CACHE;
+
+   /*===============================================================
+     Program Name:   PURGE_EXPIRED_CACHE
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   清理过期缓存数据
+     Parameters  :
+               in     P_KEEP_DAYS      -- 保留天数，默认7天
+     Return      :   无
+     Description :   删除 STATUS='O' 残留行及超期未更新的缓存行。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   PROCEDURE PURGE_EXPIRED_CACHE(P_KEEP_DAYS IN NUMBER DEFAULT 7) IS
+
+      -- 局部变量：删除行数
+      L_DELETED_CNT NUMBER;
+
+   -- 1 开始主流程
+   BEGIN
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.PURGE_EXPIRED_CACHE 开始清理, 保留天数=' || P_KEEP_DAYS);
+
+      -- 3 删除 O 状态残留行与超期行
+      DELETE FROM CUX_BAL_JE_LINES_CACHE
+       WHERE STATUS = 'O'
+          OR LAST_UPDATE_DATE < SYSDATE - NVL(P_KEEP_DAYS, 7);
+
+      -- 4 获取删除行数
+      L_DELETED_CNT := SQL%ROWCOUNT;
+
+      -- 5 提交清理结果
+      COMMIT;
+
+      -- 6 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.PURGE_EXPIRED_CACHE 清理完成, 删除行数=' || L_DELETED_CNT);
+
+   -- 7 进入异常处理流程
+   EXCEPTION
+      WHEN OTHERS THEN
+
+         -- 8 回滚清理操作
+         ROLLBACK;
+
+         -- 9 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.PURGE_EXPIRED_CACHE 清理失败, 错误=' ||
+                                   REPLACE_LINE_FEED(SQLERRM));
+
+         -- 10 重新抛出异常
+         RAISE;
+   END PURGE_EXPIRED_CACHE;
+
+END CUX_PROC_BAL_JE_LINES_CACHE_PKG;
+/

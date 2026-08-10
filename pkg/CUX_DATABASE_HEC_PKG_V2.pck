@@ -414,6 +414,7 @@
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
      V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
       V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
+       V2.0      2026-08-10    echizen_hua      缓存改造：命中 CUX_BAL_JE_LINES_CACHE（按期间+公司键）直接返回缓存报文，未命中回源重算并写回缓存；刷新由 CUX_PROC_BAL_JE_LINES_CACHE_PKG.REFRESH_CACHE 并发请求预先执行，输出接口从 19s 级降至毫秒级。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -463,7 +464,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                    统一去掉回车和换行，避免日志和返回报文出现多行文本。
      Update History
      Version    Date         Name             Description
-     --------  ----------   ---------------   --------------------
+     --------  ----------   ---------------    --------------------
      V1.0      2026-04-17    echizen          Creation
    ===============================================================*/
    FUNCTION REPLACE_LINE_FEED(P_VARCHAR IN VARCHAR2) RETURN VARCHAR2 IS
@@ -4137,6 +4138,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
      V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
       V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
+       V2.0      2026-08-10    echizen_hua      缓存改造：命中 CUX_BAL_JE_LINES_CACHE（按期间+公司键）直接返回缓存报文，未命中回源重算并写回缓存；刷新由 CUX_PROC_BAL_JE_LINES_CACHE_PKG.REFRESH_CACHE 并发请求预先执行，输出接口从 19s 级降至毫秒级。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4153,6 +4155,11 @@ END CUX_DATABASE_HEC_PKG_V2;
 			L_PERIOD_NAME         VARCHAR2(100);
       -- V1.1 公司编码（科目段1），为空表示不限公司，仅按期间过滤
       L_COMPANY_CODE        VARCHAR2(100);
+         -- V2.0 缓存键（公司编码为空时用 'ALL' 表示不限公司）
+         L_COMPANY_KEY         VARCHAR2(100);
+         -- V2.0 缓存命中数据与条数
+         L_CACHED_DATA         CLOB;
+         L_CACHED_COUNT        NUMBER;
       CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME  VARCHAR2,
                               I_COMPANY_CODE VARCHAR2) IS
          SELECT GCC.CONCATENATED_SEGMENTS,
@@ -4307,6 +4314,38 @@ END CUX_DATABASE_HEC_PKG_V2;
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 期间=' ||
                                 NVL(L_PERIOD_NAME, 'NULL') || ', 公司编码=' ||
                                 NVL(L_COMPANY_CODE, '未指定'));
+
+      -- V2.0 缓存键统一：公司编码为空 -> 'ALL'（唯一索引中 NULL 不参与唯一约束，用 ALL 表示不限公司）
+      L_COMPANY_KEY := NVL(TRIM(L_COMPANY_CODE), 'ALL');
+
+      -- V2.0 优先命中缓存：按期间+公司键读取当前有效缓存
+      BEGIN
+         SELECT RET_DATA, RECORD_COUNT
+           INTO L_CACHED_DATA, L_CACHED_COUNT
+           FROM CUX_BAL_JE_LINES_CACHE
+          WHERE PERIOD_NAME = L_PERIOD_NAME
+            AND COMPANY_CODE = L_COMPANY_KEY
+            AND STATUS = 'C';
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            L_CACHED_DATA := NULL;
+      END;
+
+      -- V2.0 命中缓存：直接返回缓存报文（毫秒级），日志只写精简标记不写18MB报文
+      IF L_CACHED_DATA IS NOT NULL THEN
+         L_CUX_REQUEST_RES_TBL.EXTEND;
+         L_CUX_REQUEST_RES_TBL(1) := CUX_REQUEST_RES_TYPE(RETURN_STATUS => FND_API.G_RET_STS_SUCCESS,
+                                                          RETURN_DATA   => L_CACHED_DATA);
+         L_CUX_ERP_2_HEC_LOG.RET_MSG := 'CACHE_HIT: 期间=' || L_PERIOD_NAME ||
+                                        ', 公司=' || L_COMPANY_KEY || ', 条数=' || L_CACHED_COUNT;
+         L_CUX_ERP_2_HEC_LOG.STATUS := FND_API.G_RET_STS_SUCCESS;
+         L_CUX_ERP_2_HEC_LOG.ERR_MSG := NULL;
+         CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => L_CUX_ERP_2_HEC_LOG,
+                                             P_OPERATE_CODE      => 'UPDATE');
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME ||
+                                   ' 命中缓存直接返回, 条数=' || L_CACHED_COUNT);
+         RETURN L_CUX_REQUEST_RES_TBL;
+      END IF;
 
       -- 9 创建返回数据临时 CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
@@ -4467,6 +4506,55 @@ END CUX_DATABASE_HEC_PKG_V2;
 
       -- 27 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+
+      -- V2.0 回源重算完成后写回缓存（ONLINE 来源），写回失败不影响主返回
+      BEGIN
+         DELETE FROM CUX_BAL_JE_LINES_CACHE
+          WHERE PERIOD_NAME = L_PERIOD_NAME
+            AND COMPANY_CODE = L_COMPANY_KEY;
+         INSERT INTO CUX_BAL_JE_LINES_CACHE
+            (CACHE_ID,
+             PERIOD_NAME,
+             COMPANY_CODE,
+             RET_DATA,
+             RECORD_COUNT,
+             STATUS,
+             VERSION_NUMBER,
+             GENERATED_BY,
+             REFRESH_START_DATE,
+             REFRESH_END_DATE,
+             REFRESH_STATUS,
+             REFRESH_MESSAGE,
+             REFRESH_REQUEST_ID,
+             CREATION_DATE,
+             CREATED_BY,
+             LAST_UPDATED_BY,
+             LAST_UPDATE_DATE)
+         VALUES
+            (CUX_BAL_JE_LINES_CACHE_S.NEXTVAL,
+             L_PERIOD_NAME,
+             L_COMPANY_KEY,
+             L_RETURN_INFO_CLOB,
+             L_TOTAL_COUNT,
+             'C',
+             1,
+             'ONLINE',
+             SYSDATE,
+             SYSDATE,
+             'SUCCESS',
+             'ONLINE 回源写回',
+             FND_GLOBAL.CONC_REQUEST_ID,
+             SYSDATE,
+             FND_GLOBAL.USER_ID,
+             FND_GLOBAL.USER_ID,
+             SYSDATE);
+         COMMIT;
+      EXCEPTION
+         WHEN OTHERS THEN
+            ROLLBACK;
+            CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME ||
+                                      ' 缓存写回失败, 不影响返回: ' || SQLERRM);
+      END;
 
       -- 28 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
