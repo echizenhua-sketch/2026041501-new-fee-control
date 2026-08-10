@@ -15,9 +15,16 @@ BEGIN
    L_MSG := 'HIT: STATUS=' || L_RES(1).RETURN_STATUS || ' LEN=' || LENGTH(L_RES(1).RETURN_DATA) || ' HEAD=' || SUBSTR(L_RES(1).RETURN_DATA, 1, 120);
    DBMS_OUTPUT.PUT_LINE(L_MSG);
 
-   -- 2 未命中测试: 2025-04/ALL 无缓存，应返回空数组并自动提交刷新请求
+   -- 2 未命中/命中判断: 2025-04/ALL 无缓存时应返回空数组并自动提交刷新请求；
+   --    已有缓存（含重算后条数=0）时应命中直接返回
    L_RES := CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES('{"P_PERIOD_NAME":"2025-04","P_COMPANY_CODE":"ALL"}');
-   L_MSG := 'MISS: STATUS=' || L_RES(1).RETURN_STATUS || ' DATA=' || L_RES(1).RETURN_DATA || ' LEN=' || LENGTH(L_RES(1).RETURN_DATA);
+   IF L_RES(1).RETURN_DATA IS NOT NULL AND LENGTH(L_RES(1).RETURN_DATA) > 2 THEN
+      L_MSG := 'HIT: STATUS=' || L_RES(1).RETURN_STATUS || ' LEN=' || LENGTH(L_RES(1).RETURN_DATA) ||
+               ' HEAD=' || SUBSTR(L_RES(1).RETURN_DATA, 1, 120);
+   ELSE
+      L_MSG := 'MISS: STATUS=' || L_RES(1).RETURN_STATUS || ' DATA=' || L_RES(1).RETURN_DATA ||
+               ' LEN=' || LENGTH(L_RES(1).RETURN_DATA);
+   END IF;
    DBMS_OUTPUT.PUT_LINE(L_MSG);
 END;
 /
