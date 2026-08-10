@@ -79,10 +79,10 @@ BEGIN
    VALUES
      (FND_CONCURRENT_PROGRAMS_S.NEXTVAL, 20003, 'CUXBALJECACHEREFRESH', SYSDATE, -1,
       SYSDATE, -1, -1, 20003, L_EXE_ID,
-      'I', '4', 'N', 'B', 'N',
+      'I', '4', 'N', 'I', 'N',
       'Y', 'Y', 'N', 'Y', NULL, NULL,
       NULL, 'Y', 'N', NULL, NULL, NULL,
-      NULL, 'TEXT', 'N', 'N', 'Y', NULL, NULL,
+      NULL, 'HTML', 'N', 'Y', 'Y', NULL, NULL,
       NULL, 'N', NULL, NULL, NULL,
       NULL, NULL, NULL, NULL,
       NULL, 'N')
