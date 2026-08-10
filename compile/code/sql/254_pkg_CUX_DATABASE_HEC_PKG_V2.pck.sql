@@ -4323,10 +4323,12 @@ END CUX_DATABASE_HEC_PKG_V2;
          END IF;
 
          -- 12.2 提交刷新请求（参数：期间、公司键、触发来源）
+         --      START_TIME 为 VARCHAR2，传 NULL 表示立即提交；传 DATE 会被隐式
+         --      转换并依赖会话日期格式，可能被截成日期零点导致调度异常
          L_REFRESH_REQ_ID := FND_REQUEST.SUBMIT_REQUEST(G_SUBMIT_APP_NAME,
                                                         G_SUBMIT_PROG_NAME,
                                                         G_SUBMIT_DESC,
-                                                        SYSDATE,
+                                                        NULL,
                                                         FALSE,
                                                         L_PERIOD_NAME,
                                                         L_COMPANY_KEY,
