@@ -569,8 +569,9 @@ SELECT *
                                 WHERE AI.INVOICE_ID = L.SOURCE_ID
                                   AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
                                   -- V1.7 排除费控发票产生的AP付款凭证（经 AP_INVOICE_PAYMENTS_ALL 追溯发票；混票整单排除）
-                                  AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                                       AND EXISTS (SELECT 1
+                                  AND (L.ENTITY_CODE IS NULL
+                                       OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                                       OR NOT EXISTS (SELECT 1
                                                    FROM AP_INVOICE_PAYMENTS_ALL AIP,
                                                         AP_INVOICES_ALL         AI
                                                   WHERE AIP.CHECK_ID  = L.SOURCE_ID
@@ -599,8 +600,9 @@ SELECT COUNT(*) BASE_ROWS,
                                         FROM AP_INVOICES_ALL AI
                                        WHERE AI.INVOICE_ID = L.SOURCE_ID
                                          AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-                      AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                               AND EXISTS (SELECT 1
+                      AND (L.ENTITY_CODE IS NULL
+                               OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                               OR NOT EXISTS (SELECT 1
                                              FROM AP_INVOICE_PAYMENTS_ALL AIP,
                                                   AP_INVOICES_ALL         AI
                                             WHERE AIP.CHECK_ID  = L.SOURCE_ID
@@ -615,8 +617,9 @@ SELECT COUNT(*) BASE_ROWS,
                                                    FROM AP_INVOICES_ALL AI
                                                   WHERE AI.INVOICE_ID = L.SOURCE_ID
                                                     AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-                                 AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                                          AND EXISTS (SELECT 1
+                                 AND (L.ENTITY_CODE IS NULL
+                                          OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                                          OR NOT EXISTS (SELECT 1
                                                         FROM AP_INVOICE_PAYMENTS_ALL AIP,
                                                              AP_INVOICES_ALL         AI
                                                        WHERE AIP.CHECK_ID  = L.SOURCE_ID
@@ -664,8 +667,9 @@ SELECT SUM(CASE WHEN L.ENTITY_CODE NOT IN ('AP_INVOICES', 'AP_PAYMENTS')
                                             FROM AP_INVOICES_ALL AI
                                            WHERE AI.INVOICE_ID = L.SOURCE_ID
                                              AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-                          AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                                   AND EXISTS (SELECT 1
+                          AND (L.ENTITY_CODE IS NULL
+                                   OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                                   OR NOT EXISTS (SELECT 1
                                                  FROM AP_INVOICE_PAYMENTS_ALL AIP,
                                                       AP_INVOICES_ALL         AI
                                                 WHERE AIP.CHECK_ID  = L.SOURCE_ID
@@ -701,8 +705,9 @@ SELECT COUNT(*) VOUCHERS,
                                                 FROM AP_INVOICES_ALL AI
                                                WHERE AI.INVOICE_ID = L.SOURCE_ID
                                                  AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-                              AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                                       AND EXISTS (SELECT 1
+                              AND (L.ENTITY_CODE IS NULL
+                                       OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                                       OR NOT EXISTS (SELECT 1
                                                      FROM AP_INVOICE_PAYMENTS_ALL AIP,
                                                           AP_INVOICES_ALL         AI
                                                WHERE AIP.CHECK_ID  = L.SOURCE_ID
@@ -717,8 +722,9 @@ SELECT COUNT(*) VOUCHERS,
                                                 FROM AP_INVOICES_ALL AI
                                                WHERE AI.INVOICE_ID = L.SOURCE_ID
                                                  AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-                              AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                                       AND EXISTS (SELECT 1
+                              AND (L.ENTITY_CODE IS NULL
+                                       OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                                       OR NOT EXISTS (SELECT 1
                                                      FROM AP_INVOICE_PAYMENTS_ALL AIP,
                                                           AP_INVOICES_ALL         AI
                                                WHERE AIP.CHECK_ID  = L.SOURCE_ID
@@ -733,8 +739,9 @@ SELECT COUNT(*) VOUCHERS,
                                                 FROM AP_INVOICES_ALL AI
                                                WHERE AI.INVOICE_ID = L.SOURCE_ID
                                                  AND AI.SOURCE = 'CUX_EMS_INVOICE'))
-                              AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                                       AND EXISTS (SELECT 1
+                              AND (L.ENTITY_CODE IS NULL
+                                       OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                                       OR NOT EXISTS (SELECT 1
                                                      FROM AP_INVOICE_PAYMENTS_ALL AIP,
                                                           AP_INVOICES_ALL         AI
                                                WHERE AIP.CHECK_ID  = L.SOURCE_ID

@@ -413,6 +413,7 @@
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
      V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
+      V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -535,6 +536,52 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 4 序列化非空值
       RETURN '"' || ESCAPE_JSON_TEXT(P_VALUE) || '"';
    END JSON_STRING_OR_NULL;
+
+   /*===============================================================
+     Program Name:   JSON_NUMBER_OR_NULL
+     Author      :   echizen_hua
+     Created     :   2026-08-10
+     Purpose     :   将数值转换为 JSON 数字字面量或 null
+     Parameters  :
+                   in   P_VALUE             -- 原始数值
+     Return     :   VARCHAR2               -- JSON 数字片段
+     Description:
+                   当输入为空时返回 JSON null，
+                   否则返回标准 JSON 数字字面量。
+                   Oracle TO_CHAR 对 |值|<1 的数值返回 .31 这类省略前导零的文本，
+                   属非法 JSON 数字（费控网关 fastjson 解析报 syntax error），此处补前导零；
+                   负数 -.31 补为 -0.31。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-10    echizen_hua      Creation
+   ===============================================================*/
+   FUNCTION JSON_NUMBER_OR_NULL(P_VALUE IN NUMBER) RETURN VARCHAR2 IS
+
+      -- 局部变量：TO_CHAR 后的数字文本
+      L_NUM_TEXT VARCHAR2(100);
+
+      -- 1 开始主流程
+   BEGIN
+
+      -- 2 空值返回 JSON null
+      IF P_VALUE IS NULL THEN
+         RETURN 'null';
+      END IF;
+
+      -- 3 数值转文本并去除首尾空格
+      L_NUM_TEXT := TRIM(TO_CHAR(P_VALUE));
+
+      -- 4 补前导零：Oracle 对 |值|<1 省略前导零（.31 / -.31），JSON 数字必须带前导零
+      IF SUBSTR(L_NUM_TEXT, 1, 1) = '.' THEN
+         L_NUM_TEXT := '0' || L_NUM_TEXT;
+      ELSIF SUBSTR(L_NUM_TEXT, 1, 2) = '-.' THEN
+         L_NUM_TEXT := '-0' || SUBSTR(L_NUM_TEXT, 2);
+      END IF;
+
+      -- 5 返回 JSON 数字字面量
+      RETURN L_NUM_TEXT;
+   END JSON_NUMBER_OR_NULL;
 
    /*===============================================================
      Program Name:   GET_OPERATE_DATE
@@ -4089,6 +4136,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
      V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
+      V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4204,13 +4252,15 @@ END CUX_DATABASE_HEC_PKG_V2;
                                        AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7 排除费控发票产生的AP付款凭证（CUX_PAYMENT_SCHEDULES 付款计划驱动的付款单）
             -- 一张付款单若同时支付费控与非费控发票，整张付款凭证会被排除（需求方已确认口径）
-            AND NOT (L.ENTITY_CODE = 'AP_PAYMENTS'
-                     AND EXISTS (SELECT 1
-                                   FROM AP_INVOICE_PAYMENTS_ALL AIP,
-                                        AP_INVOICES_ALL         AI
-                                  WHERE AIP.CHECK_ID  = L.SOURCE_ID
-                                    AND AI.INVOICE_ID = AIP.INVOICE_ID
-                                    AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+              -- V1.8 改写为 NULL-safe 正向写法：ENTITY_CODE 为空的行不再参与排除条件求值（AND NOT 写法下可能因 SOURCE_ID 撞 CHECK_ID 被误排除）
+              AND (L.ENTITY_CODE IS NULL
+                 OR L.ENTITY_CODE <> 'AP_PAYMENTS'
+                 OR NOT EXISTS (SELECT 1
+                            FROM AP_INVOICE_PAYMENTS_ALL AIP,
+                               AP_INVOICES_ALL         AI
+                           WHERE AIP.CHECK_ID  = L.SOURCE_ID
+                           AND AI.INVOICE_ID = AIP.INVOICE_ID
+                           AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7 排除费控GL直连日记账（RECEIVE_GL_INTERFACE -> CUX_HEC_GL_INTERFACE -> GL导入，来源名固定'费控导入'）
             AND (L.USER_JE_SOURCE_NAME IS NULL
                  OR L.USER_JE_SOURCE_NAME <> '费控导入');
@@ -4328,13 +4378,13 @@ END CUX_DATABASE_HEC_PKG_V2;
                            ',"lineDesc":' ||
                            JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).LINE_DESC) ||
                            ',"enteredDr":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ENTERED_DR), 'null') ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTERED_DR) || -- V1.8 补前导零，修复网关 .xx 解析失败
                            ',"enteredCr":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ENTERED_CR), 'null') ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTERED_CR) || -- V1.8 补前导零
                            ',"accountedDr":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ACCOUNTED_DR), 'null') ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ACCOUNTED_DR) || -- V1.8 补前导零
                            ',"accountedCr":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).ACCOUNTED_CR), 'null') ||
+                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ACCOUNTED_CR) || -- V1.8 补前导零
                            ',"jeHeaderId":' ||
                            NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_HEADER_ID), 'null') ||
                            ',"jeBatchId":' ||
