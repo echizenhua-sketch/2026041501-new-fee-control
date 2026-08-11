@@ -713,11 +713,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 27 计算重算耗时（秒）
       L_ELAPSED_SEC := ROUND((DBMS_UTILITY.GET_TIME - L_START_TIME) / 100, 2);
 
-       -- 28 生成新缓存ID
-       SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_CACHE_ID FROM DUAL;
       -- 28 CACHE_ID 已在步骤 8.1 预生成（明细表分批落库需引用），此处不再取序列
 
-       -- 29 版本号递增：取该键最大版本+1
+      -- 29 版本号递增：取该键最大版本+1
       SELECT NVL(MAX(VERSION_NUMBER), 0) + 1
         INTO L_VERSION_NUMBER
         FROM CUX_BAL_JE_LINES_CACHE
