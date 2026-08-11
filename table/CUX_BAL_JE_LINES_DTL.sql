@@ -49,7 +49,7 @@ CREATE TABLE CUX.CUX_BAL_JE_LINES_DTL
   PERIOD_YEAR                NUMBER,
   PERIOD_NUM                 NUMBER,
   LEDGER_ID                  NUMBER,
-  SUBLEDGER_FLAG             NUMBER,
+  SUBLEGER_FLAG              NUMBER,
   JE_SOURCE                  VARCHAR2(25),
   JE_CATEGORY                VARCHAR2(25),
   SOURCE_ID                  NUMBER,
