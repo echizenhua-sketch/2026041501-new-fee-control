@@ -18,6 +18,7 @@
   REM 1.1      2026-06-16   echizen_hua       ATTRIBUTE4 按客户编码匹配客户信息
  REM 1.2      2026-08-12   echizen_hua       抵充货款V1.2：CPS驱动源+收款方法/客户编码/金额口径切换+AP发票虚拟支付(直插)+行级COMMIT续做
  REM 1.2.2    2026-08-12   echizen_hua       fail-closed 可读错误入 FND_MSG_PUB，保证并发请求 ERRBUF 可见原因
+ REM 1.2.3    2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
  REM
  REM **************************************************************************/
 
@@ -38,6 +39,7 @@
   *     V1.2     2026-08-12   echizen_hua       抵充货款V1.2：W/E返回状态分支与驱动源/口径切换
   *     V1.2.1   2026-08-12   echizen_hua       修复公司缓存失败残留：OU/收款方法查找失败时清空缓存，防跨公司上下文污染
  *     V1.2.2   2026-08-12   echizen_hua       fail-closed 可读错误入 FND_MSG_PUB，保证并发请求 ERRBUF 可见原因
+ *     V1.2.3   2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -65,6 +67,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.0      2018-07-20   IS_CHENMANQIONG   First Version
   REM 1.1      2026-06-16   echizen_hua       ATTRIBUTE4 按客户编码匹配客户信息
   REM 1.2      2026-08-12   echizen_hua       抵充货款V1.2：CPS驱动源+收款方法/客户编码/金额口径切换+AP发票虚拟支付(直插)+行级COMMIT续做
+  REM 1.2.3    2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -85,6 +88,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   -- V1.2 抵充货款虚拟支付相关常量（2026-08-12）
   G_DEDPAY_PAY_OK        CONSTANT VARCHAR2(30) := 'SUCCESS'; -- 虚拟支付成功状态（CUX_REIMB_INVOICE_H.DEDPAY_PAY_STATUS）
   G_DEDPAY_PAY_ERR       CONSTANT VARCHAR2(30) := 'ERROR'; -- 虚拟支付失败状态
+  G_DEDPAY_PAY_PENDING   CONSTANT VARCHAR2(30) := 'PENDING'; -- V1.2.3 锁竞争可重试状态
   G_DEDPAY_PAY_MARK      CONSTANT VARCHAR2(40) := 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'; -- AP_CHECKS_ALL.ATTRIBUTE_CATEGORY 防重标记
   G_DEDPAY_METHOD_SUFFIX CONSTANT VARCHAR2(30) := '_中台_抵充货款对冲'; -- 收款方法后缀（公司编码_中台_抵充货款对冲）
 
@@ -448,6 +452,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     TYPE TBL_NUM IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
     L_PAY_NUMS   TBL_NUM;
     L_REMAININGS TBL_NUM;
+    L_LOCK_BUSY  BOOLEAN; -- V1.2.3 付款计划行锁竞争标记（ORA-00054）
   BEGIN
     -- 0. 过程内保存点：异常时回滚本次付款全部 DML，状态由调用方回写，重跑可续做。
     SAVEPOINT DEDPAY_VP_SP;
@@ -532,14 +537,33 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       RETURN;
     END IF;
 
-    -- 5. 锁定未付付款计划行；无待付行视为已付清，按完成处理。
-    SELECT APS.PAYMENT_NUM, APS.AMOUNT_REMAINING
-      BULK COLLECT INTO L_PAY_NUMS, L_REMAININGS
-      FROM AP_PAYMENT_SCHEDULES_ALL APS
-     WHERE APS.INVOICE_ID = L_INVOICE_ID
-       AND NVL(APS.AMOUNT_REMAINING, 0) <> 0
-     ORDER BY APS.PAYMENT_NUM
-       FOR UPDATE NOWAIT;
+    -- 5. 锁定未付付款计划行；V1.2.3 锁竞争(ORA-00054)单独归类为可重试返回，
+    --    不写 ERROR 状态、不与真实异常混淆；无待付行视为已付清，按完成处理。
+    L_LOCK_BUSY := FALSE;
+    BEGIN
+      SELECT APS.PAYMENT_NUM, APS.AMOUNT_REMAINING
+        BULK COLLECT INTO L_PAY_NUMS, L_REMAININGS
+        FROM AP_PAYMENT_SCHEDULES_ALL APS
+       WHERE APS.INVOICE_ID = L_INVOICE_ID
+         AND NVL(APS.AMOUNT_REMAINING, 0) <> 0
+       ORDER BY APS.PAYMENT_NUM
+         FOR UPDATE NOWAIT;
+    EXCEPTION
+      WHEN OTHERS THEN
+        IF SQLCODE = -54 THEN
+          L_LOCK_BUSY := TRUE;
+        ELSE
+          RAISE;
+        END IF;
+    END;
+
+    IF L_LOCK_BUSY THEN
+      X_STATUS := G_DEDPAY_PAY_PENDING; -- V1.2.3 锁竞争不计为失败，调用方按待重试处理
+      X_MSG := '发票付款计划行正在被其他请求锁定，本次跳过，请稍后重试，发票号=' ||
+               P_INVOICE_NUM;
+      LOG_MSG(X_MSG);
+      RETURN;
+    END IF;
 
     IF L_PAY_NUMS.COUNT = 0 THEN
       X_STATUS := G_DEDPAY_PAY_OK;
@@ -1064,7 +1088,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
              RIH.ATTRIBUTE10           RIH_ATTRIBUTE10,
              NVL(RIH.ATTRIBUTE13, '#') REC_STATUS,
              PS.SCHEDULE_PAY_AMOUNT,
-             PS.SCHEDULE_DUE_DATE
+             PS.SCHEDULE_DUE_DATE,
+             -- V1.2.3 RIH 同发票号+OU 重复行防重：仅 RN=1（最小接口行）参与处理
+             ROW_NUMBER() OVER (PARTITION BY RIH.INVOICE_NUM, RIH.ORG_ID
+                                ORDER BY RIH.INVOICE_INTERFACE_ID) RN
         FROM (SELECT CPS.EXPENSE_DOC_NUM,
                      CPS.ORG_ID,
                      SUM(CPS.PAYMENT_AMOUNT) SCHEDULE_PAY_AMOUNT,
@@ -1186,6 +1213,15 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
     -- 4. 逐行处理：闸门→收款→虚拟支付，行级保存点与行级 COMMIT。
     FOR IDX IN 1 .. T_DATA.COUNT LOOP
+      -- 4.0.1 V1.2.3 重复接口行防重：同发票号+OU 仅处理最小 INVOICE_INTERFACE_ID 行，
+      --       其余跳过且不写状态（数据清理后重跑自愈）。
+      IF T_DATA(IDX).RN > 1 THEN
+        LOG_MSG('跳过重复接口行：INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM ||
+                '，ORG_ID=' || T_DATA(IDX).ORG_ID ||
+                '，INVOICE_INTERFACE_ID=' || T_DATA(IDX).INVOICE_INTERFACE_ID);
+        CONTINUE;
+      END IF;
+
       SAVEPOINT DEDPAY_ROW_SP;
 
       L_TOTAL_CNT     := L_TOTAL_CNT + 1;
@@ -1396,6 +1432,14 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       ELSE
         -- 4.9 创建收款：历史已成功行跳过（重跑续做），否则依次校验账户/地点并调用 API。
         IF T_DATA(IDX).REC_STATUS <> 'S' THEN
+          -- 4.9.0 V1.2.3 恢复原并发职责与本行 OU 的 MO 上下文：上一行虚拟支付会把会话
+          --       切到其他公司 AP 职责+单 OU，跨公司时不恢复将导致 AR API 在错误上下文创建收款。
+          FND_GLOBAL.APPS_INITIALIZE(USER_ID      => G_USER_ID,
+                                     RESP_ID      => G_RESP_ID,
+                                     RESP_APPL_ID => G_APPL_ID);
+          MO_GLOBAL.INIT('M');
+          MO_GLOBAL.SET_POLICY_CONTEXT('S', L_OU_ID);
+
           -- 4.9.1 获取收款银行账户的 ID（方法+币种）
           BEGIN
             SELECT ARMA.REMIT_BANK_ACCT_USE_ID
