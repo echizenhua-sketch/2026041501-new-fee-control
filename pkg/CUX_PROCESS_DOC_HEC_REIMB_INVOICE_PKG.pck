@@ -38,6 +38,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V3.1     2026-07-31  echizen_hua      退货对组正数改为源 RECEIVE 优先 + 严格候选兜底，修复同组正数行被锁死在单一源 RECEIVE 导致其余行少匹配
    *     V3.2     2026-08-05  echizen_hua      按订单类型(ATTRIBUTE1)切换接收日期匹配口径：采购支付/OEM/模具流程按库存接收日期(DELIVER)严格匹配并按期内入库量封顶，推广物料及其余类型维持暂收日期
    *     V3.3     2026-08-12  echizen_hua      抵充货款(DEDPAY)发票按供应商名称精确匹配客户编码写 AP 接口 ATTRIBUTE15，多码/无码不写并记差异日志
+   *     V3.4     2026-08-12  echizen_hua      GET_DEDPAY_CUSTOMER_CODE 提升为规范公开方法，供付款计划包路径二关联前期发票时复用
    *===============================================================*/
 
 /*===============================================================
@@ -74,6 +75,30 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    PROCEDURE UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID IN NUMBER, P_RETURN_STA IN VARCHAR2, P_RETURN_CODE IN VARCHAR2, P_RETURN_MES IN VARCHAR2, P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL, P_DO_COMMIT IN VARCHAR2 DEFAULT 'Y');
 
    PROCEDURE PROCESS_ONE_REIMB_INVOICE(RETCODE OUT VARCHAR2, ERRBUF OUT VARCHAR2, P_ORG_ID IN NUMBER, P_INVOICE_INTERFACE_ID IN NUMBER, P_BATCH_NAME IN VARCHAR2, P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
+
+   /*===============================================================
+     Program Name:   GET_DEDPAY_CUSTOMER_CODE
+     Author      :   echizen_hua
+     Created     :   2026-08-12
+     Purpose     :   抵充货款(DEDPAY)按供应商名称精确匹配客户编码
+     Parameters  :
+                  in     P_VENDOR_NAME          -- 供应商名称（PO_VENDORS.VENDOR_NAME）
+                  in     P_INVOICE_INTERFACE_ID -- 接口 ID，仅日志定位，调用方无此上下文时可传 NULL
+                  out    X_CUSTOMER_CODE        -- 匹配到的客户编码；多码或无码时为空，不写入
+                  out    X_MATCH_MSG            -- 匹配结果/差异信息
+     Return      :   无
+     Description :   按供应商名称与客户名称(HZ_PARTIES.PARTY_NAME)精确匹配：
+                     唯一命中返回客户编码；多码/无码返回空并记差异日志，由财务人工复核补录。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-12   echizen_hua       Creation（包体私有）
+     V1.1      2026-08-12   echizen_hua       V3.4 提升为规范公开方法，供付款计划包抵充关联复用
+   ===============================================================*/
+   PROCEDURE GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          IN VARCHAR2,
+                                      P_INVOICE_INTERFACE_ID IN NUMBER,
+                                      X_CUSTOMER_CODE        OUT VARCHAR2,
+                                      X_MATCH_MSG            OUT VARCHAR2);
 
 END CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG;
 /

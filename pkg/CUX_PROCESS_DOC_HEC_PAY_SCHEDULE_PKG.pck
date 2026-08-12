@@ -18,6 +18,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.2     2026-07-21  echizen_hua      FREEZE/RELEASE/后置创建支持传入 LOCK_REQUEST_ID；锁号优先实时 CONC_REQUEST_ID。
    *     V1.3     2026-08-03  echizen_hua      主入口公司编码 ALL 视为显式全公司范围，不再触发空参全量护栏。
    *     V1.4     2026-08-03  echizen_hua      CREATE 非冻结合并 ATTRIBUTE2 超长改为按 SOURCE_ID 边界截断，截断明细记日志。
+   *     V1.5     2026-08-12  echizen_hua      抵充货款路径二：UPDATE 流程关联前期发票时按供应商名自动匹配写客户编码（仅空值、唯一命中才写）。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -1706,6 +1707,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       L_SAFE_MSG                  VARCHAR2(4000);
       L_FROZEN_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
       L_SPECIAL_PAY_LINE_HANDLED  BOOLEAN;
+      -- V1.5 抵充货款(DEDPAY)关联前期发票自动写客户编码相关变量（2026-08-12）
+      L_DEDPAY_LINE_CNT   NUMBER;         -- 本发票当前锁定批内 DEDPAY 计划行数
+      L_DEDPAY_CUR_CUST   VARCHAR2(150);  -- AP 发票当前客户编码（ATTRIBUTE15）
+      L_DEDPAY_VENDOR_NAME VARCHAR2(240); -- AP 发票供应商名称（匹配输入）
+      L_DEDPAY_CUST_CODE  VARCHAR2(150);  -- 供应商名匹配到的客户编码
+      L_DEDPAY_MATCH_MSG  VARCHAR2(1000); -- 匹配结果/差异信息
       L_EXCEPTION EXCEPTION;
    -- UPDATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -1775,6 +1782,73 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                X_ERR_COUNT := X_ERR_COUNT + 1;
                RAISE L_EXCEPTION;
             END IF;
+
+            -- 2.0 V1.5 抵充货款(DEDPAY)关联前期发票客户编码自动写入（方案文档 1.2/3.2 路径二）：
+            --     本发票存在本次锁定的 ATTRIBUTE2='DEDPAY' 计划付款行且 AP 发票客户编码为空时，
+            --     按供应商名称精确匹配客户并写入 AP_INVOICES_ALL.ATTRIBUTE15；
+            --     多码/无码不写并记差异日志，等待财务补录；本段异常不阻断付款计划主流程。
+            BEGIN
+               -- 2.1 判定本发票当前锁定批内是否存在 DEDPAY 计划付款行（路径二标识）。
+               SELECT COUNT(1)
+                 INTO L_DEDPAY_LINE_CNT
+                 FROM CUX_PAYMENT_SCHEDULES CPS
+                WHERE CPS.EXPENSE_DOC_NUM = L_INVOICE_NUMBER
+                  AND CPS.ORG_ID = L_SHORT_CODE
+                  AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                  AND CPS.ATTRIBUTE2 = 'DEDPAY'
+                  AND (P_LOCK_REQUEST_ID IS NULL OR
+                      (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                      CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+
+               IF NVL(L_DEDPAY_LINE_CNT, 0) > 0 THEN
+                  -- 2.2 读取发票当前客户编码与供应商名称；已有客户编码（含财务补录）不覆盖。
+                  BEGIN
+                     SELECT AIA.ATTRIBUTE15, PV.VENDOR_NAME
+                       INTO L_DEDPAY_CUR_CUST, L_DEDPAY_VENDOR_NAME
+                       FROM AP_INVOICES_ALL AIA, PO_VENDORS PV
+                      WHERE AIA.INVOICE_ID = L_INVOICE_ID
+                        AND AIA.VENDOR_ID = PV.VENDOR_ID(+);
+                  EXCEPTION
+                     WHEN OTHERS THEN
+                        L_DEDPAY_CUR_CUST    := NULL;
+                        L_DEDPAY_VENDOR_NAME := NULL;
+                  END;
+
+                  IF L_DEDPAY_CUR_CUST IS NULL THEN
+                     -- 2.3 复用发票生成包供应商名→客户匹配：唯一命中返回编码，多码/无码返回空并附差异原因。
+                     CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          => L_DEDPAY_VENDOR_NAME,
+                                                                                    P_INVOICE_INTERFACE_ID => NULL,
+                                                                                    X_CUSTOMER_CODE        => L_DEDPAY_CUST_CODE,
+                                                                                    X_MATCH_MSG            => L_DEDPAY_MATCH_MSG);
+                     LOG_PAY_SCHEDULE('抵充货款关联客户编码匹配：INVOICE_NUM=' || L_INVOICE_NUMBER ||
+                                      '，' || NVL(L_DEDPAY_MATCH_MSG, 'NULL'));
+
+                     -- 2.4 唯一命中才写入；ATTRIBUTE15 IS NULL 条件双重防覆盖（并发/补录值优先）。
+                     IF L_DEDPAY_CUST_CODE IS NOT NULL THEN
+                        UPDATE AP_INVOICES_ALL AIA
+                           SET AIA.ATTRIBUTE15       = L_DEDPAY_CUST_CODE,
+                               AIA.LAST_UPDATE_DATE  = SYSDATE,
+                               AIA.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                               AIA.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+                         WHERE AIA.INVOICE_ID = L_INVOICE_ID
+                           AND AIA.ATTRIBUTE15 IS NULL;
+                        LOG_PAY_SCHEDULE('抵充货款关联客户编码写入完成：INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，客户编码=' || L_DEDPAY_CUST_CODE ||
+                                         '，影响行数=' || SQL%ROWCOUNT);
+                     END IF;
+                  ELSE
+                     -- 2.5 已有客户编码：记录后跳过，保留财务补录值。
+                     LOG_PAY_SCHEDULE('抵充货款关联：发票已存在客户编码，不覆盖，INVOICE_NUM=' ||
+                                      L_INVOICE_NUMBER || '，ATTRIBUTE15=' || L_DEDPAY_CUR_CUST);
+                  END IF;
+               END IF;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  -- 2.6 自动写客户编码异常仅记日志，不影响付款计划主流程（重跑自愈）。
+                  LOG_PAY_SCHEDULE('抵充货款关联客户编码自动写入异常（不阻断主流程）：INVOICE_NUM=' ||
+                                   L_INVOICE_NUMBER || '，错误：' || SQLERRM);
+            END;
+
             IF X_RETURN_STATUS = 'S' THEN
                FOR REC_UPD_SCHEDULE_LINES IN CUR_UPD_SCHEDULE_LINES(P_INVOICE_NUMBER => L_INVOICE_NUMBER,
                                                                     P_VENDOR_ID      => L_VENDOR_ID,
