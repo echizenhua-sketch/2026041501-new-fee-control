@@ -15,6 +15,7 @@
 
   History:
       1.00  2016-09-28  SIE  Creation
+      1.01  2026-08-12  echizen_hua  抵充货款(DEDPAY)计划付款行维度HFM排除
   ==================================================*/
 
   /*==================================================
@@ -469,6 +470,18 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
          AND APS.AMOUNT_REMAINING > 0
          AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
          AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
+         AND NOT EXISTS --抵充货款(DEDPAY)计划付款行维度排除：APS 回链到 DEDPAY 接口计划行的不推资金（V1.2 2026-08-12）
+               (SELECT 1
+                  FROM CUX_PAYMENT_SCHEDULES CPS,
+                       HR_OPERATING_UNITS    HOU
+                 WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                   AND HOU.ORGANIZATION_ID = APS.ORG_ID
+                   AND HOU.SHORT_CODE = TO_CHAR(CPS.ORG_ID)
+                   AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
+                       APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
+                       APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
+                       APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
+                       APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
          AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
          AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
          AND (P_USER IS NULL OR EXISTS

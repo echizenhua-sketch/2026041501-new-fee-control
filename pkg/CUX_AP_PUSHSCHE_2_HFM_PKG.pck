@@ -15,6 +15,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM -------  -----------  ---------------  ------------------------------------
    REM 1.0      2022-11-22   ECHIZEN              First Version
    REM 1.1      2026-07-24   LIGUANGHUA           资金接口 ATTRIBUTE14/15 改取发票创建人姓名与工号
+   REM 1.2      2026-08-12   echizen_hua           抵充货款(DEDPAY)计划付款行维度HFM排除
    REM
    REM **************************************************************************/
 
@@ -87,6 +88,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM -------  -----------  ---------------  ------------------------------------
    REM 1.0      2023-02-15   ECHIZEN              First Version
    REM 1.1      2026-07-24   LIGUANGHUA           资金接口 ATTRIBUTE14/15 改取发票创建人姓名与工号
+   REM 1.2      2026-08-12   echizen_hua           抵充货款(DEDPAY)计划付款行维度HFM排除
    REM
    REM **************************************************************************/
    G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_AP_PUSHSCHE_2_HFM_PKG';
@@ -367,6 +369,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                --AND APS.AMOUNT_REMAINING > 0
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
+            AND NOT EXISTS --抵充货款(DEDPAY)计划付款行维度排除：APS 回链到 DEDPAY 接口计划行的不推资金（V1.2 2026-08-12）
+                  (SELECT 1
+                     FROM CUX_PAYMENT_SCHEDULES CPS,
+                          HR_OPERATING_UNITS    HOU
+                    WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                      AND HOU.ORGANIZATION_ID = APS.ORG_ID
+                      AND HOU.SHORT_CODE = TO_CHAR(CPS.ORG_ID)
+                      AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
+                          APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
+                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
+                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
+                          APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
                --AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
                --AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
             AND NOT EXISTS (SELECT 1
@@ -1328,6 +1342,18 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
             AND APS.AMOUNT_REMAINING > 0
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
+            AND NOT EXISTS --抵充货款(DEDPAY)计划付款行维度排除：APS 回链到 DEDPAY 接口计划行的不推资金（V1.2 2026-08-12）
+                  (SELECT 1
+                     FROM CUX_PAYMENT_SCHEDULES CPS,
+                          HR_OPERATING_UNITS    HOU
+                    WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                      AND HOU.ORGANIZATION_ID = APS.ORG_ID
+                      AND HOU.SHORT_CODE = TO_CHAR(CPS.ORG_ID)
+                      AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
+                          APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
+                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
+                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
+                          APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
             AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
             AND NOT EXISTS (SELECT 1

@@ -37,6 +37,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V3.0     2026-07-30  echizen_hua      同票退货对组正数：候选查询前识别对组，放开关闭态并只留退货源 RECEIVE，保证全退场景正数可毛开
    *     V3.1     2026-07-31  echizen_hua      退货对组正数改为源 RECEIVE 优先 + 严格候选兜底，修复同组正数行被锁死在单一源 RECEIVE 导致其余行少匹配
    *     V3.2     2026-08-05  echizen_hua      按订单类型(ATTRIBUTE1)切换接收日期匹配口径：采购支付/OEM/模具流程按库存接收日期(DELIVER)严格匹配并按期内入库量封顶，推广物料及其余类型维持暂收日期
+   *     V3.3     2026-08-12  echizen_hua      抵充货款(DEDPAY)发票按供应商名称精确匹配客户编码写 AP 接口 ATTRIBUTE15，多码/无码不写并记差异日志
    *===============================================================*/
 
 /*===============================================================
@@ -1703,6 +1704,104 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    END PRECHECK_NEGATIVE_PO_MATCH;
 
 
+   /*===============================================================
+     Program Name:   GET_DEDPAY_CUSTOMER_CODE
+     Author      :   echizen_hua
+     Created     :   2026-08-12
+     Purpose     :   抵充货款(DEDPAY)发票按供应商名称匹配客户编码
+     Parameters  :
+                  in     P_VENDOR_NAME          -- 供应商名称（取 PO_VENDORS.VENDOR_NAME）
+                  in     P_INVOICE_INTERFACE_ID -- HEC 发票头接口 ID，仅用于日志定位
+                  out    X_CUSTOMER_CODE        -- 匹配到的客户编码；多码或无码时为空，不写入
+                  out    X_MATCH_MSG            -- 匹配结果/差异信息
+     Return      :   无
+     Description :   按供应商名称与客户名称(HZ_PARTIES.PARTY_NAME)精确匹配：
+                     唯一命中返回客户编码；多码或无码返回空并写差异日志，
+                     由财务人工复核后补录；匹配异常不阻断发票生成。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-12   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          IN VARCHAR2,
+                                      P_INVOICE_INTERFACE_ID IN NUMBER,
+                                      X_CUSTOMER_CODE        OUT VARCHAR2,
+                                      X_MATCH_MSG            OUT VARCHAR2) IS
+      L_VENDOR_NAME VARCHAR2(240);
+      L_MATCH_COUNT NUMBER;
+      L_CODE_LIST   VARCHAR2(1000);
+   BEGIN
+      X_CUSTOMER_CODE := NULL;
+      X_MATCH_MSG     := NULL;
+
+      -- 1. 规范化供应商名称；名称为空时不匹配，差异日志留痕。
+      L_VENDOR_NAME := TRIM(P_VENDOR_NAME);
+      IF L_VENDOR_NAME IS NULL THEN
+         X_MATCH_MSG := '供应商名称为空，未匹配客户编码，INVOICE_INTERFACE_ID=' || P_INVOICE_INTERFACE_ID;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MATCH_MSG,
+                                              P_MODULE => 'GET_DEDPAY_CUSTOMER_CODE',
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN;
+      END IF;
+
+      -- 2. 按客户名称(HZ_PARTIES.PARTY_NAME)精确匹配，只统计有效客户账户。
+      SELECT COUNT(DISTINCT AC.ACCOUNT_NUMBER)
+        INTO L_MATCH_COUNT
+        FROM HZ_CUST_ACCOUNTS AC,
+             HZ_PARTIES       PTY
+       WHERE AC.PARTY_ID = PTY.PARTY_ID
+         AND NVL(AC.STATUS, 'A') = 'A'
+         AND TRIM(PTY.PARTY_NAME) = L_VENDOR_NAME;
+
+      IF L_MATCH_COUNT = 0 THEN
+         -- 2.1 无码：不写入，财务复核后手工补录客户编码。
+         X_MATCH_MSG := '未匹配到客户名称，不写入客户编码，供应商名称=' || L_VENDOR_NAME ||
+                        '，INVOICE_INTERFACE_ID=' || P_INVOICE_INTERFACE_ID;
+      ELSIF L_MATCH_COUNT > 1 THEN
+         -- 2.2 多码：不写入，差异日志给出前 5 个客户编码供财务复核。
+         BEGIN
+            SELECT LISTAGG(ACCOUNT_NUMBER, ',') WITHIN GROUP (ORDER BY ACCOUNT_NUMBER)
+              INTO L_CODE_LIST
+              FROM (SELECT DISTINCT AC.ACCOUNT_NUMBER
+                      FROM HZ_CUST_ACCOUNTS AC,
+                           HZ_PARTIES       PTY
+                     WHERE AC.PARTY_ID = PTY.PARTY_ID
+                       AND NVL(AC.STATUS, 'A') = 'A'
+                       AND TRIM(PTY.PARTY_NAME) = L_VENDOR_NAME
+                       AND ROWNUM <= 5);
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_CODE_LIST := NULL;
+         END;
+         X_MATCH_MSG := '匹配到同名客户编码 ' || L_MATCH_COUNT || ' 个，不写入，待财务复核，供应商名称=' || L_VENDOR_NAME ||
+                        '，编码=' || NVL(L_CODE_LIST, '<获取失败>') ||
+                        '，INVOICE_INTERFACE_ID=' || P_INVOICE_INTERFACE_ID;
+      ELSE
+         -- 2.3 唯一命中：取客户编码，后续写入 AP 接口 ATTRIBUTE15。
+         SELECT AC.ACCOUNT_NUMBER
+           INTO X_CUSTOMER_CODE
+           FROM HZ_CUST_ACCOUNTS AC,
+                HZ_PARTIES       PTY
+          WHERE AC.PARTY_ID = PTY.PARTY_ID
+            AND NVL(AC.STATUS, 'A') = 'A'
+            AND TRIM(PTY.PARTY_NAME) = L_VENDOR_NAME
+            AND ROWNUM = 1;
+         X_MATCH_MSG := '客户编码匹配成功，供应商名称=' || L_VENDOR_NAME || '，客户编码=' || X_CUSTOMER_CODE;
+      END IF;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MATCH_MSG,
+                                           P_MODULE => 'GET_DEDPAY_CUSTOMER_CODE',
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      -- 3. 匹配为非阻断步骤：任何异常只留痕，不中断应付发票生成。
+      WHEN OTHERS THEN
+         X_CUSTOMER_CODE := NULL;
+         X_MATCH_MSG     := '客户编码匹配异常，不写入，供应商名称=' || L_VENDOR_NAME ||
+                            '，SQLERRM=' || SUBSTRB(SQLERRM, 1, 300);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MATCH_MSG,
+                                              P_MODULE => 'GET_DEDPAY_CUSTOMER_CODE',
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+   END GET_DEDPAY_CUSTOMER_CODE;
    PROCEDURE PROCESS_ONE_REIMB_INVOICE(RETCODE                OUT VARCHAR2,
                                        ERRBUF                 OUT VARCHAR2,
                                        P_ORG_ID               IN NUMBER,
@@ -1820,6 +1919,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_INVOICE_TYPE_LOOKUP_CODE VARCHAR2(25); -- 写入 AP 接口的发票类型
       L_CREATED_BY            NUMBER;          -- AP 接口 CREATED_BY，按 HEC 头 GROUP_ID 解析
       L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
+      L_DEDPAY_CUSTOMER_CODE  VARCHAR2(150);   -- V3.3 抵充货款客户编码：供应商名称精确匹配客户，写 AP 接口 ATTRIBUTE15
+      L_DEDPAY_MATCH_MSG      VARCHAR2(1000);  -- V3.3 抵充货款客户匹配差异信息（多码/无码/异常留痕）
       L_NEG_PRECHECK_FAIL_LINE_ID NUMBER;      -- V1.9/V2.0 负数预检失败的 HEC 行 ID
       L_NEG_PRECHECK_ERROR_CODE   VARCHAR2(10); -- V2.0 预检错误码 1045/1046
       L_SESSION_KEY               VARCHAR2(40); -- V2.0 会话拟开账本键：RT_ID
@@ -3858,6 +3959,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                        ELSE 'N'
                                     END;
 
+         -- 11.9 V3.3 抵充货款(DEDPAY)发票：按供应商名称精确匹配客户编码，写 AP 接口 ATTRIBUTE15。
+         --      多码/无码不写入，差异写日志由财务人工补录；匹配异常不阻断发票生成。
+         IF NVL(R_INVOICES_H.ATTRIBUTE10, '#') = 'DEDPAY' THEN
+            GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          => V_VENDOR_NAME,
+                                     P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                                     X_CUSTOMER_CODE        => L_DEDPAY_CUSTOMER_CODE,
+                                     X_MATCH_MSG            => L_DEDPAY_MATCH_MSG);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '抵充货款客户编码匹配：' || NVL(L_DEDPAY_MATCH_MSG, 'NULL'),
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+         ELSE
+            L_DEDPAY_CUSTOMER_CODE := NULL;
+         END IF;
+
          -- 12. 写入 AP 发票头开放接口；GROUP_ID 使用 HEC 头接口 ID，确保后续导入只处理当前发票。
          -- V1.8 2026-07-23 echizen_hua:
          -- 只要本单存在 PO 匹配成功生成的接口行，AP 发票类型统一强制为 MIXED（混合发票），
@@ -3922,7 +4036,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 ATTRIBUTE9,
                 ATTRIBUTE10,
                 ATTRIBUTE13,
-                ATTRIBUTE12)
+                ATTRIBUTE12,
+                ATTRIBUTE15)
             VALUES
                (V_IFACE_INVOICE_ID,
                 R_INVOICES_H.INVOICE_NUM,
@@ -3970,7 +4085,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 R_INVOICES_H.ATTRIBUTE9,
                 R_INVOICES_H.ATTRIBUTE10,
                 CASE WHEN V_BUDGET_DETAIL_PROFILE = 'Y' THEN NULL ELSE R_INVOICES_H.ATTRIBUTE18 END,
-                R_INVOICES_H.ATTRIBUTE12);
+                R_INVOICES_H.ATTRIBUTE12,
+                -- V3.3 抵充货款客户编码：供应商名称精确匹配结果，多码/无码为 NULL，财务补录后由收款单请求读取
+                L_DEDPAY_CUSTOMER_CODE);
          -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
          EXCEPTION
             WHEN OTHERS THEN
