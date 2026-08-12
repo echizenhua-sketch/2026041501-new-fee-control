@@ -16,9 +16,10 @@
   REM -------  -----------  ---------------  ------------------------------------
   REM 1.0      2018-07-20   IS_CHENMANQIONG   First Version
   REM 1.1      2026-06-16   echizen_hua       ATTRIBUTE4 按客户编码匹配客户信息
-  REM 1.2      2026-08-12   echizen_hua       抵充货款V1.2：CPS驱动源+收款方法/客户编码/金额口径切换+AP发票虚拟支付(直插)+行级COMMIT续做
-  REM
-  REM **************************************************************************/
+ REM 1.2      2026-08-12   echizen_hua       抵充货款V1.2：CPS驱动源+收款方法/客户编码/金额口径切换+AP发票虚拟支付(直插)+行级COMMIT续做
+ REM 1.2.2    2026-08-12   echizen_hua       fail-closed 可读错误入 FND_MSG_PUB，保证并发请求 ERRBUF 可见原因
+ REM
+ REM **************************************************************************/
 
   /* ===============================================================
   *    PROGRAM NAME:   MAIN
@@ -36,6 +37,7 @@
   *     V1.0     2018-07-20   IS_CHENMANQIONG CREATION
   *     V1.2     2026-08-12   echizen_hua       抵充货款V1.2：W/E返回状态分支与驱动源/口径切换
   *     V1.2.1   2026-08-12   echizen_hua       修复公司缓存失败残留：OU/收款方法查找失败时清空缓存，防跨公司上下文污染
+ *     V1.2.2   2026-08-12   echizen_hua       fail-closed 可读错误入 FND_MSG_PUB，保证并发请求 ERRBUF 可见原因
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -1130,6 +1132,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       X_MSG_COUNT     := 1;
       X_MSG_DATA      := 'Profile CUX_HEC_DEDPAY_START_DATE 未设置，无法确定处理起始日期，本请求不做全量处理（fail-closed），请先在 SITE 级设值（格式 YYYY-MM-DD）';
       LOG_MSG(X_MSG_DATA);
+      -- V1.2.2 2026-08-12 可读错误入消息列表，保证并发请求 ERRBUF/界面可见原因
+      FND_MSG_PUB.ADD_EXC_MSG(P_PKG_NAME       => G_PKG_NAME,
+                              P_PROCEDURE_NAME => L_API_NAME,
+                              P_ERROR_TEXT     => SUBSTRB(X_MSG_DATA, 1, 240));
       RAISE FND_API.G_EXC_UNEXPECTED_ERROR;
     END IF;
 
@@ -1143,6 +1149,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         X_MSG_DATA      := 'Profile CUX_HEC_DEDPAY_START_DATE 格式非法（应为 YYYY-MM-DD），当前值=' ||
                            L_PROFILE_STR;
         LOG_MSG(X_MSG_DATA);
+        -- V1.2.2 2026-08-12 同上：格式非法的可读错误入消息列表
+        FND_MSG_PUB.ADD_EXC_MSG(P_PKG_NAME       => G_PKG_NAME,
+                                P_PROCEDURE_NAME => L_API_NAME,
+                                P_ERROR_TEXT     => SUBSTRB(X_MSG_DATA, 1, 240));
         RAISE FND_API.G_EXC_UNEXPECTED_ERROR;
     END;
     LOG_MSG('处理起始日期闸门：CUX_HEC_DEDPAY_START_DATE=' ||
