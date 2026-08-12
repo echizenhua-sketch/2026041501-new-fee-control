@@ -539,6 +539,9 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
     -- 5. 锁定未付付款计划行；V1.2.3 锁竞争(ORA-00054)单独归类为可重试返回，
     --    不写 ERROR 状态、不与真实异常混淆；无待付行视为已付清，按完成处理。
+    --    V1.3 部分抵充分摊顺序：优先核销 DEDPAY 计划行回链生成的付款计划行
+    --    （APS.ATTRIBUTE2 匹配 CPS.SOURCE_ID），其余按 PAYMENT_NUM 升序补齐，
+    --    避免部分抵充错抵原始非抵充计划行、打乱正常付款/HFM 的余额归属。
     L_LOCK_BUSY := FALSE;
     BEGIN
       SELECT APS.PAYMENT_NUM, APS.AMOUNT_REMAINING
@@ -546,7 +549,21 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         FROM AP_PAYMENT_SCHEDULES_ALL APS
        WHERE APS.INVOICE_ID = L_INVOICE_ID
          AND NVL(APS.AMOUNT_REMAINING, 0) <> 0
-       ORDER BY APS.PAYMENT_NUM
+       ORDER BY CASE
+                  WHEN EXISTS (SELECT 1
+                                 FROM CUX_PAYMENT_SCHEDULES CPS
+                                WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                                  AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM
+                                  AND CPS.ORG_ID = TO_NUMBER(P_COMPANY_CODE)
+                                  AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
+                                       APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
+                                       APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
+                                       APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
+                                       APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
+                  THEN 0
+                  ELSE 1
+                END,
+                APS.PAYMENT_NUM
          FOR UPDATE NOWAIT;
     EXCEPTION
       WHEN OTHERS THEN
