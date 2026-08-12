@@ -34,7 +34,8 @@
   *    VERSION    DATE         NAME            DESCRIPTION
   *    --------  ----------  ---------------  --------------------
   *     V1.0     2018-07-20   IS_CHENMANQIONG CREATION
-   *     V1.2     2026-08-12   echizen_hua       抵充货款V1.2：W/E返回状态分支与驱动源/口径切换
+  *     V1.2     2026-08-12   echizen_hua       抵充货款V1.2：W/E返回状态分支与驱动源/口径切换
+  *     V1.2.1   2026-08-12   echizen_hua       修复公司缓存失败残留：OU/收款方法查找失败时清空缓存，防跨公司上下文污染
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -1214,7 +1215,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
            WHERE HOU.SHORT_CODE = L_COMPANY_CODE;
         EXCEPTION
           WHEN OTHERS THEN
-            L_OU_ID   := NULL;
+            L_OU_ID          := NULL;
+            -- V1.2.1 2026-08-12 查找失败必须清空公司缓存，防止后续已缓存公司的行
+            -- 跳过重查而复用被污染的 OU/收款方法上下文（跨公司错定位防护）。
+            L_CACHED_COMPANY := NULL;
             L_ROW_ERR := '公司 ' || L_COMPANY_CODE ||
                          ' 无 OU 映射（HR_OPERATING_UNITS.SHORT_CODE 无此记录），无法定位 AP 发票';
             LOG_MSG(L_ROW_ERR);
@@ -1231,12 +1235,16 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           EXCEPTION
             WHEN OTHERS THEN
               L_RECEIPT_METHODS_ID := NULL;
+              -- V1.2.1 2026-08-12 同上：失败行清空 OU 与公司缓存，避免失败公司的
+              -- OU 残留给后续缓存命中行造成跨公司上下文污染。
+              L_OU_ID              := NULL;
+              L_CACHED_COMPANY     := NULL;
               L_ROW_ERR            := '收款方法:' || L_RECEIPT_METHODS_NAME || ' 没有找到';
               LOG_MSG(L_ROW_ERR);
           END;
         END IF;
 
-        -- 4.3.3 两者均成功后更新缓存，避免跨公司残留
+        -- 4.3.3 两者均成功后更新缓存，避免跨公司残留；任一查找失败已在分支内清空缓存
         IF L_ROW_ERR IS NULL THEN
           L_CACHED_COMPANY := L_COMPANY_CODE;
         END IF;
