@@ -21,6 +21,7 @@
  REM 1.2.3    2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
  REM 1.3      2026-08-12   echizen_hua       抵充货款V1.3：支持部分抵充(本次抵充额≤AP未付，超额fail-closed)+增量幂等(扣已打标虚拟支付额)+收款号递增后缀
  REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
+ REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
  REM
  REM **************************************************************************/
 
@@ -74,6 +75,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.2.3    2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
   REM 1.3      2026-08-12   echizen_hua       抵充货款V1.3：支持部分抵充(本次抵充额≤AP未付，超额fail-closed)+增量幂等(扣已打标虚拟支付额)+收款号递增后缀
    REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
+   REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -560,13 +562,16 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     --    V1.3 部分抵充分摊顺序：优先核销 DEDPAY 计划行回链生成的付款计划行
     --    （APS.ATTRIBUTE2 匹配 CPS.SOURCE_ID），其余按 PAYMENT_NUM 升序补齐，
     --    避免部分抵充错抵原始非抵充计划行、打乱正常付款/HFM 的余额归属。
+    --    V1.3.3 2026-08-13 过滤条件改为 > 0（排除负数余额贷项行）并加 HOLD_FLAG='N'
+    --    排除 HEC 付款计划拆分产生的冻结行，防止误核销冻结行余额。
     L_LOCK_BUSY := FALSE;
     BEGIN
       SELECT APS.PAYMENT_NUM, APS.AMOUNT_REMAINING
         BULK COLLECT INTO L_PAY_NUMS, L_REMAININGS
         FROM AP_PAYMENT_SCHEDULES_ALL APS
        WHERE APS.INVOICE_ID = L_INVOICE_ID
-         AND NVL(APS.AMOUNT_REMAINING, 0) <> 0
+         AND NVL(APS.AMOUNT_REMAINING, 0) > 0
+         AND NVL(APS.HOLD_FLAG, 'N') = 'N'
        ORDER BY CASE
                   WHEN EXISTS (SELECT 1
                                  FROM CUX_PAYMENT_SCHEDULES CPS
@@ -755,6 +760,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
             '，账户名=' || L_BANK_ACCOUNT_NAME || '，币种=' || L_INVOICE_CURRENCY);
 
     -- 8. 校验付款日期对应的 AP 会计期间已打开。
+    --    V1.3.3 2026-08-13 加 ADJUSTMENT_PERIOD_FLAG='N' 排除调整期，
+    --    避免12月付款日期同时命中正常期和调整期时 TOO_MANY_ROWS 误报"期间未打开"。
     BEGIN
       SELECT GPS.PERIOD_NAME
         INTO L_PERIOD_NAME
@@ -764,6 +771,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
          AND GPS.APPLICATION_ID = FA.APPLICATION_ID
          AND FA.APPLICATION_SHORT_NAME = 'SQLAP'
          AND GPS.CLOSING_STATUS = 'O'
+         AND NVL(GPS.ADJUSTMENT_PERIOD_FLAG, 'N') = 'N'
          AND L_PAYMENT_DATE BETWEEN GPS.START_DATE AND GPS.END_DATE;
     EXCEPTION
       WHEN OTHERS THEN
@@ -1242,13 +1250,17 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     L_OU_ID          NUMBER; -- 账套→OU 映射后的 ORGANIZATION_ID
     L_CUSTOMER_CODE  AR_CUSTOMERS.CUSTOMER_NUMBER%TYPE; -- 客户编码（AP_INVOICES_ALL.ATTRIBUTE15）
     L_AP_INVOICE_ID  NUMBER; -- 定位到的 AP 发票 ID
-    L_AP_REMAINING   NUMBER; -- AP 发票未付金额
+    L_AP_REMAINING   NUMBER; -- AP 发票未付金额（仅含正向待付+非冻结行，V1.3.3）
     L_GATE_FAIL_MSG  VARCHAR2(1000); -- 金额一致性闸门失败信息
+    -- V1.3.3 AP 侧前置校验变量（PREPAY/DUE_DATE/币种/银行账户，前置到收款创建之前）
+    L_PRE_PREPAY_CNT NUMBER;   -- 前置 PREPAY 检查计数
+    L_PRE_DUE_DATE   DATE;     -- 前置 DUE_DATE（来自游标 SCHEDULE_DUE_DATE）
+    L_PRE_BANK_ID    NUMBER;   -- 前置银行账户 ID 探测（仅存在性校验）
     -- V1.3 部分抵充/增量处理变量（2026-08-12）
     L_PAID_VP_AMOUNT  NUMBER; -- 本发票已完成抵充金额（打标非作废虚拟支付合计）
     L_THIS_VP_AMOUNT  NUMBER; -- 本次抵充金额（计划聚合-已抵充）
     L_RECEIVED_AMOUNT NUMBER; -- 本发票已收款合计（本方法下票号[-后缀]收款）
-    L_REC_COUNT       NUMBER; -- 本发票已有收款笔数（递增收款号序号）
+    L_REC_COUNT       NUMBER; -- 历史收款最大序号（含已反冲，V1.3.3；-1 表示无任何历史收款）
     L_THIS_REC_AMOUNT NUMBER; -- 本次应收款金额（计划聚合-已收款）
     L_RECEIPT_NUMBER  AR_CASH_RECEIPTS_ALL.RECEIPT_NUMBER%TYPE; -- 本次收款单号
     L_REMITTANCE_BANK_ACCOUNT_ID NUMBER; -- AR 收款银行账户
@@ -1365,6 +1377,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       L_REC_COUNT                  := NULL;
       L_THIS_REC_AMOUNT            := NULL;
       L_RECEIPT_NUMBER             := NULL;
+      -- V1.3.3 行级复位：AP 侧前置校验变量
+      L_PRE_PREPAY_CNT             := NULL;
+      L_PRE_DUE_DATE               := NULL;
+      L_PRE_BANK_ID                := NULL;
 
       LOG_MSG('开始处理抵充货款：INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM ||
               '，公司=' || L_COMPANY_CODE || '，计划行金额=' ||
@@ -1478,12 +1494,14 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
       -- 4.5 客户编码：读取 AP_INVOICES_ALL.ATTRIBUTE15；为空行级跳过，
       --     财务补录后重跑自动捞取（方案 4.1.2 第 2 条）。
+      --     V1.3.3 2026-08-13 加 ATTRIBUTE10='DEDPAY' 限定，过滤 2014 年起历史噪声值 '0'。
       IF L_ROW_ERR IS NULL THEN
         BEGIN
           SELECT AIA.ATTRIBUTE15
             INTO L_CUSTOMER_CODE
             FROM AP_INVOICES_ALL AIA
-           WHERE AIA.INVOICE_ID = L_AP_INVOICE_ID;
+           WHERE AIA.INVOICE_ID = L_AP_INVOICE_ID
+             AND AIA.ATTRIBUTE10 = 'DEDPAY';
         EXCEPTION
           WHEN OTHERS THEN
             L_CUSTOMER_CODE := NULL;
@@ -1536,19 +1554,22 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         L_TOTAL_CNT := L_TOTAL_CNT + 1;
 
       -- 4.7 金额一致性闸门（V1.3 部分抵充，fail-closed）：本次抵充金额不得超过
-      --     AP 未付金额；相等为全额抵充、小于为部分抵充（允许）、大于整票拒绝
-      --     （不创建收款、不做虚拟支付），可读告警回写 RIH。
+      --     AP 未付金额（仅计正向待付+非冻结行，与 VP 锁定口径一致）；
+      --     相等为全额抵充、小于为部分抵充（允许）、大于整票拒绝。
+      --     V1.3.3 2026-08-13 AP_REMAINING 过滤口径与 VP 锁定游标对齐（> 0 且 HOLD_FLAG='N'）。
       IF L_ROW_ERR IS NULL AND L_GATE_FAIL_MSG IS NULL THEN
         BEGIN
           SELECT NVL(SUM(APS.AMOUNT_REMAINING), 0)
             INTO L_AP_REMAINING
             FROM AP_PAYMENT_SCHEDULES_ALL APS
            WHERE APS.INVOICE_ID = L_AP_INVOICE_ID
-             AND APS.ORG_ID = L_OU_ID;
+             AND APS.ORG_ID = L_OU_ID
+             AND NVL(APS.AMOUNT_REMAINING, 0) > 0
+             AND NVL(APS.HOLD_FLAG, 'N') = 'N';
 
           IF ROUND(L_THIS_VP_AMOUNT, 2) > ROUND(L_AP_REMAINING, 2) THEN
             L_GATE_FAIL_MSG := '金额一致性闸门失败（超额抵充），整票拒绝：本次计划抵充金额=' ||
-                               L_THIS_VP_AMOUNT || '，AP 未付金额=' ||
+                               L_THIS_VP_AMOUNT || '，AP 未付金额（正向非冻结）=' ||
                                L_AP_REMAINING || '，超额=' ||
                                ROUND(L_THIS_VP_AMOUNT - L_AP_REMAINING, 2) ||
                                '，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM;
@@ -1559,6 +1580,67 @@ END CUX_REIMB_PAY_TO_REC_PKG;
             L_GATE_FAIL_MSG := '金额一致性闸门查询失败：' || SQLERRM || '，INVOICE_NUM=' ||
                                T_DATA(IDX).INVOICE_NUM;
             LOG_MSG(L_GATE_FAIL_MSG);
+        END;
+      END IF;
+
+      -- 4.7.1 V1.3.3 2026-08-13 AP 侧前置校验（在收款创建之前执行，防止 AR/AP 单边挂账）：
+      --   校验 PREPAY 分配、DUE_DATE、AP 银行账户三件套和币种，永久性失败条件提前阻断，
+      --   避免收款已 COMMIT 但虚拟支付永久失败导致无法自愈的单边挂账。
+      IF L_ROW_ERR IS NULL AND L_GATE_FAIL_MSG IS NULL THEN
+        -- a) DUE_DATE 非空（虚拟支付必须，无法确定 AP 期间）
+        IF T_DATA(IDX).SCHEDULE_DUE_DATE IS NULL THEN
+          L_GATE_FAIL_MSG := 'AP 侧前置校验失败：计划付款行 DUE_DATE 为空，无法确定虚拟支付期间，INVOICE_NUM=' ||
+                             T_DATA(IDX).INVOICE_NUM;
+          LOG_MSG(L_GATE_FAIL_MSG);
+        END IF;
+      END IF;
+
+      IF L_ROW_ERR IS NULL AND L_GATE_FAIL_MSG IS NULL THEN
+        -- b) PREPAY 分配检查（永久性失败，不应在收款之后才发现）
+        BEGIN
+          SELECT COUNT(1) INTO L_PRE_PREPAY_CNT
+            FROM AP_INVOICE_DISTRIBUTIONS_ALL AID
+           WHERE AID.INVOICE_ID = L_AP_INVOICE_ID
+             AND AID.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+             AND NVL(AID.REVERSAL_FLAG, 'N') = 'N';
+        EXCEPTION
+          WHEN OTHERS THEN L_PRE_PREPAY_CNT := 0;
+        END;
+        IF NVL(L_PRE_PREPAY_CNT, 0) > 0 THEN
+          L_GATE_FAIL_MSG := 'AP 侧前置校验失败：发票存在预付款应用分配(PREPAY)，禁止创建虚拟支付，INVOICE_NUM=' ||
+                             T_DATA(IDX).INVOICE_NUM || '，PREPAY分配数=' || L_PRE_PREPAY_CNT;
+          LOG_MSG(L_GATE_FAIL_MSG);
+        END IF;
+      END IF;
+
+      IF L_ROW_ERR IS NULL AND L_GATE_FAIL_MSG IS NULL THEN
+        -- c) AP 虚拟银行账户三件套存在性检查（预检，不取具体字段，失败可读报错）
+        BEGIN
+          SELECT CBA.BANK_ACCOUNT_ID INTO L_PRE_BANK_ID
+            FROM CE_BANK_ACCOUNTS CBA,
+                 CE_BANK_ACCT_USES_ALL CBAU,
+                 CE_PAYMENT_DOCUMENTS CPD
+           WHERE CBA.BANK_ACCOUNT_ID = CBAU.BANK_ACCOUNT_ID
+             AND CPD.INTERNAL_BANK_ACCOUNT_ID = CBA.BANK_ACCOUNT_ID
+             AND CBAU.ORG_ID = L_OU_ID
+             AND NVL(CBAU.AP_USE_ENABLE_FLAG, 'N') = 'Y'
+             AND CBA.CURRENCY_CODE = T_DATA(IDX).ENTERED_CURRENCY_CODE
+             AND REPLACE(TRANSLATE(CBA.BANK_ACCOUNT_NAME, 'X-_', 'X'), '帐', '账') =
+                 L_COMPANY_CODE || '虚拟银行应收应付对冲'
+             AND CBA.BANK_ACCOUNT_NAME NOT LIKE '%失效%'
+             AND NVL(CBA.END_DATE, SYSDATE + 1) > SYSDATE
+             AND CPD.INACTIVE_DATE IS NULL
+             AND CPD.PAYMENT_DOC_CATEGORY = 'CHECK PAY'
+             AND ROWNUM = 1;
+        EXCEPTION
+          WHEN NO_DATA_FOUND THEN
+            L_GATE_FAIL_MSG := 'AP 侧前置校验失败：未找到有效虚拟银行账户或付款文档，期望账户=' ||
+                               L_COMPANY_CODE || '虚拟银行-应收应付对冲，币种=' ||
+                               T_DATA(IDX).ENTERED_CURRENCY_CODE ||
+                               '（需 CBA 有效+CBAU AP 启用+付款文档类别 CHECK PAY），INVOICE_NUM=' ||
+                               T_DATA(IDX).INVOICE_NUM;
+            LOG_MSG(L_GATE_FAIL_MSG);
+          WHEN OTHERS THEN NULL; -- 探测异常不阻断，真正执行时再处理
         END;
       END IF;
 
@@ -1597,22 +1679,32 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           MO_GLOBAL.SET_POLICY_CONTEXT('S', L_OU_ID);
 
         IF L_ROW_ERR IS NULL THEN
-          -- 4.9.0a 统计本发票在本收款方法下已创建收款合计（收款号=发票号或发票号-后缀）。
+          -- 4.9.0a 统计本发票在本收款方法下的收款情况：
+          --   L_RECEIVED_AMOUNT：未冲销收款金额合计（用于计算本次应收款金额）
+          --   L_REC_COUNT      ：所有历史收款的最大序号（含已冲销，用于生成不重号的收款号）
+          -- V1.3.3 2026-08-13 拆分两个查询：金额只统计有效收款；序号取含反冲的最大值，
+          --   防止首次收款被反冲后 COUNT=0 导致重跑生成相同收款号冲突。
           BEGIN
-            SELECT NVL(SUM(CR.AMOUNT), 0), COUNT(1)
+            SELECT NVL(SUM(CASE WHEN CR.REVERSAL_DATE IS NULL
+                                 AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                                THEN CR.AMOUNT ELSE 0 END), 0),
+                   -- 取所有历史收款号（含已反冲）的最大后缀序号：
+                   --   发票号本身对应序号 0，发票号-N 对应序号 N
+                   NVL(MAX(
+                     CASE WHEN CR.RECEIPT_NUMBER = T_DATA(IDX).INVOICE_NUM
+                          THEN 0
+                          ELSE TO_NUMBER(REGEXP_SUBSTR(CR.RECEIPT_NUMBER, '[0-9]+$'))
+                     END), -1)
               INTO L_RECEIVED_AMOUNT, L_REC_COUNT
               FROM AR_CASH_RECEIPTS_ALL CR
              WHERE CR.ORG_ID = L_OU_ID
                AND CR.RECEIPT_METHOD_ID = L_RECEIPT_METHODS_ID
-                -- V1.3.2 2026-08-13 只统计未冲销/未作废收款，并排除其它发票号前缀误命中
-                AND CR.REVERSAL_DATE IS NULL
-                AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
-                 AND REGEXP_LIKE(CR.RECEIPT_NUMBER,
-                                 '^' || T_DATA(IDX).INVOICE_NUM || '(-[0-9]+)?$');
+               AND REGEXP_LIKE(CR.RECEIPT_NUMBER,
+                               '^' || T_DATA(IDX).INVOICE_NUM || '(-[0-9]+)?$');
           EXCEPTION
             WHEN OTHERS THEN
               L_RECEIVED_AMOUNT := 0;
-              L_REC_COUNT       := 0;
+              L_REC_COUNT       := -1; -- -1 表示无任何历史收款，首次收款号用发票号
           END;
           L_THIS_REC_AMOUNT := ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT -
                                      L_RECEIVED_AMOUNT, 2);
@@ -1671,10 +1763,11 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           END IF;
 
           -- 4.9.3 V1.3 调用标准 API 创建收款：金额=本次应收金额（计划聚合-已收款）；
-          --       收款号首次为发票号，增量为「发票号-序号」。
+          --       V1.3.3 收款号规则：L_REC_COUNT=-1 表示无任何历史收款（含反冲），
+          --       用发票号本身；否则用「发票号-（最大序号+1）」，避免首次收款被反冲后重号。
           IF L_ROW_ERR IS NULL THEN
             L_RECEIPT_NUMBER := CASE
-                                  WHEN L_REC_COUNT = 0 THEN
+                                  WHEN L_REC_COUNT = -1 THEN
                                    T_DATA(IDX).INVOICE_NUM
                                   ELSE
                                    T_DATA(IDX).INVOICE_NUM || '-' ||

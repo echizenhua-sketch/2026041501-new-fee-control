@@ -1348,7 +1348,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                           HR_OPERATING_UNITS    HOU
                     WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
                       AND HOU.ORGANIZATION_ID = APS.ORG_ID
-                      AND HOU.SHORT_CODE = TO_CHAR(CPS.ORG_ID)
+                      AND TRIM(HOU.SHORT_CODE) = TO_CHAR(CPS.ORG_ID) --V1.2.1 2026-08-13 加 TRIM 防空格导致排除失效
                       AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
                           APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
                           APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
