@@ -348,9 +348,9 @@ DECLARE
 BEGIN
   LOG_LINE('===== DP13 DEDPAY V1.3.2 SEED WAVE2=' || L_WAVE2 || ' =====');
 
-  -- 3. 先清本批接口，再按需清未付款克隆票
-  DEL_OWN_INTERFACE;
+  -- 3. WAVE1 先清本批接口再重建；WAVE2 只补增量 CPS，不清已有种子
   IF L_WAVE2 <> 'Y' THEN
+    DEL_OWN_INTERFACE;
     DEL_UNPAID_CLONE('DP13_S5_OVER');
     DEL_UNPAID_CLONE('DP13_S6_EMPTY');
     DEL_UNPAID_CLONE('DP13_S7_CLOSED');
