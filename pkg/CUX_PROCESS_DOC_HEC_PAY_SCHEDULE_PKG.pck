@@ -1814,6 +1814,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                         L_DEDPAY_VENDOR_NAME := NULL;
                   END;
 
+                  -- 2.2.1 V1.5.1 2026-08-13 噪声值归一：ATTRIBUTE15 的纯零串（'0'，UAT 实测
+                  --       1,460 张 2014-01~2026-04 历史发票带此值）不是有效客户编码，按空处理
+                  --       允许自动写入覆盖；与收款请求包 V1.3.3 的 4.5.0 噪声口径保持一致，
+                  --       否则该类发票在本环节被视为"已有客户编码"跳过，到收款环节又被判为
+                  --       噪声行级跳过，形成必须人工补录才能推进的死角。
+                  IF L_DEDPAY_CUR_CUST IS NOT NULL AND
+                     TRIM(TRANSLATE(L_DEDPAY_CUR_CUST, '0', ' ')) IS NULL THEN
+                     LOG_PAY_SCHEDULE('抵充货款关联：发票 ATTRIBUTE15 为历史噪声值(' ||
+                                      L_DEDPAY_CUR_CUST || ')，按空值处理并允许自动写入，INVOICE_NUM=' ||
+                                      L_INVOICE_NUMBER);
+                     L_DEDPAY_CUR_CUST := NULL;
+                  END IF;
+
                   IF L_DEDPAY_CUR_CUST IS NULL THEN
                      -- 2.3 复用发票生成包供应商名→客户匹配：唯一命中返回编码，多码/无码返回空并附差异原因。
                      CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          => L_DEDPAY_VENDOR_NAME,
@@ -1823,7 +1836,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                      LOG_PAY_SCHEDULE('抵充货款关联客户编码匹配：INVOICE_NUM=' || L_INVOICE_NUMBER ||
                                       '，' || NVL(L_DEDPAY_MATCH_MSG, 'NULL'));
 
-                     -- 2.4 唯一命中才写入；ATTRIBUTE15 IS NULL 条件双重防覆盖（并发/补录值优先）。
+                     -- 2.4 唯一命中才写入；SQL 层再判空防并发覆盖（财务补录值优先）。
+                     --     V1.5.1 2026-08-13 空判断需与 2.2.1 噪声口径一致（含纯零串），
+                     --     否则噪声行在此被 ATTRIBUTE15 IS NULL 挡住、影响行数恒为 0，
+                     --     日志却显示"写入完成"造成假成功。
                      IF L_DEDPAY_CUST_CODE IS NOT NULL THEN
                         UPDATE AP_INVOICES_ALL AIA
                            SET AIA.ATTRIBUTE15       = L_DEDPAY_CUST_CODE,
@@ -1831,7 +1847,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                AIA.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
                                AIA.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
                          WHERE AIA.INVOICE_ID = L_INVOICE_ID
-                           AND AIA.ATTRIBUTE15 IS NULL;
+                           AND (AIA.ATTRIBUTE15 IS NULL OR
+                                TRIM(TRANSLATE(AIA.ATTRIBUTE15, '0', ' ')) IS NULL);
                         LOG_PAY_SCHEDULE('抵充货款关联客户编码写入完成：INVOICE_ID=' || L_INVOICE_ID ||
                                          '，客户编码=' || L_DEDPAY_CUST_CODE ||
                                          '，影响行数=' || SQL%ROWCOUNT);
