@@ -375,12 +375,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                           HR_OPERATING_UNITS    HOU
                     WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
                       AND HOU.ORGANIZATION_ID = APS.ORG_ID
-                      AND HOU.SHORT_CODE = TO_CHAR(CPS.ORG_ID)
+                      AND TRIM(HOU.SHORT_CODE) = TO_CHAR(CPS.ORG_ID) --V1.2.1 2026-08-13 加 TRIM 防空格导致排除失效
                       AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
                           APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
                           APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
                           APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
                           APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
+               -- 以下为外层 WHERE 条件（不属于上面 NOT EXISTS 子查询），预览/汇总口径故意注释
                --AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
                --AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
             AND NOT EXISTS (SELECT 1

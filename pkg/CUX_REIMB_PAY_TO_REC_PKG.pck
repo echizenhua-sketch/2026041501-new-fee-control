@@ -1494,21 +1494,31 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
       -- 4.5 客户编码：读取 AP_INVOICES_ALL.ATTRIBUTE15；为空行级跳过，
       --     财务补录后重跑自动捞取（方案 4.1.2 第 2 条）。
-      --     V1.3.3 2026-08-13 加 ATTRIBUTE10='DEDPAY' 限定，过滤 2014 年起历史噪声值 '0'。
+      --     V1.3.3 2026-08-13 过滤 ATTRIBUTE15 历史噪声值 '0'（该列自 2014 年起
+      --     存在值为 '0' 的 LM/J 系列历史数据，非真实客户编码）。
+      --     注意：不能按 ATTRIBUTE10='DEDPAY' 过滤——路径二「前期发票」的
+      --     ATTRIBUTE10 是 INTERFACE/NULL 而非 DEDPAY，加该条件会误跳过全部路径二行。
       IF L_ROW_ERR IS NULL THEN
         BEGIN
           SELECT AIA.ATTRIBUTE15
             INTO L_CUSTOMER_CODE
             FROM AP_INVOICES_ALL AIA
-           WHERE AIA.INVOICE_ID = L_AP_INVOICE_ID
-             AND AIA.ATTRIBUTE10 = 'DEDPAY';
+           WHERE AIA.INVOICE_ID = L_AP_INVOICE_ID;
         EXCEPTION
           WHEN OTHERS THEN
             L_CUSTOMER_CODE := NULL;
         END;
 
+        -- 4.5.0 噪声值归一：'0' 及纯零串不是有效客户编码，按未补录处理
+        IF L_CUSTOMER_CODE IS NOT NULL AND
+           TRIM(TRANSLATE(L_CUSTOMER_CODE, '0', ' ')) IS NULL THEN
+          LOG_MSG('AP 发票 ATTRIBUTE15 为历史噪声值(' || L_CUSTOMER_CODE ||
+                  ')，按未补录客户编码处理，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM);
+          L_CUSTOMER_CODE := NULL;
+        END IF;
+
         IF L_CUSTOMER_CODE IS NULL THEN
-          L_ROW_ERR := 'AP 发票客户编码(ATTRIBUTE15)为空，行级跳过，请财务补录 AP_INVOICES_ALL.ATTRIBUTE15 后重跑自动捞取，INVOICE_NUM=' ||
+          L_ROW_ERR := 'AP 发票客户编码(ATTRIBUTE15)为空或为历史噪声值，行级跳过，请财务补录 AP_INVOICES_ALL.ATTRIBUTE15 后重跑自动捞取，INVOICE_NUM=' ||
                        T_DATA(IDX).INVOICE_NUM;
           LOG_MSG(L_ROW_ERR);
         ELSE
