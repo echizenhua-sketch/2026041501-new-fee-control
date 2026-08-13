@@ -1,0 +1,140 @@
+REM **************************************************************************
+REM Program Name : 20260813_dedpay_v13_scenario_cleanup_sqlplus.sql
+REM Author       : echizen_hua
+REM Created      : 2026-08-13
+REM Purpose      : 清理 DP13_ 抵充货款手工种子（接口行 + 未付款克隆票）
+REM Usage        : 设置 NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8 后 SQLPlus 执行
+REM Scope        : 仅 UAT。不删除历史 SUCCESS，不作废已生成收款/虚拟支付
+REM                已跑通的绑定票 ATTRIBUTE15 / 收款 / 支票需人工确认后再冲销
+REM **************************************************************************
+
+SET SERVEROUTPUT ON SIZE 1000000
+SET FEEDBACK ON
+SET LINESIZE 300
+SET PAGESIZE 200
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+DECLARE
+  L_ID     NUMBER;
+  L_PAY    NUMBER;
+  L_CHK    NUMBER;
+  L_REC    NUMBER;
+  C_OU     CONSTANT NUMBER := 152;
+  C_COM    CONSTANT NUMBER := 100;
+
+  PROCEDURE LOG_LINE(P_MSG VARCHAR2) IS
+  BEGIN
+    DBMS_OUTPUT.PUT_LINE(P_MSG);
+  END;
+
+  PROCEDURE DEL_UNPAID_CLONE(P_INVOICE_NUM VARCHAR2) IS
+  BEGIN
+    BEGIN
+      SELECT INVOICE_ID
+        INTO L_ID
+        FROM AP_INVOICES_ALL
+       WHERE INVOICE_NUM = P_INVOICE_NUM
+         AND ORG_ID = C_OU
+         AND ROWNUM = 1;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        LOG_LINE('clone not found: ' || P_INVOICE_NUM);
+        RETURN;
+    END;
+
+    SELECT NVL(SUM(AIP.AMOUNT), 0)
+      INTO L_PAY
+      FROM AP_INVOICE_PAYMENTS_ALL AIP
+     WHERE AIP.INVOICE_ID = L_ID;
+
+    SELECT COUNT(1)
+      INTO L_CHK
+      FROM AP_CHECKS_ALL AC
+     WHERE AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+       AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+       AND AC.ATTRIBUTE1 = P_INVOICE_NUM
+       AND AC.ATTRIBUTE2 = TO_CHAR(C_COM);
+
+    SELECT COUNT(1)
+      INTO L_REC
+      FROM AR_CASH_RECEIPTS_ALL CR
+     WHERE CR.ORG_ID = C_OU
+       AND CR.REVERSAL_DATE IS NULL
+       AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+       AND REGEXP_LIKE(CR.RECEIPT_NUMBER, '^' || P_INVOICE_NUM || '(-[0-9]+)?$');
+
+    IF L_PAY = 0 AND L_CHK = 0 AND L_REC = 0 THEN
+      DELETE FROM AP_PAYMENT_SCHEDULES_ALL WHERE INVOICE_ID = L_ID;
+      DELETE FROM AP_INVOICES_ALL WHERE INVOICE_ID = L_ID;
+      LOG_LINE('deleted unpaid clone ' || P_INVOICE_NUM || ' id=' || L_ID);
+    ELSE
+      LOG_LINE('keep clone with docs ' || P_INVOICE_NUM ||
+               ' pay=' || L_PAY || ' chk=' || L_CHK || ' rec=' || L_REC);
+    END IF;
+  END;
+
+  PROCEDURE RESTORE_ATTR15(P_INVOICE_NUM VARCHAR2) IS
+    L_VP NUMBER;
+  BEGIN
+    SELECT NVL(SUM(AIP.AMOUNT), 0)
+      INTO L_VP
+      FROM AP_CHECKS_ALL AC,
+           AP_INVOICE_PAYMENTS_ALL AIP,
+           AP_INVOICES_ALL AIA
+     WHERE AIA.INVOICE_NUM = P_INVOICE_NUM
+       AND AIA.ORG_ID = C_OU
+       AND AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+       AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+       AND AC.ATTRIBUTE1 = P_INVOICE_NUM
+       AND AC.ATTRIBUTE2 = TO_CHAR(C_COM)
+       AND AIP.CHECK_ID = AC.CHECK_ID
+       AND AIP.INVOICE_ID = AIA.INVOICE_ID;
+
+    IF L_VP = 0 THEN
+      UPDATE AP_INVOICES_ALL
+         SET ATTRIBUTE15      = NULL,
+             LAST_UPDATE_DATE = SYSDATE,
+             LAST_UPDATED_BY  = 0
+       WHERE INVOICE_NUM = P_INVOICE_NUM
+         AND ORG_ID = C_OU
+         AND ATTRIBUTE15 IN ('ZP000388', '000015');
+      LOG_LINE('restored ATTRIBUTE15 for unpaid bind invoice ' || P_INVOICE_NUM ||
+               ' rows=' || SQL%ROWCOUNT);
+    ELSE
+      LOG_LINE('keep ATTRIBUTE15 on paid bind invoice ' || P_INVOICE_NUM ||
+               ' vp=' || L_VP);
+    END IF;
+  END;
+
+BEGIN
+  LOG_LINE('===== DP13 DEDPAY CLEANUP START =====');
+
+  -- 1. 只删本批接口行
+  DELETE FROM CUX_PAYMENT_SCHEDULES
+   WHERE SOURCE_ID LIKE 'DP13_%'
+      OR EXPENSE_DOC_NUM LIKE 'DP13_%';
+  LOG_LINE('deleted CPS=' || SQL%ROWCOUNT);
+
+  DELETE FROM CUX_REIMB_INVOICE_H
+   WHERE SOURCE_ID LIKE 'DP13_%'
+      OR INVOICE_NUM LIKE 'DP13_%';
+  LOG_LINE('deleted RIH=' || SQL%ROWCOUNT);
+
+  -- 2. 未产生收款/虚拟支付的克隆票可删
+  DEL_UNPAID_CLONE('DP13_S5_OVER');
+  DEL_UNPAID_CLONE('DP13_S6_EMPTY');
+  DEL_UNPAID_CLONE('DP13_S7_CLOSED');
+  DEL_UNPAID_CLONE('DP13_S8_START');
+
+  -- 3. 绑定票若未虚拟支付，还原 ATTRIBUTE15
+  RESTORE_ATTR15('123456');
+  RESTORE_ATTR15('BG260600035');
+  RESTORE_ATTR15('SG260700027');
+
+  COMMIT;
+  LOG_LINE('===== DP13 DEDPAY CLEANUP DONE =====');
+  LOG_LINE('note: successful receipts/checks are kept as evidence; void them only after review');
+END;
+/
+
+EXIT;
