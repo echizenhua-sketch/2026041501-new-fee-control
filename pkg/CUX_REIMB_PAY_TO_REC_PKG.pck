@@ -20,6 +20,7 @@
  REM 1.2.2    2026-08-12   echizen_hua       fail-closed 可读错误入 FND_MSG_PUB，保证并发请求 ERRBUF 可见原因
  REM 1.2.3    2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
  REM 1.3      2026-08-12   echizen_hua       抵充货款V1.3：支持部分抵充(本次抵充额≤AP未付，超额fail-closed)+增量幂等(扣已打标虚拟支付额)+收款号递增后缀
+ REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
  REM
  REM **************************************************************************/
 
@@ -42,6 +43,7 @@
  *     V1.2.2   2026-08-12   echizen_hua       fail-closed 可读错误入 FND_MSG_PUB，保证并发请求 ERRBUF 可见原因
  *     V1.2.3   2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
  *     V1.3     2026-08-12   echizen_hua       抵充货款V1.3：部分抵充+增量处理+收款号递增后缀
+ *     V1.3.2   2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -71,6 +73,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.2      2026-08-12   echizen_hua       抵充货款V1.2：CPS驱动源+收款方法/客户编码/金额口径切换+AP发票虚拟支付(直插)+行级COMMIT续做
   REM 1.2.3    2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
   REM 1.3      2026-08-12   echizen_hua       抵充货款V1.3：支持部分抵充(本次抵充额≤AP未付，超额fail-closed)+增量幂等(扣已打标虚拟支付额)+收款号递增后缀
+   REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -81,8 +84,9 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   G_LOG_LEVEL CONSTANT NUMBER := FND_LOG.G_CURRENT_RUNTIME_LEVEL;
 
   G_USER_ID    NUMBER := FND_GLOBAL.USER_ID;
-  G_RESP_ID    NUMBER := FND_PROFILE.VALUE('RESP_ID');
-  G_APPL_ID    NUMBER := FND_PROFILE.VALUE('RESP_APPL_ID');
+    -- V1.3.2 2026-08-13 改用会话全局职责，避免 Profile 取值与 APPS_INITIALIZE 不一致
+    G_RESP_ID    NUMBER := FND_GLOBAL.RESP_ID;
+    G_APPL_ID    NUMBER := FND_GLOBAL.RESP_APPL_ID;
   G_REQUEST_ID NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
 
   G_LOGIN_ID   NUMBER := FND_GLOBAL.LOGIN_ID;
@@ -344,7 +348,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
        WHERE CHECK_ID = P_CHECK_ID
          AND TRANSACTION_TYPE = 'PAYMENT CREATED';
     EXCEPTION
-      WHEN OTHERS THEN
+        -- V1.3.2 2026-08-13 仅无事件时新建；其它异常不再吞掉后误插新事件
+        WHEN NO_DATA_FOUND THEN
         SELECT AP.AP_ACCOUNTING_EVENTS_S.NEXTVAL
           INTO L_ACCOUNTING_EVENT_ID
           FROM DUAL;
@@ -376,7 +381,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   ==============================================================================*/
   PROCEDURE UPDATE_DEDPAY_STATUS(P_INVOICE_INTERFACE_ID IN NUMBER,
                                  P_STATUS               IN VARCHAR2,
-                                 P_MSG                  IN VARCHAR2) IS
+                                   P_MSG                  IN VARCHAR2,
+                                   P_ORG_ID               IN NUMBER) IS
   BEGIN
     UPDATE CUX_REIMB_INVOICE_H H
        SET H.DEDPAY_PAY_STATUS = P_STATUS,
@@ -384,11 +390,13 @@ END CUX_REIMB_PAY_TO_REC_PKG;
            H.LAST_UPDATE_DATE  = SYSDATE,
            H.LAST_UPDATED_BY   = G_USER_ID,
            H.LAST_UPDATE_LOGIN = G_LOGIN_ID
-     WHERE H.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID;
+      WHERE H.INVOICE_INTERFACE_ID = P_INVOICE_INTERFACE_ID
+        -- V1.3.2 2026-08-13 按接口行+公司编码双键回写，避免跨账套误更新
+        AND H.ORG_ID = P_ORG_ID;
 
     LOG_MSG('抵充货款虚拟支付状态回写完成，INVOICE_INTERFACE_ID=' ||
             P_INVOICE_INTERFACE_ID || '，STATUS=' || P_STATUS ||
-            '，影响行数=' || SQL%ROWCOUNT);
+              '，ORG_ID=' || P_ORG_ID || '，影响行数=' || SQL%ROWCOUNT);
   END UPDATE_DEDPAY_STATUS;
 
   /*============================================================================
@@ -470,6 +478,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     IF P_DUE_DATE IS NULL THEN
       X_MSG := '计划付款行日期(DUE_DATE)为空，无法确定虚拟支付日期，发票号=' || P_INVOICE_NUM;
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
     L_PAYMENT_DATE := TRUNC(P_DUE_DATE);
@@ -481,6 +490,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     IF L_INIT_STATUS <> 'S' THEN
       X_MSG := '初始化 AP 职责失败，ORG_ID=' || P_ORG_ID || '，错误：' || L_INIT_MSG;
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -490,11 +500,17 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       SELECT MIN(APS.INVOICE_ID)
         INTO L_INVOICE_ID
         FROM CUX_PAYMENT_SCHEDULES CPS,
-             AP_PAYMENT_SCHEDULES_ALL APS
+               AP_PAYMENT_SCHEDULES_ALL APS,
+               AP_INVOICES_ALL AIA
        WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
          AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM
          AND CPS.ORG_ID = TO_NUMBER(P_COMPANY_CODE)
          AND APS.ORG_ID = P_ORG_ID
+           -- V1.3.2 2026-08-13 MIN+LIKE 回链同时约束发票号+OU，避免跨票误取最小 INVOICE_ID
+           AND AIA.INVOICE_ID = APS.INVOICE_ID
+           AND AIA.INVOICE_NUM = P_INVOICE_NUM
+           AND AIA.ORG_ID = P_ORG_ID
+           AND AIA.CANCELLED_DATE IS NULL
          AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
               APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
               APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
@@ -523,6 +539,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           X_MSG := '未找到 AP 发票（回链与发票号定位均失败），发票号=' || P_INVOICE_NUM ||
                    '，OU=' || P_ORG_ID;
           LOG_MSG(X_MSG);
+            ROLLBACK TO DEDPAY_VP_SP;
           RETURN;
       END;
     END IF;
@@ -534,6 +551,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       X_MSG    := '本次抵充金额非正，无需虚拟支付，INVOICE_ID=' || L_INVOICE_ID ||
                   '，P_PAY_AMOUNT=' || NVL(TO_CHAR(P_PAY_AMOUNT), 'NULL');
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -579,6 +597,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       X_MSG := '发票付款计划行正在被其他请求锁定，本次跳过，请稍后重试，发票号=' ||
                P_INVOICE_NUM;
       LOG_MSG(X_MSG);
+        -- V1.3.2 2026-08-13 锁后 fail-closed 回滚保存点，释放 NOWAIT 行锁后再交给调用方 COMMIT
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -586,6 +606,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       X_STATUS := G_DEDPAY_PAY_OK;
       X_MSG    := 'AP 发票已付清，无需虚拟支付，INVOICE_ID=' || L_INVOICE_ID;
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -599,6 +620,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       X_MSG := '付款计划待付余额合计不为正，不能执行抵充货款虚拟支付，发票号=' ||
                P_INVOICE_NUM || '，合计=' || L_TOTAL_REMAINING;
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -609,6 +631,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                P_PAY_AMOUNT || '，AP 未付余额=' || L_TOTAL_REMAINING ||
                '，发票号=' || P_INVOICE_NUM;
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
     L_PAY_AMOUNT := ROUND(NVL(P_PAY_AMOUNT, 0), 2);
@@ -653,6 +676,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                L_INVOICE_CURRENCY || '，收款币种=' || P_CURRENCY_CODE ||
                '，发票号=' || P_INVOICE_NUM;
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -668,6 +692,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       X_MSG := '发票存在预付款应用分配，禁止创建抵充货款虚拟支付，发票号=' ||
                P_INVOICE_NUM || '，PREPAY分配数=' || L_PREPAY_CNT;
       LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -715,12 +740,14 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                  '，ORG_ID=' || P_ORG_ID ||
                  '（需 CBA 有效+CBAU AP 启用+付款文档类别 CHECK PAY）';
         LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
         RETURN;
       WHEN TOO_MANY_ROWS THEN
         X_MSG := '虚拟银行账户或付款文档存在多条，无法确定唯一账户，期望账户=' || P_COMPANY_CODE ||
                  '虚拟银行-应收应付对冲，币种=' || L_INVOICE_CURRENCY ||
                  '，ORG_ID=' || P_ORG_ID;
         LOG_MSG(X_MSG);
+        ROLLBACK TO DEDPAY_VP_SP;
         RETURN;
     END;
 
@@ -744,6 +771,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                  TO_CHAR(L_PAYMENT_DATE, 'YYYY-MM-DD') ||
                  '，SET_OF_BOOKS_ID=' || L_SET_OF_BOOKS_ID;
         LOG_MSG(X_MSG);
+              ROLLBACK TO DEDPAY_VP_SP;
         RETURN;
     END;
 
@@ -1147,14 +1175,21 @@ END CUX_REIMB_PAY_TO_REC_PKG;
              PS.SCHEDULE_PAY_AMOUNT,
              PS.SCHEDULE_DUE_DATE,
              -- V1.3 本发票已完成抵充金额：打标非作废虚拟支付合计（增量判定）
-             NVL((SELECT SUM(AC.AMOUNT)
+             -- V1.3.2 2026-08-13 改按付款行金额汇总并按发票号过滤，避免一张支票核多张发票时金额翻倍
+             NVL((SELECT SUM(AIP.AMOUNT)
                     FROM AP_CHECKS_ALL AC,
                          AP_INVOICE_PAYMENTS_ALL AIP
                    WHERE AC.ATTRIBUTE_CATEGORY = G_DEDPAY_PAY_MARK
                      AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
                      AND AC.ATTRIBUTE1 = RIH.INVOICE_NUM
                      AND AC.ATTRIBUTE2 = TO_CHAR(RIH.ORG_ID)
-                     AND AIP.CHECK_ID = AC.CHECK_ID), 0) PAID_VP_AMOUNT,
+                    AND AIP.CHECK_ID = AC.CHECK_ID
+                    AND EXISTS
+                  (SELECT 1
+                           FROM AP_INVOICES_ALL AIA
+                          WHERE AIA.INVOICE_ID = AIP.INVOICE_ID
+                            AND AIA.INVOICE_NUM = RIH.INVOICE_NUM
+                            AND AIA.CANCELLED_DATE IS NULL)), 0) PAID_VP_AMOUNT,
              -- V1.2.3 RIH 同发票号+OU 重复行防重：仅 RN=1（最小接口行）参与处理
              ROW_NUMBER() OVER (PARTITION BY RIH.INVOICE_NUM, RIH.ORG_ID
                                 ORDER BY RIH.INVOICE_INTERFACE_ID) RN
@@ -1175,14 +1210,21 @@ END CUX_REIMB_PAY_TO_REC_PKG;
          AND (NVL(RIH.ATTRIBUTE13, '#') <> 'S'
               OR RIH.DEDPAY_PAY_STATUS IS NOT NULL)
          AND PS.SCHEDULE_PAY_AMOUNT >
-             NVL((SELECT SUM(AC.AMOUNT)
+             -- V1.3.2 2026-08-13 重跑过滤与游标已抵充额同一口径：付款行金额+本发票过滤
+             NVL((SELECT SUM(AIP.AMOUNT)
                     FROM AP_CHECKS_ALL AC,
                          AP_INVOICE_PAYMENTS_ALL AIP
                    WHERE AC.ATTRIBUTE_CATEGORY = G_DEDPAY_PAY_MARK
                      AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
                      AND AC.ATTRIBUTE1 = RIH.INVOICE_NUM
                      AND AC.ATTRIBUTE2 = TO_CHAR(RIH.ORG_ID)
-                     AND AIP.CHECK_ID = AC.CHECK_ID), 0);
+                    AND AIP.CHECK_ID = AC.CHECK_ID
+                    AND EXISTS
+                  (SELECT 1
+                           FROM AP_INVOICES_ALL AIA
+                          WHERE AIA.INVOICE_ID = AIP.INVOICE_ID
+                            AND AIA.INVOICE_NUM = RIH.INVOICE_NUM
+                            AND AIA.CANCELLED_DATE IS NULL)), 0);
 
     TYPE TBL_DATA IS TABLE OF CUR_DATA%ROWTYPE INDEX BY PLS_INTEGER;
 
@@ -1305,7 +1347,6 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
       SAVEPOINT DEDPAY_ROW_SP;
 
-      L_TOTAL_CNT     := L_TOTAL_CNT + 1;
       L_ROW_ERR       := NULL;
       L_GATE_FAIL_MSG := NULL;
       L_REC_OK        := FALSE;
@@ -1391,11 +1432,17 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           SELECT MIN(APS.INVOICE_ID)
             INTO L_AP_INVOICE_ID
             FROM CUX_PAYMENT_SCHEDULES CPS,
-                 AP_PAYMENT_SCHEDULES_ALL APS
+                  AP_PAYMENT_SCHEDULES_ALL APS,
+                  AP_INVOICES_ALL AIA
            WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
              AND CPS.EXPENSE_DOC_NUM = T_DATA(IDX).INVOICE_NUM
              AND CPS.ORG_ID = T_DATA(IDX).ORG_ID
              AND APS.ORG_ID = L_OU_ID
+              -- V1.3.2 2026-08-13 MIN+LIKE 回链同时约束发票号+OU，避免跨票误取最小 INVOICE_ID
+              AND AIA.INVOICE_ID = APS.INVOICE_ID
+              AND AIA.INVOICE_NUM = T_DATA(IDX).INVOICE_NUM
+              AND AIA.ORG_ID = L_OU_ID
+              AND AIA.CANCELLED_DATE IS NULL
              AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
                  APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
                  APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
@@ -1485,6 +1532,9 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                 '，本次抵充金额=' || L_THIS_VP_AMOUNT);
       END IF;
 
+        -- 4.6.1 V1.3.2 2026-08-13 无待处理抵充金额的跳过行不计处理总数
+        L_TOTAL_CNT := L_TOTAL_CNT + 1;
+
       -- 4.7 金额一致性闸门（V1.3 部分抵充，fail-closed）：本次抵充金额不得超过
       --     AP 未付金额；相等为全额抵充、小于为部分抵充（允许）、大于整票拒绝
       --     （不创建收款、不做虚拟支付），可读告警回写 RIH。
@@ -1518,7 +1568,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         ROLLBACK TO DEDPAY_ROW_SP;
         UPDATE_DEDPAY_STATUS(P_INVOICE_INTERFACE_ID => T_DATA(IDX).INVOICE_INTERFACE_ID,
                              P_STATUS               => G_DEDPAY_PAY_ERR,
-                             P_MSG                  => L_GATE_FAIL_MSG);
+                              P_MSG                  => L_GATE_FAIL_MSG,
+                              P_ORG_ID               => T_DATA(IDX).ORG_ID);
         COMMIT;
         L_ERR_CNT := L_ERR_CNT + 1;
       ELSIF L_ROW_ERR IS NOT NULL THEN
@@ -1537,6 +1588,14 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       ELSE
         -- 4.9 创建收款（V1.3）：本次收款金额 = 计划聚合 - 本发票已收款合计；
         --     首次抵充收款号为发票号，增量抵充用「发票号-序号」后缀防重号混淆。
+          -- 4.9.0 V1.3.2 2026-08-13 进入收款阶段前先恢复并发原职责+本行 OU，
+          --       避免上一行虚拟支付切走 AP 职责后，本行漏恢复或仅在 THIS_REC>0 时恢复。
+          FND_GLOBAL.APPS_INITIALIZE(USER_ID      => G_USER_ID,
+                                     RESP_ID      => G_RESP_ID,
+                                     RESP_APPL_ID => G_APPL_ID);
+          MO_GLOBAL.INIT('M');
+          MO_GLOBAL.SET_POLICY_CONTEXT('S', L_OU_ID);
+
         IF L_ROW_ERR IS NULL THEN
           -- 4.9.0a 统计本发票在本收款方法下已创建收款合计（收款号=发票号或发票号-后缀）。
           BEGIN
@@ -1545,8 +1604,11 @@ END CUX_REIMB_PAY_TO_REC_PKG;
               FROM AR_CASH_RECEIPTS_ALL CR
              WHERE CR.ORG_ID = L_OU_ID
                AND CR.RECEIPT_METHOD_ID = L_RECEIPT_METHODS_ID
-               AND (CR.RECEIPT_NUMBER = T_DATA(IDX).INVOICE_NUM OR
-                    CR.RECEIPT_NUMBER LIKE T_DATA(IDX).INVOICE_NUM || '-%');
+                -- V1.3.2 2026-08-13 只统计未冲销/未作废收款，并排除其它发票号前缀误命中
+                AND CR.REVERSAL_DATE IS NULL
+                AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                 AND REGEXP_LIKE(CR.RECEIPT_NUMBER,
+                                 '^' || T_DATA(IDX).INVOICE_NUM || '(-[0-9]+)?$');
           EXCEPTION
             WHEN OTHERS THEN
               L_RECEIVED_AMOUNT := 0;
@@ -1557,14 +1619,6 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         END IF;
 
         IF L_ROW_ERR IS NULL AND L_THIS_REC_AMOUNT > 0 THEN
-          -- 4.9.0 V1.2.3 恢复原并发职责与本行 OU 的 MO 上下文：上一行虚拟支付会把会话
-          --       切到其他公司 AP 职责+单 OU，跨公司时不恢复将导致 AR API 在错误上下文创建收款。
-          FND_GLOBAL.APPS_INITIALIZE(USER_ID      => G_USER_ID,
-                                     RESP_ID      => G_RESP_ID,
-                                     RESP_APPL_ID => G_APPL_ID);
-          MO_GLOBAL.INIT('M');
-          MO_GLOBAL.SET_POLICY_CONTEXT('S', L_OU_ID);
-
           -- 4.9.1 获取收款银行账户的 ID（方法+币种）
           BEGIN
             SELECT ARMA.REMIT_BANK_ACCT_USE_ID
@@ -1693,6 +1747,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         ELSE
           -- 4.9.5 V1.3 本发票收款金额已收足（重跑续做或本次无新增应收金额），
           --       跳过收款创建，直接进入虚拟支付。
+          --       V1.3.2 2026-08-13 收款与虚拟支付允许半成功：收款已收足仍继续虚拟支付，
+          --       不强制本次收款金额等于本次虚拟支付金额（方案 4.9 第 2 条）。
           L_REC_OK := TRUE;
           LOG_MSG('收款金额已收足，跳过收款创建，INVOICE_NUM=' ||
                   T_DATA(IDX).INVOICE_NUM || '，计划聚合=' ||
@@ -1714,7 +1770,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
           UPDATE_DEDPAY_STATUS(P_INVOICE_INTERFACE_ID => T_DATA(IDX).INVOICE_INTERFACE_ID,
                                P_STATUS               => L_VP_STATUS,
-                               P_MSG                  => L_VP_MSG);
+                                P_MSG                  => L_VP_MSG,
+                                P_ORG_ID               => T_DATA(IDX).ORG_ID);
           COMMIT;
 
           IF L_VP_STATUS = G_DEDPAY_PAY_OK THEN
@@ -1722,6 +1779,15 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           ELSE
             -- 收款成功但虚拟支付失败/待补，重跑续做
             L_WARN_CNT := L_WARN_CNT + 1;
+          END IF;
+
+          -- 4.10.1 V1.3.2 2026-08-13 虚拟支付后恢复并发原职责，避免下一行收款仍落在 AP 上下文
+          FND_GLOBAL.APPS_INITIALIZE(USER_ID      => G_USER_ID,
+                                     RESP_ID      => G_RESP_ID,
+                                     RESP_APPL_ID => G_APPL_ID);
+          MO_GLOBAL.INIT('M');
+          IF L_OU_ID IS NOT NULL THEN
+            MO_GLOBAL.SET_POLICY_CONTEXT('S', L_OU_ID);
           END IF;
         END IF;
       END IF;
@@ -1826,7 +1892,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     L_STMT_NUM NUMBER := 0;
   BEGIN
     -- Standard start of API savepoint
-    SAVEPOINT MATCH_REVENUECOGS_PVT;
+    -- V1.3.2 2026-08-13 清理遗留保存点名称；不启用 CHECK_PROGRAM_RUNNING 全局互斥
+    SAVEPOINT DEDPAY_MAIN_SP;
 
     L_STMT_NUM := 0;
 
