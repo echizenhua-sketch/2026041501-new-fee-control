@@ -23,8 +23,8 @@
    --p_invoice_num：发票编号，为空时则批量导入，不为空时则选择导入
    --p_imp_erp_by:导入人员，为空时则批量导入
    --p_source :来源
-   PROCEDURE MAIN_P(RETCODE       OUT VARCHAR2,
-                    ERRBUF        OUT VARCHAR2,
+   PROCEDURE MAIN_P(ERRBUF        OUT VARCHAR2,
+                    RETCODE       OUT VARCHAR2,
                     P_EMS_GL_NUM  IN VARCHAR2,
                     P_ORG_ID      IN NUMBER,
                     P_IMP_ERP_BY  IN VARCHAR2,
@@ -113,6 +113,8 @@
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-26   vinsion           Creation
+     V1.1      2026-08-14   codex             MAIN_P 参数顺序修正为 ERRBUF/RETCODE 标准位序;
+                                             业务校验失败默认返回 RETCODE=1(警告)并打印错误日志
    ===============================================================*/
    PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT VARCHAR2,
                                      ERRBUF                  OUT VARCHAR2,
@@ -135,8 +137,8 @@ END CUX_EMS_GL_IMPORT;
    --主程序
    --p_invoice_id
    --p_invoice_num：发票编号，为空时则批量导入，不为空时则选择导入
-   PROCEDURE MAIN_P(RETCODE       OUT VARCHAR2,
-                    ERRBUF        OUT VARCHAR2,
+   PROCEDURE MAIN_P(ERRBUF        OUT VARCHAR2,
+                    RETCODE       OUT VARCHAR2,
                     P_EMS_GL_NUM  IN VARCHAR2,
                     P_ORG_ID      IN NUMBER,
                     P_IMP_ERP_BY  IN VARCHAR2,
@@ -2346,6 +2348,8 @@ END CUX_EMS_GL_IMPORT;
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-26   vinsion           Creation
+     V1.1      2026-08-14   codex             MAIN_P 参数顺序修正为 ERRBUF/RETCODE 标准位序;
+                                             业务校验失败默认返回 RETCODE=1(警告)并打印错误日志
    ===============================================================*/
    PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT VARCHAR2,
                                      ERRBUF                  OUT VARCHAR2,
@@ -2411,7 +2415,9 @@ END CUX_EMS_GL_IMPORT;
       CHECK_ERROR            EXCEPTION;
    BEGIN
       RETCODE := '0';
-      V_RETURN_CODE := '2';
+      -- 2026-08-14 codex: 业务校验/数据处理失败默认返回 1=警告，让并发请求显示警告而非正常完成；
+      -- 系统级异常(WHEN OTHERS)仍返回 2=错误
+      V_RETURN_CODE := '1';
       LOG('开始执行HEC总账日记账导入');
 
       -- 0.1 并发参数 P_ORG_ID 为组织 ID，接口表 OU_CODE 存公司短代码，先统一转换后再过滤
@@ -2762,7 +2768,8 @@ END CUX_EMS_GL_IMPORT;
       WHEN CHECK_ERROR THEN
          V_CROWCOUNT := 0;
          ROLLBACK;
-         RETCODE := NVL(V_RETURN_CODE, '2');
+         -- 2026-08-14 codex: 返回警告状态并把具体业务错误写入并发请求错误缓冲
+         RETCODE := NVL(V_RETURN_CODE, '1');
          ERRBUF  := V_INT_MES;
          LOG(ERRBUF);
 
