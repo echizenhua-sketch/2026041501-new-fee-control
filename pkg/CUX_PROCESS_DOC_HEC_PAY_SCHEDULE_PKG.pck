@@ -19,6 +19,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.3     2026-08-03  echizen_hua      主入口公司编码 ALL 视为显式全公司范围，不再触发空参全量护栏。
    *     V1.4     2026-08-03  echizen_hua      CREATE 非冻结合并 ATTRIBUTE2 超长改为按 SOURCE_ID 边界截断，截断明细记日志。
    *     V1.5     2026-08-12  echizen_hua      抵充货款路径二：UPDATE 流程关联前期发票时按供应商名自动匹配写客户编码（仅空值、唯一命中才写）。
+   *     V1.5.1   2026-08-13  echizen_hua      噪声值 '0' 归一与收款请求包 V1.3.3 口径对齐。
+   *     V1.5.2   2026-08-13  echizen_hua      客户编码写入改为自治事务 WRITE_DEDPAY_CUSTOMER_CODE，解耦外层回滚。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -76,6 +78,11 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
                                        P_RELEASE_MSG  IN VARCHAR2,
                                        P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
+   /* V1.5.2 抵充货款路径二：自治事务写 AP 发票客户编码（ATTRIBUTE15），
+      仅空值/噪声值 '0' 可写，已有真实客户编码不覆盖；写入立即提交，不受外层回滚影响。 */
+   PROCEDURE WRITE_DEDPAY_CUSTOMER_CODE(P_INVOICE_ID   IN NUMBER,
+                                        P_INVOICE_NUM  IN VARCHAR2,
+                                        P_CUST_CODE    IN VARCHAR2);
 
 END CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG;
 /
@@ -113,6 +120,40 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       WHEN OTHERS THEN
          NULL;
    END LOG_PAY_SCHEDULE;
+
+   /*============================================================================
+   Procedure :  WRITE_DEDPAY_CUSTOMER_CODE
+   Purpose   :  自治事务：将供应商名称匹配到的客户编码写入 AP_INVOICES_ALL.ATTRIBUTE15。
+                使用 PRAGMA AUTONOMOUS_TRANSACTION 确保写入立即提交，不受外层
+                付款计划处理事务回滚影响（参照包内 FREEZE/RELEASE 同款模式）。
+   V1.5.2    2026-08-13 echizen_hua  新增，解耦写入与付款计划处理事务
+   ==============================================================================*/
+   PROCEDURE WRITE_DEDPAY_CUSTOMER_CODE(P_INVOICE_ID   IN NUMBER,
+                                        P_INVOICE_NUM  IN VARCHAR2,
+                                        P_CUST_CODE    IN VARCHAR2) IS
+      PRAGMA AUTONOMOUS_TRANSACTION;
+      L_ROWS NUMBER;
+   BEGIN
+      UPDATE AP_INVOICES_ALL AIA
+         SET AIA.ATTRIBUTE15       = P_CUST_CODE,
+             AIA.LAST_UPDATE_DATE  = SYSDATE,
+             AIA.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+             AIA.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+       WHERE AIA.INVOICE_ID = P_INVOICE_ID
+         AND (AIA.ATTRIBUTE15 IS NULL OR
+              TRIM(TRANSLATE(AIA.ATTRIBUTE15, '0', ' ')) IS NULL);
+      L_ROWS := SQL%ROWCOUNT;
+      COMMIT;
+      LOG_PAY_SCHEDULE('抵充货款关联客户编码写入完成（自治事务）：INVOICE_ID=' || P_INVOICE_ID ||
+                       '，INVOICE_NUM=' || P_INVOICE_NUM ||
+                       '，客户编码=' || P_CUST_CODE ||
+                       '，影响行数=' || L_ROWS);
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+         LOG_PAY_SCHEDULE('抵充货款关联客户编码自治事务写入异常（已回滚本自治事务，不影响主流程）：' ||
+                          'INVOICE_NUM=' || P_INVOICE_NUM || '，错误：' || SQLERRM);
+   END WRITE_DEDPAY_CUSTOMER_CODE;
    FUNCTION GET_PAY_SCHED_LOCK_REQUEST_ID RETURN NUMBER IS
       L_REQUEST_ID           NUMBER;
       L_LIVE_CONC_REQUEST_ID NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
@@ -1836,22 +1877,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                      LOG_PAY_SCHEDULE('抵充货款关联客户编码匹配：INVOICE_NUM=' || L_INVOICE_NUMBER ||
                                       '，' || NVL(L_DEDPAY_MATCH_MSG, 'NULL'));
 
-                     -- 2.4 唯一命中才写入；SQL 层再判空防并发覆盖（财务补录值优先）。
-                     --     V1.5.1 2026-08-13 空判断需与 2.2.1 噪声口径一致（含纯零串），
-                     --     否则噪声行在此被 ATTRIBUTE15 IS NULL 挡住、影响行数恒为 0，
-                     --     日志却显示"写入完成"造成假成功。
+                     -- 2.4 唯一命中才写入；V1.5.2 2026-08-13 改用自治事务过程，
+                     --     写入成功后立即提交，不受外层付款计划处理事务回滚影响。
+                     --     (V1.5.1 的噪声口径已由自治事务过程内部复用)
                      IF L_DEDPAY_CUST_CODE IS NOT NULL THEN
-                        UPDATE AP_INVOICES_ALL AIA
-                           SET AIA.ATTRIBUTE15       = L_DEDPAY_CUST_CODE,
-                               AIA.LAST_UPDATE_DATE  = SYSDATE,
-                               AIA.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
-                               AIA.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
-                         WHERE AIA.INVOICE_ID = L_INVOICE_ID
-                           AND (AIA.ATTRIBUTE15 IS NULL OR
-                                TRIM(TRANSLATE(AIA.ATTRIBUTE15, '0', ' ')) IS NULL);
-                        LOG_PAY_SCHEDULE('抵充货款关联客户编码写入完成：INVOICE_ID=' || L_INVOICE_ID ||
-                                         '，客户编码=' || L_DEDPAY_CUST_CODE ||
-                                         '，影响行数=' || SQL%ROWCOUNT);
+                        WRITE_DEDPAY_CUSTOMER_CODE(P_INVOICE_ID  => L_INVOICE_ID,
+                                                   P_INVOICE_NUM => L_INVOICE_NUMBER,
+                                                   P_CUST_CODE   => L_DEDPAY_CUST_CODE);
                      END IF;
                   ELSE
                      -- 2.5 已有客户编码：记录后跳过，保留财务补录值。
