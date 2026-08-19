@@ -11,12 +11,20 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                     CUX_BAL_JE_LINES_CACHE 缓存表，供输出接口 GET_BAL_JE_LINES
                     命中直接返回，避免每次 19s 实时重算。
                     游标与 JSON 拼装逻辑与 CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES
-                    保持一致（红线：禁止改变业务逻辑）。
-     Update History
-     Version    Date         Name             Description
-     --------  ----------   ---------------   --------------------
-     V1.0      2026-08-10    echizen_hua      Creation
-   ===============================================================*/
+                      保持一致（红线：禁止改变业务逻辑）。
+                     V1.1 新增明细表 CUX_BAL_JE_LINES_DTL 落库：刷新时将报文字段
+                     按列同事务写入明细表，供后续数据核对。
+                     V1.2 留空展开：公司编码为空时刷新 ALL 全量缓存，并按取数
+                     结果中出现的公司集合逐公司各刷一条缓存（仅 REQUEST 模式展开）。
+                     V1.3 科目范围过滤：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目。
+       Update History
+       Version    Date         Name             Description
+       --------  ----------   ---------------   --------------------
+       V1.0      2026-08-10    echizen_hua      Creation
+      V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 落库（同事务，供核对）
+      V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
+      V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
+     ===============================================================*/
 
    /*===============================================================
      Program Name:   REFRESH_CACHE
@@ -25,18 +33,25 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
      Purpose     :   重算并刷新指定期间+公司的余额分录缓存
      Parameters  :
                in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
-               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选，为空则不限公司）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选；为空=ALL全量+逐公司展开刷新）
                in     P_MODE           -- 来源：REQUEST=并发请求 / ONLINE=在线回源
      Return      :   无
      Description :   原子替换：旧行标 O -> 重算 -> 删旧行释放唯一键 -> 插入新 C 行 -> COMMIT。
                     重算异常 ROLLBACK，旧 C 行自动恢复，输出永不缺数据。
-                    并发保护：30 分钟内已有 RUNNING 刷新则跳过，建议并发程序单实例运行。
-     Update History
-     Version    Date         Name             Description
-     --------  ----------   ---------------   --------------------
-     V1.0      2026-08-10    echizen_hua      Creation
-   ===============================================================*/
-   PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
+                      并发保护：30 分钟内已有 RUNNING 刷新则跳过，建议并发程序单实例运行。
+                     V1.1 刷新同时把报文明细按列写入 CUX_BAL_JE_LINES_DTL（同事务），供数据核对。
+                     V1.2 留空展开：公司为空刷新 ALL 全量缓存后，按取数公司集合
+                     逐公司各刷一条缓存（仅 REQUEST 模式，逐公司错误隔离）。
+                     V1.3 科目范围过滤：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目。
+       Update History
+       Version    Date         Name             Description
+       --------  ----------   ---------------   --------------------
+       V1.0      2026-08-10    echizen_hua      Creation
+      V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 同事务落库
+      V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
+      V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
+     ===============================================================*/
+    PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
                            P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
                            P_MODE         IN VARCHAR2 DEFAULT 'REQUEST');
 
@@ -49,7 +64,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                out    P_ERRBUF         -- 标准并发程序错误缓冲
                out    P_RETCODE        -- 标准并发程序返回码 0=成功 2=失败
                in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
-               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选，为空=ALL全量+逐公司展开刷新）
                in     P_MODE           -- 来源：REQUEST=并发请求
      Return      :   无
      Description :   EBS FNDLIBR 调用 PL/SQL 并发程序时固定传 ERRBUF/RETCODE
@@ -58,6 +73,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-08-10    echizen_hua      Creation
+     V1.2      2026-08-11    echizen_hua      公司编码为空语义：ALL全量+逐公司展开刷新
    ===============================================================*/
    PROCEDURE REFRESH_CACHE_CP(P_ERRBUF        OUT VARCHAR2,
                               P_RETCODE       OUT VARCHAR2,
@@ -270,17 +286,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
      Purpose     :   重算并刷新指定期间+公司的余额分录缓存
      Parameters  :
                in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
-               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选，为空则不限公司）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选；为空=ALL全量+逐公司展开刷新）
                in     P_MODE           -- 来源：REQUEST=并发请求 / ONLINE=在线回源
      Return      :   无
-     Description :   原子替换旧缓存，重算失败自动回滚保留旧数据。
-     Update History
-     Version    Date         Name             Description
-     --------  ----------   ---------------   --------------------
-     V1.0      2026-08-10    echizen_hua      Creation
-   ===============================================================*/
-   PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
-                           P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+       Description :   原子替换旧缓存，重算失败自动回滚保留旧数据。
+                     V1.1 同步写入明细表 CUX_BAL_JE_LINES_DTL（与缓存行同事务，供数据核对）。
+                     V1.2 留空展开：公司为空刷新 ALL 全量缓存并逐公司展开刷新（仅 REQUEST 模式）。
+       Update History
+       Version    Date         Name             Description
+       --------  ----------   ---------------   --------------------
+       V1.0      2026-08-10    echizen_hua      Creation
+      V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 同事务落库
+      V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
+     ===============================================================*/
+    PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
+                             P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
                            P_MODE         IN VARCHAR2 DEFAULT 'REQUEST') IS
 
       -- 局部变量
@@ -295,9 +315,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       L_RETURN_DATA      CLOB;
       L_CACHE_ID         NUMBER;
       L_VERSION_NUMBER   NUMBER := 1;
-      L_ERR_MSG          VARCHAR2(4000);
+       L_ERR_MSG          VARCHAR2(4000);
 
-      -- 游标：与主包 CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES 完全一致（红线：禁止改业务逻辑）
+      -- 明细表集合：取数时逐行缓存，分批写入 CUX_BAL_JE_LINES_DTL（数据核对用）
+      TYPE T_DTL_TAB IS TABLE OF CUX_BAL_JE_LINES_DTL%ROWTYPE INDEX BY PLS_INTEGER;
+      L_DTL_TAB          T_DTL_TAB;
+      L_DTL_NO           PLS_INTEGER := 0;
+
+      -- V1.2 留空展开：有效公司过滤（空或字面ALL均视为不限公司，见步骤4.1）
+      L_COMPANY_FILTER   VARCHAR2(100);
+
+      -- V1.2 留空展开：公司集合收集（INDEX BY 公司编码自动去重），ALL完成后逐公司刷新
+      TYPE T_COMPANY_SET IS TABLE OF PLS_INTEGER INDEX BY VARCHAR2(25);
+      L_COMPANY_SET      T_COMPANY_SET;
+      L_COMPANY_ITER     VARCHAR2(25);
+      L_COMPANY_IDX      PLS_INTEGER := 0;
+      L_COMPANY_TOTAL    PLS_INTEGER := 0;
+      L_COMPANY_FAIL     PLS_INTEGER := 0;
+
+       -- 游标：与主包 CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES 完全一致（红线：禁止改业务逻辑）
       CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME  VARCHAR2,
                               I_COMPANY_CODE VARCHAR2) IS
          SELECT GCC.CONCATENATED_SEGMENTS,
@@ -382,8 +418,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
             AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE)
             -- V1.3 仅返回已过账日记账行（STATUS = 'P'）
             AND L.STATUS = 'P'
-            -- V1.5 科目范围过滤：仅取 DETAIL_BUDGETING_ALLOWED=Y 的科目
-            AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
+            -- V1.3 科目范围过滤修复：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目
+            AND SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES, 1, 1) = 'Y'
             -- V1.6 排除费控系统(HEC)创建的AP发票凭证
             AND (L.ENTITY_CODE IS NULL
                  OR L.ENTITY_CODE <> 'AP_INVOICES'
@@ -422,6 +458,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 4 缓存键统一：公司编码为空 -> 'ALL'（唯一索引中 NULL 不参与唯一约束，用 ALL 表示不限公司）
       L_COMPANY_KEY := NVL(TRIM(P_COMPANY_CODE), 'ALL');
 
+      -- 4.1 V1.2 有效公司过滤：入参为空或字面'ALL'（ONLINE未命中自动提交传缓存键）均视为不限公司
+      L_COMPANY_FILTER := NULLIF(TRIM(NVL(P_COMPANY_CODE, 'ALL')), 'ALL');
+
       -- 5 并发保护：30 分钟内已有真实刷新进行中（旧行已标 O）则跳过；
       --   P 占位行(在线未命中预约)是当前请求自己的任务，不参与互斥
       SELECT COUNT(*)
@@ -448,17 +487,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
        WHERE PERIOD_NAME = P_PERIOD_NAME
          AND COMPANY_CODE = L_COMPANY_KEY;
 
-      -- 8 记录重算开始时间
-      L_START_TIME := DBMS_UTILITY.GET_TIME;
+       -- 8 记录重算开始时间
+       L_START_TIME := DBMS_UTILITY.GET_TIME;
 
-      -- 9 创建返回数据临时 CLOB
+      -- 8.1 预生成缓存ID（原步骤28前移：明细表分批落库时需引用 CACHE_ID）
+      SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_CACHE_ID FROM DUAL;
+
+      -- 8.2 删除同键旧明细行（与缓存行同事务，失败 ROLLBACK 自动恢复；明细表无唯一键可先删）
+      DELETE FROM CUX_BAL_JE_LINES_DTL
+       WHERE PERIOD_NAME = P_PERIOD_NAME
+         AND COMPANY_CODE = L_COMPANY_KEY;
+
+       -- 9 创建返回数据临时 CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_DATA, TRUE);
 
       -- 10 写入 JSON 数组开始标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_DATA, 1, '[');
 
-      -- 11 按期间+公司编码打开游标（入参用原始公司编码，NULL=不限公司；'ALL' 仅作缓存键）
-      OPEN CUR_BAL_JE_LINES(P_PERIOD_NAME, TRIM(P_COMPANY_CODE));
+      -- 11 按期间+有效公司过滤打开游标（L_COMPANY_FILTER：NULL=不限公司，已在步骤4.1归一化）
+      OPEN CUR_BAL_JE_LINES(P_PERIOD_NAME, L_COMPANY_FILTER);
 
       -- 12 循环处理业务数据
       LOOP
@@ -581,10 +628,70 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
             -- 20 设置 JSON 输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || L_LINE_JSON;
 
-            -- 21 累计处理记录数量
-            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+             -- 21 累计处理记录数量
+             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
-            -- 22 写入 JSON 缓冲内容
+            -- 21.1 当前记录写入明细集合（与 JSON 报文字段逐列一致，落 CUX_BAL_JE_LINES_DTL 供核对）
+            L_DTL_NO := L_DTL_NO + 1;
+            L_DTL_TAB(L_DTL_NO).CACHE_ID                   := L_CACHE_ID;
+            L_DTL_TAB(L_DTL_NO).PERIOD_NAME                := P_PERIOD_NAME;
+            L_DTL_TAB(L_DTL_NO).COMPANY_CODE               := L_COMPANY_KEY;
+            L_DTL_TAB(L_DTL_NO).DTL_LINE_NO                := L_DTL_NO;
+            L_DTL_TAB(L_DTL_NO).CONCATENATED_SEGMENTS      := L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS;
+            L_DTL_TAB(L_DTL_NO).CONCATENATED_SEGMENTS_DESC := L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC;
+            L_DTL_TAB(L_DTL_NO).OU                         := L_BAL_JE_LINES_TAB(I).SEGMENT1;
+            L_DTL_TAB(L_DTL_NO).ACCOUNT_SEGMENT            := L_BAL_JE_LINES_TAB(I).SEGMENT3;
+            L_DTL_TAB(L_DTL_NO).CREATED_BY_NAME            := L_BAL_JE_LINES_TAB(I).CREATED_BY_NAME;
+            L_DTL_TAB(L_DTL_NO).DEFAULT_EFFECTIVE_DATE     := L_BAL_JE_LINES_TAB(I).DEFAULT_EFFECTIVE_DATE;
+            L_DTL_TAB(L_DTL_NO).BATCH_NAME                 := L_BAL_JE_LINES_TAB(I).BATCH_NAME;
+            L_DTL_TAB(L_DTL_NO).HEADER_NAME                := L_BAL_JE_LINES_TAB(I).HEADER_NAME;
+            L_DTL_TAB(L_DTL_NO).HEADER_DESC                := L_BAL_JE_LINES_TAB(I).HEADER_DESC;
+            L_DTL_TAB(L_DTL_NO).USER_JE_SOURCE_NAME        := L_BAL_JE_LINES_TAB(I).USER_JE_SOURCE_NAME;
+            L_DTL_TAB(L_DTL_NO).STATUS_DESC                := L_BAL_JE_LINES_TAB(I).STATUS_DESC;
+            L_DTL_TAB(L_DTL_NO).STATUS                     := L_BAL_JE_LINES_TAB(I).STATUS;
+            L_DTL_TAB(L_DTL_NO).JE_LINE_NUM                := L_BAL_JE_LINES_TAB(I).JE_LINE_NUM;
+            L_DTL_TAB(L_DTL_NO).CURRENCY_CODE              := L_BAL_JE_LINES_TAB(I).CURRENCY_CODE;
+            L_DTL_TAB(L_DTL_NO).VOUCHER_NUMBER             := L_BAL_JE_LINES_TAB(I).VOUCHER_NUMBER;
+            L_DTL_TAB(L_DTL_NO).USER_JE_CATEGORY_NAME      := L_BAL_JE_LINES_TAB(I).USER_JE_CATEGORY_NAME;
+            L_DTL_TAB(L_DTL_NO).LINE_DESC                  := L_BAL_JE_LINES_TAB(I).LINE_DESC;
+            L_DTL_TAB(L_DTL_NO).ENTERED_DR                 := L_BAL_JE_LINES_TAB(I).ENTERED_DR;
+            L_DTL_TAB(L_DTL_NO).ENTERED_CR                 := L_BAL_JE_LINES_TAB(I).ENTERED_CR;
+            L_DTL_TAB(L_DTL_NO).ACCOUNTED_DR               := L_BAL_JE_LINES_TAB(I).ACCOUNTED_DR;
+            L_DTL_TAB(L_DTL_NO).ACCOUNTED_CR               := L_BAL_JE_LINES_TAB(I).ACCOUNTED_CR;
+            L_DTL_TAB(L_DTL_NO).JE_HEADER_ID               := L_BAL_JE_LINES_TAB(I).JE_HEADER_ID;
+            L_DTL_TAB(L_DTL_NO).JE_BATCH_ID                := L_BAL_JE_LINES_TAB(I).JE_BATCH_ID;
+            L_DTL_TAB(L_DTL_NO).AE_HEADER_ID               := L_BAL_JE_LINES_TAB(I).AE_HEADER_ID;
+            L_DTL_TAB(L_DTL_NO).CODE_COMBINATION_ID        := L_BAL_JE_LINES_TAB(I).CODE_COMBINATION_ID;
+            L_DTL_TAB(L_DTL_NO).CHART_OF_ACCOUNTS_ID       := L_BAL_JE_LINES_TAB(I).CHART_OF_ACCOUNTS_ID;
+            L_DTL_TAB(L_DTL_NO).PERIOD_START_DATE          := L_BAL_JE_LINES_TAB(I).PERIOD_START_DATE;
+            L_DTL_TAB(L_DTL_NO).PERIOD_YEAR                := L_BAL_JE_LINES_TAB(I).PERIOD_YEAR;
+            L_DTL_TAB(L_DTL_NO).PERIOD_NUM                 := L_BAL_JE_LINES_TAB(I).PERIOD_NUM;
+            L_DTL_TAB(L_DTL_NO).LEDGER_ID                  := L_BAL_JE_LINES_TAB(I).LEDGER_ID;
+            L_DTL_TAB(L_DTL_NO).SUBLEGER_FLAG              := L_BAL_JE_LINES_TAB(I).SUBLEGER_FLAG;
+            L_DTL_TAB(L_DTL_NO).JE_SOURCE                  := L_BAL_JE_LINES_TAB(I).JE_SOURCE;
+            L_DTL_TAB(L_DTL_NO).JE_CATEGORY                := L_BAL_JE_LINES_TAB(I).JE_CATEGORY;
+            L_DTL_TAB(L_DTL_NO).SOURCE_ID                  := L_BAL_JE_LINES_TAB(I).SOURCE_ID;
+            L_DTL_TAB(L_DTL_NO).ENTITY_CODE                := L_BAL_JE_LINES_TAB(I).ENTITY_CODE;
+            L_DTL_TAB(L_DTL_NO).DFF_ATTRIBUTE4             := L_BAL_JE_LINES_TAB(I).ATTRIBUTE4;
+            L_DTL_TAB(L_DTL_NO).DFF_CONTEXT                := L_BAL_JE_LINES_TAB(I).CONTEXT;
+            L_DTL_TAB(L_DTL_NO).DFF_ATTRIBUTE11            := L_BAL_JE_LINES_TAB(I).ATTRIBUTE11;
+            L_DTL_TAB(L_DTL_NO).DFF_ATTRIBUTE12            := L_BAL_JE_LINES_TAB(I).ATTRIBUTE12;
+            L_DTL_TAB(L_DTL_NO).XLAT_XX_NUMBER             := L_BAL_JE_LINES_TAB(I).XLAT_XX_NUMBER;
+            L_DTL_TAB(L_DTL_NO).XLAT_ACCOUNT_NUMBER        := L_BAL_JE_LINES_TAB(I).XLAT_ACCOUNT_NUMBER;
+            L_DTL_TAB(L_DTL_NO).XLAT_PARTY_NAME            := L_BAL_JE_LINES_TAB(I).XLAT_PARTY_NAME;
+            L_DTL_TAB(L_DTL_NO).XLAT_CREATED_BY_NAME       := L_BAL_JE_LINES_TAB(I).XLAT_CREATED_BY_NAME;
+            L_DTL_TAB(L_DTL_NO).XLAT_TXN_DESC              := L_BAL_JE_LINES_TAB(I).XLAT_TXN_DESC;
+            L_DTL_TAB(L_DTL_NO).CREATION_DATE              := SYSDATE;
+            L_DTL_TAB(L_DTL_NO).CREATED_BY                 := FND_GLOBAL.USER_ID;
+            L_DTL_TAB(L_DTL_NO).LAST_UPDATED_BY            := FND_GLOBAL.USER_ID;
+            L_DTL_TAB(L_DTL_NO).LAST_UPDATE_DATE           := SYSDATE;
+
+            -- 21.2 V1.2 留空展开公司集合收集：不限公司且公司段非空时登记（INDEX BY 自动去重）
+            IF L_COMPANY_FILTER IS NULL AND
+               TRIM(L_BAL_JE_LINES_TAB(I).SEGMENT1) IS NOT NULL THEN
+               L_COMPANY_SET(TRIM(L_BAL_JE_LINES_TAB(I).SEGMENT1)) := 1;
+            END IF;
+             -- 22 写入 JSON 缓冲内容
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_DATA, P_BUFFER => L_JSON_BUFFER);
 
             -- 23 按间隔输出处理进度
@@ -594,10 +701,42 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 已处理 ' ||
                                          L_TOTAL_COUNT || ' 条分录明细记录');
             END IF;
-         END LOOP;
-      END LOOP;
+           END LOOP;
 
-      -- 25 关闭业务数据游标
+          -- 24.1 当前批明细批量写入 CUX_BAL_JE_LINES_DTL（与缓存行同事务，数据核对用）
+          FORALL I IN INDICES OF L_DTL_TAB
+             INSERT INTO CUX_BAL_JE_LINES_DTL
+                (CACHE_ID, PERIOD_NAME, COMPANY_CODE, DTL_LINE_NO,
+                 CONCATENATED_SEGMENTS, CONCATENATED_SEGMENTS_DESC, OU, ACCOUNT_SEGMENT,
+                 CREATED_BY_NAME, DEFAULT_EFFECTIVE_DATE, BATCH_NAME, HEADER_NAME, HEADER_DESC,
+                 USER_JE_SOURCE_NAME, STATUS_DESC, STATUS, JE_LINE_NUM, CURRENCY_CODE,
+                 VOUCHER_NUMBER, USER_JE_CATEGORY_NAME, LINE_DESC,
+                 ENTERED_DR, ENTERED_CR, ACCOUNTED_DR, ACCOUNTED_CR,
+                 JE_HEADER_ID, JE_BATCH_ID, AE_HEADER_ID, CODE_COMBINATION_ID, CHART_OF_ACCOUNTS_ID,
+                 PERIOD_START_DATE, PERIOD_YEAR, PERIOD_NUM, LEDGER_ID, SUBLEGER_FLAG,
+                 JE_SOURCE, JE_CATEGORY, SOURCE_ID, ENTITY_CODE,
+                 DFF_ATTRIBUTE4, DFF_CONTEXT, DFF_ATTRIBUTE11, DFF_ATTRIBUTE12,
+                 XLAT_XX_NUMBER, XLAT_ACCOUNT_NUMBER, XLAT_PARTY_NAME, XLAT_CREATED_BY_NAME, XLAT_TXN_DESC,
+                 CREATION_DATE, CREATED_BY, LAST_UPDATED_BY, LAST_UPDATE_DATE)
+             VALUES
+                (L_DTL_TAB(I).CACHE_ID, L_DTL_TAB(I).PERIOD_NAME, L_DTL_TAB(I).COMPANY_CODE, L_DTL_TAB(I).DTL_LINE_NO,
+                 L_DTL_TAB(I).CONCATENATED_SEGMENTS, L_DTL_TAB(I).CONCATENATED_SEGMENTS_DESC, L_DTL_TAB(I).OU, L_DTL_TAB(I).ACCOUNT_SEGMENT,
+                 L_DTL_TAB(I).CREATED_BY_NAME, L_DTL_TAB(I).DEFAULT_EFFECTIVE_DATE, L_DTL_TAB(I).BATCH_NAME, L_DTL_TAB(I).HEADER_NAME, L_DTL_TAB(I).HEADER_DESC,
+                 L_DTL_TAB(I).USER_JE_SOURCE_NAME, L_DTL_TAB(I).STATUS_DESC, L_DTL_TAB(I).STATUS, L_DTL_TAB(I).JE_LINE_NUM, L_DTL_TAB(I).CURRENCY_CODE,
+                 L_DTL_TAB(I).VOUCHER_NUMBER, L_DTL_TAB(I).USER_JE_CATEGORY_NAME, L_DTL_TAB(I).LINE_DESC,
+                 L_DTL_TAB(I).ENTERED_DR, L_DTL_TAB(I).ENTERED_CR, L_DTL_TAB(I).ACCOUNTED_DR, L_DTL_TAB(I).ACCOUNTED_CR,
+                 L_DTL_TAB(I).JE_HEADER_ID, L_DTL_TAB(I).JE_BATCH_ID, L_DTL_TAB(I).AE_HEADER_ID, L_DTL_TAB(I).CODE_COMBINATION_ID, L_DTL_TAB(I).CHART_OF_ACCOUNTS_ID,
+                 L_DTL_TAB(I).PERIOD_START_DATE, L_DTL_TAB(I).PERIOD_YEAR, L_DTL_TAB(I).PERIOD_NUM, L_DTL_TAB(I).LEDGER_ID, L_DTL_TAB(I).SUBLEGER_FLAG,
+                 L_DTL_TAB(I).JE_SOURCE, L_DTL_TAB(I).JE_CATEGORY, L_DTL_TAB(I).SOURCE_ID, L_DTL_TAB(I).ENTITY_CODE,
+                 L_DTL_TAB(I).DFF_ATTRIBUTE4, L_DTL_TAB(I).DFF_CONTEXT, L_DTL_TAB(I).DFF_ATTRIBUTE11, L_DTL_TAB(I).DFF_ATTRIBUTE12,
+                 L_DTL_TAB(I).XLAT_XX_NUMBER, L_DTL_TAB(I).XLAT_ACCOUNT_NUMBER, L_DTL_TAB(I).XLAT_PARTY_NAME, L_DTL_TAB(I).XLAT_CREATED_BY_NAME, L_DTL_TAB(I).XLAT_TXN_DESC,
+                 L_DTL_TAB(I).CREATION_DATE, L_DTL_TAB(I).CREATED_BY, L_DTL_TAB(I).LAST_UPDATED_BY, L_DTL_TAB(I).LAST_UPDATE_DATE);
+
+          -- 24.2 清空当前批明细集合（行号计数器 L_DTL_NO 保留全局递增）
+          L_DTL_TAB.DELETE;
+        END LOOP;
+
+        -- 25 关闭业务数据游标
       CLOSE CUR_BAL_JE_LINES;
 
       -- 26 写入 JSON 数组结束标记
@@ -606,8 +745,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 27 计算重算耗时（秒）
       L_ELAPSED_SEC := ROUND((DBMS_UTILITY.GET_TIME - L_START_TIME) / 100, 2);
 
-      -- 28 生成新缓存ID
-      SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_CACHE_ID FROM DUAL;
+      -- 28 CACHE_ID 已在步骤 8.1 预生成（明细表分批落库需引用），此处不再取序列
 
       -- 29 版本号递增：取该键最大版本+1
       SELECT NVL(MAX(VERSION_NUMBER), 0) + 1
@@ -668,12 +806,57 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       COMMIT;
 
       -- 34 记录处理节点日志
-      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 刷新完成, 期间=' ||
+       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 刷新完成, 期间=' ||
+                                 P_PERIOD_NAME || ', 公司编码=' || L_COMPANY_KEY ||
+                                 ', 条数=' || L_TOTAL_COUNT || ', 耗时=' ||
+                                 L_ELAPSED_SEC || '秒');
+      -- 34.1 记录明细表落库结果日志（明细行数与报文条数一致）
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 明细表已写入, 期间=' ||
                                 P_PERIOD_NAME || ', 公司编码=' || L_COMPANY_KEY ||
-                                ', 条数=' || L_TOTAL_COUNT || ', 耗时=' ||
-                                L_ELAPSED_SEC || '秒');
+                                ', 明细行数=' || L_TOTAL_COUNT);
 
-   -- 34 进入异常处理流程
+      -- 34.2 V1.2 留空展开：ALL 全量缓存刷新完成后，逐公司各刷一条缓存
+      --   仅 REQUEST 模式展开；ONLINE 未命中自动提交只补当前键，避免拖长接口链路
+      IF L_COMPANY_FILTER IS NULL AND P_MODE = 'REQUEST' THEN
+         L_COMPANY_TOTAL := L_COMPANY_SET.COUNT;
+
+         -- 34.2.1 记录展开开始日志（公司集合来自步骤21.2取数收集）
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 留空展开开始, 期间=' ||
+                                   P_PERIOD_NAME || ', 公司数=' || L_COMPANY_TOTAL);
+
+         L_COMPANY_ITER := L_COMPANY_SET.FIRST;
+         WHILE L_COMPANY_ITER IS NOT NULL
+         LOOP
+            L_COMPANY_IDX := L_COMPANY_IDX + 1;
+
+            -- 34.2.2 逐公司刷新错误隔离：单公司失败仅回滚该公司变更，不影响 ALL 与其他公司
+            BEGIN
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 留空展开刷新 (' ||
+                                         L_COMPANY_IDX || '/' || L_COMPANY_TOTAL ||
+                                         '), 公司=' || L_COMPANY_ITER);
+               REFRESH_CACHE(P_PERIOD_NAME  => P_PERIOD_NAME,
+                             P_COMPANY_CODE => L_COMPANY_ITER,
+                             P_MODE         => P_MODE);
+            EXCEPTION
+               WHEN OTHERS THEN
+                  -- 34.2.3 单公司刷新失败：记录失败数与错误，继续下一公司
+                  L_COMPANY_FAIL := L_COMPANY_FAIL + 1;
+                  CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 留空展开刷新失败, 公司=' ||
+                                            L_COMPANY_ITER || ', 错误=' ||
+                                            REPLACE_LINE_FEED(SUBSTR(SQLERRM, 1, 2000)));
+            END;
+
+            -- 34.2.4 移至下一公司
+            L_COMPANY_ITER := L_COMPANY_SET.NEXT(L_COMPANY_ITER);
+         END LOOP;
+
+         -- 34.2.5 记录展开完成汇总日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE 留空展开完成, 期间=' ||
+                                   P_PERIOD_NAME || ', 公司数=' || L_COMPANY_TOTAL ||
+                                   ', 失败公司数=' || L_COMPANY_FAIL);
+      END IF;
+
+    -- 34 进入异常处理流程
    EXCEPTION
       WHEN OTHERS THEN
 
@@ -716,12 +899,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
      Parameters  :
                in     P_KEEP_DAYS      -- 保留天数，默认7天
      Return      :   无
-     Description :   删除 STATUS='O' 残留行及超期未更新的缓存行。
-     Update History
-     Version    Date         Name             Description
-     --------  ----------   ---------------   --------------------
-     V1.0      2026-08-10    echizen_hua      Creation
-   ===============================================================*/
+      Description :   删除 STATUS='O' 残留行及超期未更新的缓存行。
+                     V1.1 同步清理对应明细表 CUX_BAL_JE_LINES_DTL 行（生命周期与缓存一致）。
+      Update History
+      Version    Date         Name             Description
+      --------  ----------   ---------------   --------------------
+      V1.0      2026-08-10    echizen_hua      Creation
+      V1.1      2026-08-11    echizen_hua      清理缓存时同步清理明细表
+    ===============================================================*/
    PROCEDURE PURGE_EXPIRED_CACHE(P_KEEP_DAYS IN NUMBER DEFAULT 7) IS
 
       -- 局部变量：删除行数
@@ -731,6 +916,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
    BEGIN
       -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.PURGE_EXPIRED_CACHE 开始清理, 保留天数=' || P_KEEP_DAYS);
+
+      -- 2.1 先删待清理缓存行对应的明细行（必须先于缓存行删除，否则 CACHE_ID 关联丢失）
+      DELETE FROM CUX_BAL_JE_LINES_DTL
+       WHERE CACHE_ID IN (SELECT CACHE_ID
+                            FROM CUX_BAL_JE_LINES_CACHE
+                           WHERE STATUS = 'O'
+                              OR LAST_UPDATE_DATE < SYSDATE - NVL(P_KEEP_DAYS, 7));
 
       -- 3 删除 O 状态残留行与超期行
       DELETE FROM CUX_BAL_JE_LINES_CACHE
@@ -770,7 +962,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                out    P_ERRBUF         -- 标准并发程序错误缓冲
                out    P_RETCODE        -- 标准并发程序返回码 0=成功 2=失败
                in     P_PERIOD_NAME    -- 会计期间（必填，精确匹配）
-               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选）
+               in     P_COMPANY_CODE   -- 公司编码（科目段1，可选，为空=ALL全量+逐公司展开刷新）
                in     P_MODE           -- 来源：REQUEST=并发请求
      Return      :   无
      Description :   补齐 FNDLIBR 要求的 ERRBUF/RETCODE 签名后转调 REFRESH_CACHE；
@@ -779,6 +971,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-08-10    echizen_hua      Creation
+     V1.2      2026-08-11    echizen_hua      公司编码为空语义：ALL全量+逐公司展开刷新
    ===============================================================*/
    PROCEDURE REFRESH_CACHE_CP(P_ERRBUF        OUT VARCHAR2,
                               P_RETCODE       OUT VARCHAR2,
@@ -790,7 +983,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 1 记录并发入口开始日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.REFRESH_CACHE_CP 开始, 期间=' ||
                                 P_PERIOD_NAME || ', 公司=' ||
-                                NVL(P_COMPANY_CODE, '空'));
+                                NVL(P_COMPANY_CODE, '空(ALL+逐公司展开)'));
 
       -- 2 转调实际刷新逻辑（原子替换旧行、重算、写缓存、更新刷新状态）
       REFRESH_CACHE(P_PERIOD_NAME  => P_PERIOD_NAME,

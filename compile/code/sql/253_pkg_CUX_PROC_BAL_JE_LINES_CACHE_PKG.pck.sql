@@ -16,12 +16,14 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                      按列同事务写入明细表，供后续数据核对。
                      V1.2 留空展开：公司编码为空时刷新 ALL 全量缓存，并按取数
                      结果中出现的公司集合逐公司各刷一条缓存（仅 REQUEST 模式展开）。
+                     V1.3 科目范围过滤：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目。
        Update History
        Version    Date         Name             Description
        --------  ----------   ---------------   --------------------
        V1.0      2026-08-10    echizen_hua      Creation
       V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 落库（同事务，供核对）
       V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
+      V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
      ===============================================================*/
 
    /*===============================================================
@@ -40,12 +42,14 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                      V1.1 刷新同时把报文明细按列写入 CUX_BAL_JE_LINES_DTL（同事务），供数据核对。
                      V1.2 留空展开：公司为空刷新 ALL 全量缓存后，按取数公司集合
                      逐公司各刷一条缓存（仅 REQUEST 模式，逐公司错误隔离）。
+                     V1.3 科目范围过滤：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目。
        Update History
        Version    Date         Name             Description
        --------  ----------   ---------------   --------------------
        V1.0      2026-08-10    echizen_hua      Creation
       V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 同事务落库
       V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
+      V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
      ===============================================================*/
     PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
                            P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
@@ -414,8 +418,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
             AND (I_COMPANY_CODE IS NULL OR GCC.SEGMENT1 = I_COMPANY_CODE)
             -- V1.3 仅返回已过账日记账行（STATUS = 'P'）
             AND L.STATUS = 'P'
-            -- V1.5 科目范围过滤：仅取 DETAIL_BUDGETING_ALLOWED=Y 的科目
-            AND GCC.DETAIL_BUDGETING_ALLOWED = 'Y'
+            -- V1.3 科目范围过滤修复：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目
+            AND SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES, 1, 1) = 'Y'
             -- V1.6 排除费控系统(HEC)创建的AP发票凭证
             AND (L.ENTITY_CODE IS NULL
                  OR L.ENTITY_CODE <> 'AP_INVOICES'
