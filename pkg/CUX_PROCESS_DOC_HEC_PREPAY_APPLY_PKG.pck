@@ -377,6 +377,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                     AND AI2.INVOICE_ID = P_INVOICE_ID
                   GROUP BY AID2.INVOICE_ID
                  HAVING ABS(SUM(AID.AMOUNT)) <> MAX(AI2.INVOICE_AMOUNT)) T;
+
+         -- 2026-08-19 抵充货款额度扣减：已做抵充货款虚拟支付的预付发票，
+         --   其额度已被抵充占用，对外可核销余额按 0 返回，避免额度被重复使用。
+         DECLARE
+            L_DEDPAY_VP_AMT NUMBER := 0;
+         BEGIN
+            SELECT NVL(SUM(AIP.AMOUNT), 0)
+              INTO L_DEDPAY_VP_AMT
+              FROM AP.AP_INVOICE_PAYMENTS_ALL AIP,
+                   AP.AP_CHECKS_ALL           AC
+             WHERE AIP.INVOICE_ID = P_INVOICE_ID
+               AND AC.CHECK_ID = AIP.CHECK_ID
+               AND AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+               AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED';
+
+            IF L_DEDPAY_VP_AMT > 0 THEN
+               P_REMAIN := GREATEST(NVL(P_REMAIN, 0) - L_DEDPAY_VP_AMT, 0);
+            END IF;
+         END;
       -- P_TYPE=STA 时计算标准发票可核销余额：分配金额减已付款金额。
       ELSIF P_TYPE = 'STA' THEN
          SELECT NVL(SUM(NVL(T.AMOUNT, 0)), 0)
@@ -590,6 +609,42 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                   V_RETCODE    := G_STATUS_ERROR;
                   V_ERROR_CODE := '1004';
                   V_ERROR_MSG  := '该供应商,该币种对应的预付款发票不存在ERP系统,或者未付款,或者未验证.';
+                  RAISE ERROR1_EXP;
+            END;
+
+            -- 2.1 2026-08-19 抵充货款互斥闸门：已做抵充货款虚拟支付的预付发票禁止再核销。
+            --     虚拟支付会使 INVOICE_AMOUNT = AMOUNT_PAID 成立，从而"解锁"上面的核销前置校验，
+            --     若不拦截会造成同一笔预付额度既抵充货款又核销应付发票（重复使用）。
+            --     判据用虚拟支付打标而非付款/核销状态，正常真实付款的预付发票不受影响。
+            DECLARE
+               L_DEDPAY_VP_CNT NUMBER := 0;
+            BEGIN
+               SELECT COUNT(1)
+                 INTO L_DEDPAY_VP_CNT
+                 FROM AP_INVOICE_PAYMENTS_ALL AIP,
+                      AP_CHECKS_ALL           AC
+                WHERE AIP.INVOICE_ID = V_PREPAY_INVOICE_ID
+                  AND AC.CHECK_ID = AIP.CHECK_ID
+                  AND AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+                  AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED';
+
+               IF L_DEDPAY_VP_CNT > 0 THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '1005';
+                  V_ERROR_MSG  := '该预付款发票已做抵充货款虚拟支付(' || L_DEDPAY_VP_CNT ||
+                                  '笔),额度已被抵充占用,不允许再核销,预付发票号=' ||
+                                  V_PREPAY_INVOICE_NUM;
+                  RAISE ERROR1_EXP;
+               END IF;
+            EXCEPTION
+               WHEN ERROR1_EXP THEN
+                  RAISE;
+               -- 查询异常按 fail-closed 处理，宁可拒绝核销也不放过重复使用风险。
+               WHEN OTHERS THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '1005';
+                  V_ERROR_MSG  := '抵充货款互斥校验失败:' || SQLERRM ||
+                                  ',预付发票号=' || V_PREPAY_INVOICE_NUM;
                   RAISE ERROR1_EXP;
             END;
 

@@ -301,6 +301,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
       V_VENDOR_CODE           VARCHAR2(30);
       V_VENDOR_NAME           VARCHAR2(240);
       V_VENDOR_SITE_CODE      VARCHAR2(15);
+      -- 2026-08-19 抵充货款(DEDPAY)预付发票：按供应商名称匹配的客户编码，写 ATTRIBUTE15
+      L_DEDPAY_CUSTOMER_CODE  VARCHAR2(30);
+      L_DEDPAY_MATCH_MSG      VARCHAR2(1000);
       V_VENDOR_TERMS_ID       NUMBER;
       V_PAYMENT_METHOD_CODE   VARCHAR2(30);
       V_BATCH_ERROR_FLAG      VARCHAR2(50);
@@ -1007,6 +1010,22 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                                                           V_LINE_NUMBER);
          END LOOP;
 
+         -- 2026-08-19 抵充货款(DEDPAY)预付发票：按供应商名称匹配客户编码写 ATTRIBUTE15，
+         --   与应付抵充同口径，供后续生成收款单与虚拟支付使用；
+         --   非 DEDPAY 单据保持原逻辑（ATTRIBUTE15 取 CRH.ATTRIBUTE14），行为不变。
+         --   匹配为非阻断步骤：多码/无码时返回空，由财务复核补录，不影响发票生成。
+         IF NVL(R_PREPAY_H.ATTRIBUTE10, '#') = 'DEDPAY' THEN
+            CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          => V_VENDOR_NAME,
+                                                                          P_INVOICE_INTERFACE_ID => R_PREPAY_H.CHECK_REQUEST_ID,
+                                                                          X_CUSTOMER_CODE        => L_DEDPAY_CUSTOMER_CODE,
+                                                                          X_MATCH_MSG            => L_DEDPAY_MATCH_MSG);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG          => '预付抵充货款客户编码匹配：' ||
+                                                                   NVL(L_DEDPAY_MATCH_MSG, 'NULL'),
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+         ELSE
+            L_DEDPAY_CUSTOMER_CODE := NULL;
+         END IF;
+
          -- 写入 AP_INVOICES_INTERFACE 头记录。
          -- GROUP_ID 使用本次接口发票 ID，后续调用 AP_IMPORT_INVOICES_PKG 时只拉取当前单据。
          BEGIN
@@ -1109,7 +1128,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                 R_PREPAY_H.ATTRIBUTE12,
                 L_HEADER_BUSINESS_CASH,
                 L_HEADER_CASH_NUMBER,
-                R_PREPAY_H.ATTRIBUTE14);
+                -- 2026-08-19 DEDPAY 单据写匹配到的客户编码，其余保持原口径
+                NVL(L_DEDPAY_CUSTOMER_CODE, R_PREPAY_H.ATTRIBUTE14));
          -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
          EXCEPTION
             WHEN OTHERS THEN

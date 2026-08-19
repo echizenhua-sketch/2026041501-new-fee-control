@@ -52,6 +52,28 @@
                  P_COM    IN VARCHAR2,
                  P_PERIOD IN VARCHAR2);
 
+  /* ===============================================================
+  *    PROGRAM NAME:   PROCESS_PREPAY_REQUEST
+  *    AUTHOR      :   echizen_hua
+  *    DATE        :   2026-08-18
+  *    PURPOSE     :   预付款申请抵充货款(DEDPAY)生成收款单与虚拟支付（V1.4 新增）。
+  *                    与应付路径（PROCESS_REQUEST）并列的独立处理过程：
+  *                    驱动源同为 CUX_PAYMENT_SCHEDULES.ATTRIBUTE2='DEDPAY'，
+  *                    但经 CUX_CHECKS_REQUEST_H 中转关联 AP 预付发票
+  *                    （CPS.EXPENSE_DOC_NUM=CRH.CHECK_REQUEST_NUMBER ->
+  *                      CRH.EMS_CHECK_NUM=AIA.INVOICE_NUM, PREPAYMENT）。
+  *                    应付路径代码不受影响（两路以内连接 RIH / CRH 天然隔离）。
+  *    PARAMETER   :
+                       OUT     ERRBUF              错误信息
+  *                    OUT     RETCODE             返回标识（0正常，1警告，2错误）
+                       IN      P_COM               公司编码（账套，可空=全部）
+                       IN      P_PERIOD            期间 YYYY-MM（可空=全部）
+  ===============================================================*/
+  PROCEDURE PROCESS_PREPAY_REQUEST(ERRBUF   OUT VARCHAR2,
+                                   RETCODE  OUT VARCHAR2,
+                                   P_COM    IN VARCHAR2,
+                                   P_PERIOD IN VARCHAR2);
+
 END CUX_REIMB_PAY_TO_REC_PKG;
 /
 
@@ -76,6 +98,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.3      2026-08-12   echizen_hua       抵充货款V1.3：支持部分抵充(本次抵充额≤AP未付，超额fail-closed)+增量幂等(扣已打标虚拟支付额)+收款号递增后缀
    REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
    REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
+  REM 1.4      2026-08-18   echizen_hua       预付抵充扩展：新增 PROCESS_PREPAY_REQUEST 独立过程(CPS驱动+CRH中转+只允许全额抵充+按DEDPAY打标判互斥)；PAY_DEDPAY_VIRTUAL_PAYMENT 增加可选参数 P_SCHEDULE_DOC_NUM(默认NULL,应付路径行为不变)；应付主流程代码零改动
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -413,6 +436,11 @@ END CUX_REIMB_PAY_TO_REC_PKG;
        in   P_CURRENCY_CODE        -- 收款币种，必须与 AP 发票币种一致
        in   P_DUE_DATE             -- 计划付款行日期（多计划行时调用方已取最早到期日）
        in   P_INVOICE_INTERFACE_ID -- 接口头 ID，写 AP_CHECKS_ALL.ATTRIBUTE3 追溯
+       in   P_SCHEDULE_DOC_NUM     -- V1.4 计划付款行单号（CPS.EXPENSE_DOC_NUM）。
+                                   -- 应付路径该值等于发票号，默认 NULL 即沿用 P_INVOICE_NUM，
+                                   -- 行为与 V1.3.3 完全一致；预付路径 CPS 存的是
+                                   -- CHECK_REQUEST_NUMBER 而非 AP 发票号（EMS_CHECK_NUM），
+                                   -- 必须由调用方显式传入以正确回链付款计划行。
        out  X_STATUS               -- SUCCESS/ERROR
        out  X_MSG                  -- 处理信息
   ==============================================================================*/
@@ -424,7 +452,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                                        P_INVOICE_INTERFACE_ID IN NUMBER,
                                        P_PAY_AMOUNT           IN NUMBER,
                                        X_STATUS               OUT NOCOPY VARCHAR2,
-                                       X_MSG                  OUT NOCOPY VARCHAR2) IS
+                                       X_MSG                  OUT NOCOPY VARCHAR2,
+                                       P_SCHEDULE_DOC_NUM     IN VARCHAR2 DEFAULT NULL) IS
+    -- V1.4 计划付款行单号：默认回落到发票号，保持应付路径原行为不变
+    L_SCHED_DOC_NUM VARCHAR2(240) := NVL(P_SCHEDULE_DOC_NUM, P_INVOICE_NUM);
     L_PAYMENT_DATE        DATE;
     L_INIT_STATUS         VARCHAR2(1);
     L_INIT_MSG            VARCHAR2(4000);
@@ -505,7 +536,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                AP_PAYMENT_SCHEDULES_ALL APS,
                AP_INVOICES_ALL AIA
        WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
-         AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM
+           -- V1.4 计划行单号与 AP 发票号解耦：应付两者相同，预付前者为 CHECK_REQUEST_NUMBER
+         AND CPS.EXPENSE_DOC_NUM = L_SCHED_DOC_NUM
          AND CPS.ORG_ID = TO_NUMBER(P_COMPANY_CODE)
          AND APS.ORG_ID = P_ORG_ID
            -- V1.3.2 2026-08-13 MIN+LIKE 回链同时约束发票号+OU，避免跨票误取最小 INVOICE_ID
@@ -576,7 +608,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                   WHEN EXISTS (SELECT 1
                                  FROM CUX_PAYMENT_SCHEDULES CPS
                                 WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
-                                  AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM
+                                  AND CPS.EXPENSE_DOC_NUM = L_SCHED_DOC_NUM
                                   AND CPS.ORG_ID = TO_NUMBER(P_COMPANY_CODE)
                                   AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
                                        APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
@@ -1944,6 +1976,557 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                                                    X_MSG_COUNT      => X_MSG_COUNT,
                                                    X_MSG_DATA       => X_MSG_DATA);
   END PROCESS_REQUEST;
+
+  /*=============================================================================
+  Procedure :  UPDATE_PREPAY_DEDPAY_STATUS
+  Purpose   :  预付路径虚拟支付状态回写（V1.4 新增，2026-08-18）。
+               只更新 CUX_CHECKS_REQUEST_H.DEDPAY_PAY_STATUS/DEDPAY_PAY_MSG，
+               不触碰 INT_STATUS（受 ASSERT_HEC_STATUS 白名单硬校验，写自定义值会
+               抛 ORA-20001），也不影响预付主流程的处理状态。
+  ==============================================================================*/
+  PROCEDURE UPDATE_PREPAY_DEDPAY_STATUS(P_CHECK_REQUEST_ID IN NUMBER,
+                                        P_STATUS           IN VARCHAR2,
+                                        P_MSG              IN VARCHAR2) IS
+    PRAGMA AUTONOMOUS_TRANSACTION;
+  BEGIN
+    UPDATE CUX_CHECKS_REQUEST_H H
+       SET H.DEDPAY_PAY_STATUS = P_STATUS,
+           H.DEDPAY_PAY_MSG    = SUBSTRB(P_MSG, 1, 1000),
+           H.LAST_UPDATE_DATE  = SYSDATE,
+           H.LAST_UPDATED_BY   = G_USER_ID
+     WHERE H.CHECK_REQUEST_ID = P_CHECK_REQUEST_ID;
+    COMMIT;
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      LOG_MSG('回写预付抵充状态失败，CHECK_REQUEST_ID=' || P_CHECK_REQUEST_ID ||
+              '，错误：' || SQLERRM);
+  END UPDATE_PREPAY_DEDPAY_STATUS;
+
+  /* ===============================================================
+  *    PROGRAM NAME:   PROCESS_PREPAY_REQUEST
+  *    AUTHOR      :   echizen_hua
+  *    DATE        :   2026-08-18
+  *    PURPOSE     :   预付款申请抵充货款(DEDPAY)生成收款单与虚拟支付（V1.4）。
+  *                    独立于应付路径（PROCESS_REQUEST）实现，应付代码零改动。
+  *
+  *    与应付路径的差异（依据方案文档第 8 章 V1.7，均经 PROD/UAT 实测）：
+  *      1) 驱动源同为 CPS.ATTRIBUTE2='DEDPAY'，但 CPS.EXPENSE_DOC_NUM 存的是
+  *         CHECK_REQUEST_NUMBER，须经 CRH 中转取 EMS_CHECK_NUM 定位 AP 预付发票；
+  *         两路以内连接 RIH / CRH 天然隔离（UAT 实测同时命中数为 0）。
+  *      2) 仅处理新费控数据（CRH.SOURCE='N_HEC'）：旧 EMS 存量的 CPS 行标识为
+  *         INTERFACE 而非 DEDPAY，且按「存量不处理」决议排除。
+  *      3) 只允许全额抵充：计划聚合 = AP 发票金额 = AP 付款余额，三者任一不等即
+  *         整单 fail-closed 拒绝。故无增量抵充/收款号后缀/已抵充扣减等机制。
+  *      4) 金额上限双口径：付款余额 SUM(APS.AMOUNT_REMAINING) 与
+  *         核销余额（发票额 - 已核销 PREPAY 分配）取小者。
+  *      5) 核销互斥按 DEDPAY 打标判定，不按「已付款/已核销」判定——实测预付
+  *         「先真实付款、后核销」是常态，按状态判定会阻断正常业务。
+  *      6) 事务边界与应付一致（按用户 2026-08-18 决议）：收款成功即 COMMIT，
+  *         虚拟支付失败回写 ERROR 待重跑续做，允许中间态。
+  ===============================================================*/
+  PROCEDURE PROCESS_PREPAY_REQUEST(ERRBUF   OUT VARCHAR2,
+                                   RETCODE  OUT VARCHAR2,
+                                   P_COM    IN VARCHAR2,
+                                   P_PERIOD IN VARCHAR2) IS
+    L_API_NAME CONSTANT VARCHAR2(30) := 'PROCESS_PREPAY_REQUEST';
+
+    L_START_DATE  DATE;
+    L_PROFILE_STR VARCHAR2(100);
+
+    -- 预付 DEDPAY 驱动游标：CPS 驱动 + CRH 中转 + AP 预付发票定位（方案 8.4）
+    CURSOR CUR_PREPAY IS
+      SELECT CRH.CHECK_REQUEST_ID,
+             CRH.CHECK_REQUEST_NUMBER,
+             CRH.ORG_ID,
+             CRH.EMS_CHECK_NUM,
+             CRH.GL_DATE,
+             CRH.CHECK_DATE,
+             CRH.AMOUNT           CRH_AMOUNT,
+             CRH.CURRENCY_CODE,
+             HOU.ORGANIZATION_ID  OU_ID,
+             AIA.INVOICE_ID       AP_INVOICE_ID,
+             AIA.INVOICE_AMOUNT   AP_INVOICE_AMOUNT,
+             AIA.ATTRIBUTE15      CUSTOMER_CODE,
+             AIA.INVOICE_CURRENCY_CODE AP_CURRENCY,
+             PS.SCHEDULE_PAY_AMOUNT,
+             PS.SCHEDULE_DUE_DATE,
+             -- 付款余额（正向未付、非冻结行）
+             NVL((SELECT SUM(APS.AMOUNT_REMAINING)
+                    FROM AP_PAYMENT_SCHEDULES_ALL APS
+                   WHERE APS.INVOICE_ID = AIA.INVOICE_ID
+                     AND NVL(APS.AMOUNT_REMAINING, 0) > 0
+                     AND NVL(APS.HOLD_FLAG, 'N') = 'N'), 0) PAY_REMAINING,
+             -- 已核销金额（PREPAY 分配，口径与 GET_PREPAY_REMAIN 对齐）
+             NVL((SELECT ABS(SUM(AID.AMOUNT))
+                    FROM AP_INVOICE_DISTRIBUTIONS_ALL AID2,
+                         AP_INVOICE_DISTRIBUTIONS_ALL AID
+                   WHERE AID2.INVOICE_ID = AIA.INVOICE_ID
+                     AND AID.PREPAY_DISTRIBUTION_ID = AID2.INVOICE_DISTRIBUTION_ID
+                     AND AID.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+                     AND AID.AMOUNT < 0
+                     AND NVL(AID.REVERSAL_FLAG, 'N') <> 'Y'), 0) APPLIED_AMOUNT,
+             -- 已完成的 DEDPAY 虚拟支付合计（幂等判定，口径同应付 V1.3.2）
+             NVL((SELECT SUM(AIP.AMOUNT)
+                    FROM AP_CHECKS_ALL AC, AP_INVOICE_PAYMENTS_ALL AIP
+                   WHERE AC.ATTRIBUTE_CATEGORY = G_DEDPAY_PAY_MARK
+                     AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+                     AND AIP.CHECK_ID = AC.CHECK_ID
+                     AND AIP.INVOICE_ID = AIA.INVOICE_ID), 0) PAID_VP_AMOUNT
+        FROM (SELECT CPS.EXPENSE_DOC_NUM,
+                     CPS.ORG_ID,
+                     SUM(CPS.PAYMENT_AMOUNT) SCHEDULE_PAY_AMOUNT,
+                     MIN(CPS.DUE_DATE)       SCHEDULE_DUE_DATE
+                FROM CUX_PAYMENT_SCHEDULES CPS
+               WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+               GROUP BY CPS.EXPENSE_DOC_NUM, CPS.ORG_ID) PS,
+             CUX_CHECKS_REQUEST_H CRH,
+             HR_OPERATING_UNITS   HOU,
+             AP_INVOICES_ALL      AIA
+       WHERE CRH.CHECK_REQUEST_NUMBER = PS.EXPENSE_DOC_NUM
+         AND CRH.ORG_ID = PS.ORG_ID
+         -- 只处理新费控数据（旧 EMS 存量不处理，2026-08-18 决议）
+         AND CRH.SOURCE = 'N_HEC'
+         AND TRIM(HOU.SHORT_CODE) = TO_CHAR(CRH.ORG_ID)
+         AND AIA.INVOICE_NUM = CRH.EMS_CHECK_NUM
+         AND AIA.ORG_ID = HOU.ORGANIZATION_ID
+         AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
+         AND AIA.CANCELLED_DATE IS NULL
+         -- 起始日期闸门：与应付共用同一 Profile，预付按 CRH.GL_DATE 判定
+         AND CRH.GL_DATE >= L_START_DATE
+         AND CRH.ORG_ID = NVL(P_COM, CRH.ORG_ID)
+         AND TO_CHAR(CRH.GL_DATE, 'YYYY-MM') =
+             NVL(P_PERIOD, TO_CHAR(CRH.GL_DATE, 'YYYY-MM'))
+         -- 幂等：已完成 DEDPAY 虚拟支付的不再处理（全额抵充无增量场景）
+         AND NOT EXISTS
+             (SELECT 1
+                FROM AP_CHECKS_ALL AC, AP_INVOICE_PAYMENTS_ALL AIP
+               WHERE AC.ATTRIBUTE_CATEGORY = G_DEDPAY_PAY_MARK
+                 AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+                 AND AIP.CHECK_ID = AC.CHECK_ID
+                 AND AIP.INVOICE_ID = AIA.INVOICE_ID)
+       ORDER BY CRH.ORG_ID, CRH.CHECK_REQUEST_NUMBER;
+
+    TYPE TBL_PREPAY IS TABLE OF CUR_PREPAY%ROWTYPE INDEX BY PLS_INTEGER;
+    T_DATA TBL_PREPAY;
+
+    L_TOTAL_CNT NUMBER := 0;
+    L_OK_CNT    NUMBER := 0;
+    L_WARN_CNT  NUMBER := 0;
+    L_ERR_CNT   NUMBER := 0;
+
+    L_COMPANY_CODE   VARCHAR2(30);
+    L_ROW_ERR        VARCHAR2(2000);
+    L_GATE_FAIL_MSG  VARCHAR2(2000);
+    L_CUSTOMER_CODE  AR_CUSTOMERS.CUSTOMER_NUMBER%TYPE;
+    L_MAX_ALLOW      NUMBER; -- 双口径上限 MIN(付款余额, 核销余额)
+    L_APPLY_REMAIN   NUMBER; -- 核销余额 = 发票额 - 已核销
+
+    L_RECEIPT_METHODS_NAME AR_RECEIPT_METHODS.NAME%TYPE;
+    L_RECEIPT_METHODS_ID   NUMBER;
+    L_REMIT_BANK_ACCT_ID   NUMBER;
+    L_SITE_USE_ID          NUMBER;
+    L_RECEIPT_NUMBER       VARCHAR2(50);
+    L_CASH_RECEIPT_ID      NUMBER;
+    L_RECEIVED_AMOUNT      NUMBER;
+    L_REC_OK               BOOLEAN;
+
+    L_VP_STATUS VARCHAR2(30);
+    L_VP_MSG    VARCHAR2(2000);
+
+    L_API_STATUS    VARCHAR2(1);
+    L_API_MSG_COUNT NUMBER;
+    L_API_MSG_DATA  VARCHAR2(4000);
+    L_ATTRIBUTE_REC AR_RECEIPT_API_PUB.ATTRIBUTE_REC_TYPE;
+
+    L_PREPAY_APPLY_CNT NUMBER;
+  BEGIN
+    RETCODE := '0';
+    ERRBUF  := NULL;
+
+    -- 收款信息的弹性域（AR_CASH_RECEIPTS DFF 必填，口径与应付路径一致）
+    L_ATTRIBUTE_REC.ATTRIBUTE1 := '0'; -- 现金流量
+    L_ATTRIBUTE_REC.ATTRIBUTE2 := '1002'; -- 事业部
+
+    -- 1. 起始日期闸门（与应付共用 Profile，fail-closed 不回退全量）
+    L_PROFILE_STR := FND_PROFILE.VALUE('CUX_HEC_DEDPAY_START_DATE');
+    IF L_PROFILE_STR IS NULL THEN
+      RETCODE := '2';
+      ERRBUF  := 'Profile CUX_HEC_DEDPAY_START_DATE 未设置，预付抵充请求不做全量处理' ||
+                 '（fail-closed），请先在 SITE 级设值（格式 YYYY-MM-DD）';
+      LOG_MSG(ERRBUF);
+      FND_MSG_PUB.INITIALIZE;
+      RETURN;
+    END IF;
+
+    BEGIN
+      L_START_DATE := TO_DATE(TRIM(L_PROFILE_STR), 'YYYY-MM-DD');
+    EXCEPTION
+      WHEN OTHERS THEN
+        RETCODE := '2';
+        ERRBUF  := 'Profile CUX_HEC_DEDPAY_START_DATE 格式非法（应为 YYYY-MM-DD），当前值=' ||
+                   L_PROFILE_STR;
+        LOG_MSG(ERRBUF);
+        RETURN;
+    END;
+
+    LOG_MSG('预付抵充货款处理开始：起始日期=' || TO_CHAR(L_START_DATE, 'YYYY-MM-DD') ||
+            '，P_COM=' || NVL(P_COM, 'ALL') || '，P_PERIOD=' || NVL(P_PERIOD, 'ALL'));
+
+    -- 2. 一次取数到集合，避免行处理中的 COMMIT 影响游标
+    OPEN CUR_PREPAY;
+    FETCH CUR_PREPAY BULK COLLECT INTO T_DATA;
+    CLOSE CUR_PREPAY;
+
+    L_TOTAL_CNT := T_DATA.COUNT;
+    LOG_MSG('本次待处理预付抵充单据数=' || L_TOTAL_CNT);
+
+    -- 3. 逐单处理：闸门 -> 收款 -> 虚拟支付，行级保存点 + 行级 COMMIT
+    FOR IDX IN 1 .. L_TOTAL_CNT LOOP
+      SAVEPOINT PREPAY_ROW_SP;
+
+      L_ROW_ERR          := NULL;
+      L_GATE_FAIL_MSG    := NULL;
+      L_CUSTOMER_CODE    := NULL;
+      L_REC_OK           := FALSE;
+      L_RECEIPT_NUMBER   := NULL;
+      L_CASH_RECEIPT_ID  := NULL;
+      L_VP_STATUS        := NULL;
+      L_VP_MSG           := NULL;
+      L_MAX_ALLOW        := NULL;
+      L_APPLY_REMAIN     := NULL;
+      L_PREPAY_APPLY_CNT := 0;
+      L_RECEIVED_AMOUNT  := 0;
+      L_COMPANY_CODE     := TO_CHAR(T_DATA(IDX).ORG_ID);
+
+      LOG_MSG('--- 处理预付抵充：付款申请号=' || T_DATA(IDX).CHECK_REQUEST_NUMBER ||
+              '，AP发票号=' || T_DATA(IDX).EMS_CHECK_NUM ||
+              '，INVOICE_ID=' || T_DATA(IDX).AP_INVOICE_ID ||
+              '，公司=' || L_COMPANY_CODE ||
+              '，计划聚合=' || T_DATA(IDX).SCHEDULE_PAY_AMOUNT);
+
+      -- 3.1 币种一致性（虚拟支付不支持跨币种）
+      IF T_DATA(IDX).AP_CURRENCY <> T_DATA(IDX).CURRENCY_CODE THEN
+        L_GATE_FAIL_MSG := 'AP 预付发票币种与申请币种不一致，不支持跨币种抵充，AP=' ||
+                           T_DATA(IDX).AP_CURRENCY || '，申请=' || T_DATA(IDX).CURRENCY_CODE;
+        LOG_MSG(L_GATE_FAIL_MSG);
+      END IF;
+
+      -- 3.2 核销互斥闸门：按 DEDPAY 打标之外，已存在 apply 核销分配的不做抵充
+      --     （全额抵充口径下，已核销即说明该预付额度已被占用）
+      IF L_GATE_FAIL_MSG IS NULL AND NVL(T_DATA(IDX).APPLIED_AMOUNT, 0) > 0 THEN
+        L_GATE_FAIL_MSG := '该预付发票已存在核销分配（已核销=' ||
+                           T_DATA(IDX).APPLIED_AMOUNT ||
+                           '），请先取消核销或改走常规付款，AP发票号=' ||
+                           T_DATA(IDX).EMS_CHECK_NUM;
+        LOG_MSG(L_GATE_FAIL_MSG);
+      END IF;
+
+      -- 3.3 真实付款互斥：已被真实付款的预付发票不进入抵充流程
+      IF L_GATE_FAIL_MSG IS NULL THEN
+        BEGIN
+          SELECT COUNT(1)
+            INTO L_PREPAY_APPLY_CNT
+            FROM AP_INVOICE_PAYMENTS_ALL AIP, AP_CHECKS_ALL AC
+           WHERE AIP.INVOICE_ID = T_DATA(IDX).AP_INVOICE_ID
+             AND AC.CHECK_ID = AIP.CHECK_ID
+             AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+             AND NVL(AC.ATTRIBUTE_CATEGORY, '#') <> G_DEDPAY_PAY_MARK;
+        EXCEPTION
+          WHEN OTHERS THEN L_PREPAY_APPLY_CNT := 0;
+        END;
+
+        IF L_PREPAY_APPLY_CNT > 0 THEN
+          L_GATE_FAIL_MSG := '该预付发票已存在真实付款记录（' || L_PREPAY_APPLY_CNT ||
+                             ' 笔），不做抵充货款虚拟支付，AP发票号=' ||
+                             T_DATA(IDX).EMS_CHECK_NUM;
+          LOG_MSG(L_GATE_FAIL_MSG);
+        END IF;
+      END IF;
+
+      -- 3.4 全额抵充 + 双口径金额闸门（fail-closed）
+      IF L_GATE_FAIL_MSG IS NULL THEN
+        IF T_DATA(IDX).SCHEDULE_PAY_AMOUNT IS NULL THEN
+          L_GATE_FAIL_MSG := '计划付款行金额聚合为 NULL，无法确定抵充金额';
+          LOG_MSG(L_GATE_FAIL_MSG);
+        ELSE
+          L_APPLY_REMAIN := ROUND(NVL(T_DATA(IDX).AP_INVOICE_AMOUNT, 0) -
+                                  NVL(T_DATA(IDX).APPLIED_AMOUNT, 0), 2);
+          L_MAX_ALLOW    := LEAST(ROUND(NVL(T_DATA(IDX).PAY_REMAINING, 0), 2),
+                                  L_APPLY_REMAIN);
+
+          -- 只允许全额抵充：计划聚合 = AP 发票额 = 付款余额（2026-08-18 决议）
+          IF ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT, 2) <>
+             ROUND(NVL(T_DATA(IDX).AP_INVOICE_AMOUNT, 0), 2)
+             OR ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT, 2) <>
+                ROUND(NVL(T_DATA(IDX).PAY_REMAINING, 0), 2) THEN
+            L_GATE_FAIL_MSG := '预付抵充仅支持全额抵充，三方金额不一致：计划聚合=' ||
+                               T_DATA(IDX).SCHEDULE_PAY_AMOUNT ||
+                               '，AP发票金额=' || T_DATA(IDX).AP_INVOICE_AMOUNT ||
+                               '，AP付款余额=' || T_DATA(IDX).PAY_REMAINING;
+            LOG_MSG(L_GATE_FAIL_MSG);
+          ELSIF ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT, 2) > L_MAX_ALLOW THEN
+            L_GATE_FAIL_MSG := '本次抵充金额超过可用上限（双口径），抵充金额=' ||
+                               T_DATA(IDX).SCHEDULE_PAY_AMOUNT ||
+                               '，付款余额=' || T_DATA(IDX).PAY_REMAINING ||
+                               '，核销余额=' || L_APPLY_REMAIN;
+            LOG_MSG(L_GATE_FAIL_MSG);
+          END IF;
+        END IF;
+      END IF;
+
+      -- 3.5 DUE_DATE 非空（虚拟支付必须，否则无法确定 AP 期间）
+      IF L_GATE_FAIL_MSG IS NULL AND T_DATA(IDX).SCHEDULE_DUE_DATE IS NULL THEN
+        L_GATE_FAIL_MSG := '计划付款行 DUE_DATE 为空，无法确定虚拟支付期间';
+        LOG_MSG(L_GATE_FAIL_MSG);
+      END IF;
+
+      -- 3.6 客户编码：读 AP 预付发票 ATTRIBUTE15（与应付同口径），噪声值 '0' 视为未补录
+      IF L_GATE_FAIL_MSG IS NULL THEN
+        L_CUSTOMER_CODE := T_DATA(IDX).CUSTOMER_CODE;
+
+        IF L_CUSTOMER_CODE IS NOT NULL AND
+           TRIM(TRANSLATE(L_CUSTOMER_CODE, '0', ' ')) IS NULL THEN
+          LOG_MSG('AP 预付发票 ATTRIBUTE15 为历史噪声值(' || L_CUSTOMER_CODE ||
+                  ')，按未补录处理');
+          L_CUSTOMER_CODE := NULL;
+        END IF;
+
+        IF L_CUSTOMER_CODE IS NULL THEN
+          L_ROW_ERR := 'AP 预付发票客户编码(ATTRIBUTE15)为空，行级跳过，' ||
+                       '请财务补录后重跑自动捞取，AP发票号=' || T_DATA(IDX).EMS_CHECK_NUM;
+          LOG_MSG(L_ROW_ERR);
+        ELSE
+          BEGIN
+            SELECT AC.CUSTOMER_NUMBER
+              INTO L_CUSTOMER_CODE
+              FROM AR_CUSTOMERS AC
+             WHERE AC.CUSTOMER_NUMBER = L_CUSTOMER_CODE;
+          EXCEPTION
+            WHEN OTHERS THEN
+              L_ROW_ERR := '客户编码为:' || L_CUSTOMER_CODE || ' 找不到客户';
+              LOG_MSG(L_ROW_ERR);
+          END;
+        END IF;
+      END IF;
+
+      -- 3.7 闸门失败：回滚本行、回写 ERROR、计失败数，进入下一单
+      IF L_GATE_FAIL_MSG IS NOT NULL OR L_ROW_ERR IS NOT NULL THEN
+        ROLLBACK TO PREPAY_ROW_SP;
+        UPDATE_PREPAY_DEDPAY_STATUS(P_CHECK_REQUEST_ID => T_DATA(IDX).CHECK_REQUEST_ID,
+                                    P_STATUS           => G_DEDPAY_PAY_ERR,
+                                    P_MSG              => NVL(L_GATE_FAIL_MSG, L_ROW_ERR));
+        L_ERR_CNT := L_ERR_CNT + 1;
+        FND_MSG_PUB.ADD_EXC_MSG(G_PKG_NAME, L_API_NAME,
+                                SUBSTRB(NVL(L_GATE_FAIL_MSG, L_ROW_ERR), 1, 200));
+        CONTINUE;
+      END IF;
+
+      -- 3.8 收款方法：公司编码_中台_抵充货款对冲
+      L_RECEIPT_METHODS_NAME := L_COMPANY_CODE || G_DEDPAY_METHOD_SUFFIX;
+      BEGIN
+        SELECT RM.RECEIPT_METHOD_ID
+          INTO L_RECEIPT_METHODS_ID
+          FROM AR_RECEIPT_METHODS RM
+         WHERE RM.NAME = L_RECEIPT_METHODS_NAME;
+      EXCEPTION
+        WHEN OTHERS THEN
+          L_RECEIPT_METHODS_ID := NULL;
+          L_ROW_ERR := '收款方法没有找到：' || L_RECEIPT_METHODS_NAME;
+          LOG_MSG(L_ROW_ERR);
+      END;
+
+      -- 3.9 AR 上下文（本行 OU）
+      IF L_ROW_ERR IS NULL THEN
+        FND_GLOBAL.APPS_INITIALIZE(USER_ID      => G_USER_ID,
+                                   RESP_ID      => G_RESP_ID,
+                                   RESP_APPL_ID => G_APPL_ID);
+        MO_GLOBAL.INIT('M');
+        MO_GLOBAL.SET_POLICY_CONTEXT('S', T_DATA(IDX).OU_ID);
+      END IF;
+
+      -- 3.10 本次应收金额：全额抵充下 = 计划聚合 - 已收款（重跑时避免重复建收款）
+      IF L_ROW_ERR IS NULL THEN
+        BEGIN
+          SELECT NVL(SUM(CASE WHEN CR.REVERSAL_DATE IS NULL
+                               AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                              THEN CR.AMOUNT ELSE 0 END), 0)
+            INTO L_RECEIVED_AMOUNT
+            FROM AR_CASH_RECEIPTS_ALL CR
+           WHERE CR.ORG_ID = T_DATA(IDX).OU_ID
+             AND CR.RECEIPT_METHOD_ID = L_RECEIPT_METHODS_ID
+             AND CR.RECEIPT_NUMBER = T_DATA(IDX).EMS_CHECK_NUM;
+        EXCEPTION
+          WHEN OTHERS THEN L_RECEIVED_AMOUNT := 0;
+        END;
+      END IF;
+
+      IF L_ROW_ERR IS NULL AND
+         ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT - NVL(L_RECEIVED_AMOUNT, 0), 2) > 0 THEN
+        -- 3.11 收款银行账户（方法 + 币种）
+        BEGIN
+          SELECT ARMA.REMIT_BANK_ACCT_USE_ID
+            INTO L_REMIT_BANK_ACCT_ID
+            FROM AR_RECEIPT_METHOD_ACCOUNTS_ALL ARMA,
+                 CE_BANK_ACCT_USES_ALL          CBAU,
+                 CE_BANK_ACCOUNTS               CBA
+           WHERE ARMA.REMIT_BANK_ACCT_USE_ID = CBAU.BANK_ACCT_USE_ID
+             AND CBAU.BANK_ACCOUNT_ID = CBA.BANK_ACCOUNT_ID
+             AND CBA.CURRENCY_CODE = T_DATA(IDX).CURRENCY_CODE
+             AND ARMA.RECEIPT_METHOD_ID = L_RECEIPT_METHODS_ID;
+        EXCEPTION
+          WHEN OTHERS THEN
+            L_REMIT_BANK_ACCT_ID := NULL;
+            L_ROW_ERR := '收款方法为:' || L_RECEIPT_METHODS_NAME || ',且币种为:' ||
+                         T_DATA(IDX).CURRENCY_CODE || '的收款银行账户没有找到';
+            LOG_MSG(L_ROW_ERR);
+        END;
+
+        -- 3.12 客户 BILL_TO 收单地点
+        IF L_ROW_ERR IS NULL THEN
+          BEGIN
+            SELECT MAX(SITE_USES.SITE_USE_ID)
+              INTO L_SITE_USE_ID
+              FROM HZ_CUST_ACCOUNTS       CUST_ACCT,
+                   HZ_CUST_ACCT_SITES_ALL ACCT_SITE,
+                   HZ_CUST_SITE_USES_ALL  SITE_USES
+             WHERE ACCT_SITE.CUST_ACCT_SITE_ID = SITE_USES.CUST_ACCT_SITE_ID
+               AND SITE_USES.SITE_USE_CODE = 'BILL_TO'
+               AND CUST_ACCT.ACCOUNT_NUMBER = L_CUSTOMER_CODE
+               AND ACCT_SITE.CUST_ACCOUNT_ID = CUST_ACCT.CUST_ACCOUNT_ID
+               AND SITE_USES.ORG_ID = T_DATA(IDX).OU_ID;
+
+            IF L_SITE_USE_ID IS NULL THEN
+              L_ROW_ERR := '客户编码为:' || L_CUSTOMER_CODE || ' 没有维护 BILL_TO 收单地点';
+              LOG_MSG(L_ROW_ERR);
+            END IF;
+          EXCEPTION
+            WHEN OTHERS THEN
+              L_SITE_USE_ID := NULL;
+              L_ROW_ERR := '客户编码为:' || L_CUSTOMER_CODE || ' 没有维护 BILL_TO 收单地点';
+              LOG_MSG(L_ROW_ERR);
+          END;
+        END IF;
+
+        -- 3.13 创建收款（收款号用 AP 预付发票号；全额抵充无增量后缀）
+        IF L_ROW_ERR IS NULL THEN
+          L_RECEIPT_NUMBER := T_DATA(IDX).EMS_CHECK_NUM;
+          AR_RECEIPT_API_PUB.CREATE_CASH(P_API_VERSION                => 1.0,
+                                         P_INIT_MSG_LIST              => FND_API.G_TRUE,
+                                         P_RECEIPT_METHOD_ID          => L_RECEIPT_METHODS_ID,
+                                         P_REMITTANCE_BANK_ACCOUNT_ID => L_REMIT_BANK_ACCT_ID,
+                                         P_RECEIPT_NUMBER             => L_RECEIPT_NUMBER,
+                                         P_CURRENCY_CODE              => T_DATA(IDX).CURRENCY_CODE,
+                                         P_AMOUNT                     => T_DATA(IDX).SCHEDULE_PAY_AMOUNT,
+                                         P_RECEIPT_DATE               => T_DATA(IDX).CHECK_DATE,
+                                         P_GL_DATE                    => T_DATA(IDX).GL_DATE,
+                                         P_CUSTOMER_NUMBER            => L_CUSTOMER_CODE,
+                                         P_CUSTOMER_SITE_USE_ID       => L_SITE_USE_ID,
+                                         X_RETURN_STATUS              => L_API_STATUS,
+                                         X_MSG_COUNT                  => L_API_MSG_COUNT,
+                                         X_MSG_DATA                   => L_API_MSG_DATA,
+                                         P_ATTRIBUTE_REC              => L_ATTRIBUTE_REC,
+                                         P_CR_ID                      => L_CASH_RECEIPT_ID,
+                                         P_COMMENTS                   => '预付抵充货款：' ||
+                                                                         T_DATA(IDX).CHECK_REQUEST_NUMBER);
+
+          IF L_API_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+            PRINT_MESSAGESTACK;
+            L_ROW_ERR := '收款创建失败: ' || L_API_MSG_DATA;
+            LOG_MSG(L_ROW_ERR);
+          END IF;
+        END IF;
+
+        -- 3.14 收款结果处理（照应付路径：成功即 COMMIT，允许半成功）
+        IF L_ROW_ERR IS NULL THEN
+          COMMIT;
+          L_REC_OK := TRUE;
+          LOG_MSG('预付抵充收款创建成功，收款号=' || L_RECEIPT_NUMBER ||
+                  '，金额=' || T_DATA(IDX).SCHEDULE_PAY_AMOUNT ||
+                  '，CASH_RECEIPT_ID=' || L_CASH_RECEIPT_ID);
+        ELSE
+          ROLLBACK TO PREPAY_ROW_SP;
+          UPDATE_PREPAY_DEDPAY_STATUS(P_CHECK_REQUEST_ID => T_DATA(IDX).CHECK_REQUEST_ID,
+                                      P_STATUS           => G_DEDPAY_PAY_ERR,
+                                      P_MSG              => L_ROW_ERR);
+          L_ERR_CNT := L_ERR_CNT + 1;
+          FND_MSG_PUB.ADD_EXC_MSG(G_PKG_NAME, L_API_NAME, SUBSTRB(L_ROW_ERR, 1, 200));
+          CONTINUE;
+        END IF;
+      ELSIF L_ROW_ERR IS NULL THEN
+        -- 收款已收足（重跑续做场景），直接进入虚拟支付
+        L_REC_OK := TRUE;
+        LOG_MSG('收款金额已收足，跳过收款创建，AP发票号=' || T_DATA(IDX).EMS_CHECK_NUM ||
+                '，已收款=' || NVL(TO_CHAR(L_RECEIVED_AMOUNT), 'NULL'));
+      ELSE
+        ROLLBACK TO PREPAY_ROW_SP;
+        UPDATE_PREPAY_DEDPAY_STATUS(P_CHECK_REQUEST_ID => T_DATA(IDX).CHECK_REQUEST_ID,
+                                    P_STATUS           => G_DEDPAY_PAY_ERR,
+                                    P_MSG              => L_ROW_ERR);
+        L_ERR_CNT := L_ERR_CNT + 1;
+        FND_MSG_PUB.ADD_EXC_MSG(G_PKG_NAME, L_API_NAME, SUBSTRB(L_ROW_ERR, 1, 200));
+        CONTINUE;
+      END IF;
+
+      -- 3.15 虚拟支付：复用应付路径实现，计划行单号显式传 CHECK_REQUEST_NUMBER
+      IF L_REC_OK THEN
+        PAY_DEDPAY_VIRTUAL_PAYMENT(P_COMPANY_CODE         => L_COMPANY_CODE,
+                                   P_INVOICE_NUM          => T_DATA(IDX).EMS_CHECK_NUM,
+                                   P_ORG_ID               => T_DATA(IDX).OU_ID,
+                                   P_CURRENCY_CODE        => T_DATA(IDX).CURRENCY_CODE,
+                                   P_DUE_DATE             => T_DATA(IDX).SCHEDULE_DUE_DATE,
+                                   P_INVOICE_INTERFACE_ID => T_DATA(IDX).CHECK_REQUEST_ID,
+                                   P_PAY_AMOUNT           => T_DATA(IDX).SCHEDULE_PAY_AMOUNT,
+                                   X_STATUS               => L_VP_STATUS,
+                                   X_MSG                  => L_VP_MSG,
+                                   P_SCHEDULE_DOC_NUM     => T_DATA(IDX).CHECK_REQUEST_NUMBER);
+
+        UPDATE_PREPAY_DEDPAY_STATUS(P_CHECK_REQUEST_ID => T_DATA(IDX).CHECK_REQUEST_ID,
+                                    P_STATUS           => L_VP_STATUS,
+                                    P_MSG              => L_VP_MSG);
+        COMMIT;
+
+        IF L_VP_STATUS = G_DEDPAY_PAY_OK THEN
+          L_OK_CNT := L_OK_CNT + 1;
+          LOG_MSG('预付抵充虚拟支付成功：' || L_VP_MSG);
+        ELSE
+          -- 收款成功但虚拟支付失败/待重试，重跑续做（与应付路径一致）
+          L_WARN_CNT := L_WARN_CNT + 1;
+          LOG_MSG('预付抵充虚拟支付未完成（待重跑续做）：' || NVL(L_VP_MSG, L_VP_STATUS));
+          FND_MSG_PUB.ADD_EXC_MSG(G_PKG_NAME, L_API_NAME,
+                                  SUBSTRB('虚拟支付待补：' || L_VP_MSG, 1, 200));
+        END IF;
+
+        -- 恢复 AR 上下文，避免下一单收款落在 AP 职责上
+        FND_GLOBAL.APPS_INITIALIZE(USER_ID      => G_USER_ID,
+                                   RESP_ID      => G_RESP_ID,
+                                   RESP_APPL_ID => G_APPL_ID);
+        MO_GLOBAL.INIT('M');
+        MO_GLOBAL.SET_POLICY_CONTEXT('S', T_DATA(IDX).OU_ID);
+      END IF;
+    END LOOP;
+
+    -- 4. 汇总
+    ERRBUF := '预付抵充货款处理完成：共 ' || L_TOTAL_CNT || ' 单，成功 ' || L_OK_CNT ||
+              '，待补(警告) ' || L_WARN_CNT || '，失败 ' || L_ERR_CNT;
+    LOG_MSG(ERRBUF);
+    OUT_MSG(ERRBUF);
+
+    IF L_TOTAL_CNT = 0 OR (L_ERR_CNT = 0 AND L_WARN_CNT = 0) THEN
+      RETCODE := '0';
+    ELSIF L_ERR_CNT >= L_TOTAL_CNT THEN
+      RETCODE := '2';
+    ELSE
+      RETCODE := '1';
+    END IF;
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RETCODE := '2';
+      ERRBUF  := '预付抵充货款处理异常：' || SQLERRM;
+      LOG_MSG(ERRBUF);
+      LOG_MSG('format_error_backtrace:' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+  END PROCESS_PREPAY_REQUEST;
 
   /* ===============================================================
   *    PROGRAM NAME:   MAIN
