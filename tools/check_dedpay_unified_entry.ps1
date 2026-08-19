@@ -56,4 +56,20 @@ if (-not [regex]::IsMatch($mainBody, $unexpectedFailurePattern, [System.Text.Reg
     throw 'MAIN must map PROCESS_REQUEST unexpected/public-environment failure U to RETCODE=2.'
 }
 
+$companyMessageMatch = [regex]::Match($source, "X_MSG_DATA\s*:=\s*P_COM\s*\|\|", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+if (-not $companyMessageMatch.Success) {
+    throw 'PROCESS_REQUEST company validation message assignment was not found.'
+}
+
+$companyRaise = $source.IndexOf('RAISE FND_API.G_EXC_UNEXPECTED_ERROR;', $companyMessageMatch.Index, [System.StringComparison]::OrdinalIgnoreCase)
+$companyMessagePush = $source.IndexOf('FND_MSG_PUB.ADD_EXC_MSG(', $companyMessageMatch.Index, [System.StringComparison]::OrdinalIgnoreCase)
+if ($companyMessagePush -lt 0 -or $companyRaise -lt 0 -or $companyMessagePush -ge $companyRaise) {
+    throw 'PROCESS_REQUEST company validation must push X_MSG_DATA to FND_MSG_PUB before raising the public-environment error.'
+}
+
+$companyValidationBlock = $source.Substring($companyMessagePush, $companyRaise - $companyMessagePush)
+if ($companyValidationBlock.IndexOf('P_ERROR_TEXT     => SUBSTRB(X_MSG_DATA, 1, 240)', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    throw 'PROCESS_REQUEST company validation must push the current X_MSG_DATA text to FND_MSG_PUB.'
+}
+
 Write-Output 'PASS: DEDPAY unified MAIN entry contract is present.'

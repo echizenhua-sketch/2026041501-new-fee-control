@@ -47,6 +47,7 @@
  *     V1.3     2026-08-12   echizen_hua       抵充货款V1.3：部分抵充+增量处理+收款号递增后缀
  *     V1.3.2   2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
  *     V1.5     2026-08-19   echizen_hua       MAIN统一编排应付/预付路径并汇总返回状态
+ *     V1.5.1   2026-08-19   echizen_hua       公司预校验异常消息入FND消息栈，确保ERRBUF保留具体原因
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -102,6 +103,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
   REM 1.4      2026-08-18   echizen_hua       预付抵充扩展：新增 PROCESS_PREPAY_REQUEST 独立过程(CPS驱动+CRH中转+只允许全额抵充+按DEDPAY打标判互斥)；PAY_DEDPAY_VIRTUAL_PAYMENT 增加可选参数 P_SCHEDULE_DOC_NUM(默认NULL,应付路径行为不变)；应付主流程代码零改动
   REM 1.5      2026-08-19   echizen_hua       MAIN统一编排应付/预付抵充；业务失败继续下一路径并返回警告1，仅ORA/公共环境异常返回错误2
+  REM 1.5.1    2026-08-19   echizen_hua       公司预校验异常消息入FND消息栈，避免HANDLE_EXCEPTIONS覆盖具体原因
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -1185,6 +1187,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   --- Creation date     ：   20170110
   --- Last Create by    ：   echizen_hua
   --- Last creation date：   2026-08-12
+  --- Update History    ：   2026-08-19 V1.5.1 公司预校验异常消息入FND消息栈
   -----------------------------------------------------------------------
   PROCEDURE PROCESS_REQUEST(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                             P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -1368,6 +1371,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           X_MSG_COUNT     := 1;
           X_MSG_DATA      := P_COM || '公司找不到';
           LOG_MSG(X_MSG_DATA);
+          -- 2.1 公共环境错误在抛出前写入消息栈，避免异常处理覆盖具体公司原因。
+          FND_MSG_PUB.ADD_EXC_MSG(P_PKG_NAME       => G_PKG_NAME,
+                                  P_PROCEDURE_NAME => L_API_NAME,
+                                  P_ERROR_TEXT     => SUBSTRB(X_MSG_DATA, 1, 240));
           RAISE FND_API.G_EXC_UNEXPECTED_ERROR;
       END;
     END IF;
