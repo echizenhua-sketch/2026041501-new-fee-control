@@ -260,6 +260,7 @@
       V1.11     2026-07-08    echizen_hua      供应商银行今日失效记录当天仍输出。
       V1.12     2026-07-08    echizen_hua      供应商银行范围不过滤失效，状态按失效时间判断。
       V1.13     2026-07-10    echizen_hua      供应商银行仅同步供应商头层付款对象。
+      V1.14     2026-08-19    echizen_hua      获取供应商信息排除员工供应商。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2301,6 +2302,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.7      2026-05-29    echizen_hua      GET_VENDOR_INFO 严格按 P_OPERATE_DATE 和 P_VENDOR_NUMBERS 解析请求参数。
      V1.8      2026-07-03    echizen_hua      供应商银行按有效付款工具链路获取，避免缺少账户所有人关系时漏同步。
      V1.9      2026-07-03    echizen_hua      供应商编码数组兼容 vendorNumbers 入参。
+     V1.14     2026-08-19    echizen_hua      获取供应商信息排除员工供应商。
    ===============================================================*/
    FUNCTION GET_VENDOR_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_INFO';
@@ -2420,6 +2422,8 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON ZPT.PARTY_ID = HP.PARTY_ID
             AND ZPT.PARTY_TYPE_CODE = 'THIRD_PARTY'
           WHERE 1 = 1
+            -- 1.14 排除员工供应商，避免向费控同步员工供应商主信息
+            AND NVL(PV.VENDOR_TYPE_LOOKUP_CODE, '#') <> 'EMPLOYEE'
             -- 1.4 仅同步在系统上线日(G_GO_LIVE_DATE)仍处于有效期内的供应商主信息，
             --     即 START_DATE_ACTIVE <= 上线日 <= END_DATE_ACTIVE
             --AND NVL(ASS.START_DATE_ACTIVE, G_GO_LIVE_DATE)     <= G_GO_LIVE_DATE
