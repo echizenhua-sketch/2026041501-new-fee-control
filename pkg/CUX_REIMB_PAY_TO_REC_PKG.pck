@@ -22,6 +22,7 @@
  REM 1.3      2026-08-12   echizen_hua       抵充货款V1.3：支持部分抵充(本次抵充额≤AP未付，超额fail-closed)+增量幂等(扣已打标虚拟支付额)+收款号递增后缀
  REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
  REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
+ REM 1.5      2026-08-19   echizen_hua       MAIN统一编排应付/预付抵充；业务失败继续下一路径并返回警告1，仅ORA/公共环境异常返回错误2
  REM
  REM **************************************************************************/
 
@@ -29,7 +30,7 @@
   *    PROGRAM NAME:   MAIN
   *    AUTHOR      :   IS_CHENMANQIONG
   *    DATE        :   2018-07-20
-  *    PURPOSE     :   抵充货款报销单生成收款单
+  *    PURPOSE     :   统一处理应付及预付抵充货款，生成收款单与虚拟支付
   *    PARAMETER   :
                        OUT     ERRBUF              错误信息
   *                    OUT     RETCODE             返回标识（0正常，1警告，2错误）
@@ -45,6 +46,7 @@
  *     V1.2.3   2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
  *     V1.3     2026-08-12   echizen_hua       抵充货款V1.3：部分抵充+增量处理+收款号递增后缀
  *     V1.3.2   2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
+ *     V1.5     2026-08-19   echizen_hua       MAIN统一编排应付/预付路径并汇总返回状态
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -97,8 +99,9 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.2.3    2026-08-12   echizen_hua       修复跨公司MO/AR上下文污染；ORA-00054锁竞争按可重试返回；RIH重复行仅处理最小接口行
   REM 1.3      2026-08-12   echizen_hua       抵充货款V1.3：支持部分抵充(本次抵充额≤AP未付，超额fail-closed)+增量幂等(扣已打标虚拟支付额)+收款号递增后缀
    REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
-   REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
+  REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
   REM 1.4      2026-08-18   echizen_hua       预付抵充扩展：新增 PROCESS_PREPAY_REQUEST 独立过程(CPS驱动+CRH中转+只允许全额抵充+按DEDPAY打标判互斥)；PAY_DEDPAY_VIRTUAL_PAYMENT 增加可选参数 P_SCHEDULE_DOC_NUM(默认NULL,应付路径行为不变)；应付主流程代码零改动
+  REM 1.5      2026-08-19   echizen_hua       MAIN统一编排应付/预付抵充；业务失败继续下一路径并返回警告1，仅ORA/公共环境异常返回错误2
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -2003,27 +2006,31 @@ END CUX_REIMB_PAY_TO_REC_PKG;
               '，错误：' || SQLERRM);
   END UPDATE_PREPAY_DEDPAY_STATUS;
 
-  /* ===============================================================
-  *    PROGRAM NAME:   PROCESS_PREPAY_REQUEST
-  *    AUTHOR      :   echizen_hua
-  *    DATE        :   2026-08-18
-  *    PURPOSE     :   预付款申请抵充货款(DEDPAY)生成收款单与虚拟支付（V1.4）。
-  *                    独立于应付路径（PROCESS_REQUEST）实现，应付代码零改动。
-  *
-  *    与应付路径的差异（依据方案文档第 8 章 V1.7，均经 PROD/UAT 实测）：
-  *      1) 驱动源同为 CPS.ATTRIBUTE2='DEDPAY'，但 CPS.EXPENSE_DOC_NUM 存的是
-  *         CHECK_REQUEST_NUMBER，须经 CRH 中转取 EMS_CHECK_NUM 定位 AP 预付发票；
-  *         两路以内连接 RIH / CRH 天然隔离（UAT 实测同时命中数为 0）。
-  *      2) 仅处理新费控数据（CRH.SOURCE='N_HEC'）：旧 EMS 存量的 CPS 行标识为
-  *         INTERFACE 而非 DEDPAY，且按「存量不处理」决议排除。
-  *      3) 只允许全额抵充：计划聚合 = AP 发票金额 = AP 付款余额，三者任一不等即
-  *         整单 fail-closed 拒绝。故无增量抵充/收款号后缀/已抵充扣减等机制。
-  *      4) 金额上限双口径：付款余额 SUM(APS.AMOUNT_REMAINING) 与
-  *         核销余额（发票额 - 已核销 PREPAY 分配）取小者。
-  *      5) 核销互斥按 DEDPAY 打标判定，不按「已付款/已核销」判定——实测预付
-  *         「先真实付款、后核销」是常态，按状态判定会阻断正常业务。
-  *      6) 事务边界与应付一致（按用户 2026-08-18 决议）：收款成功即 COMMIT，
-  *         虚拟支付失败回写 ERROR 待重跑续做，允许中间态。
+  /*===============================================================
+  Program Name:   PROCESS_PREPAY_REQUEST
+  Author      :   echizen_hua
+  Created     :   2026-08-18
+  Purpose     :   预付款申请抵充货款(DEDPAY)生成收款单与虚拟支付。
+  Parameters  :
+               out    ERRBUF      -- 处理摘要或异常信息
+               out    RETCODE     -- 0正常、1业务警告、2系统错误
+               in     P_COM       -- 公司编码，可空表示全部
+               in     P_PERIOD    -- 期间YYYY-MM，可空表示全部
+  Return      :   无
+  Description :   独立处理预付款抵充路径，保留全额抵充、核销互斥、
+                  行级提交及幂等重跑规则；业务失败返回警告1。
+  Update History
+  Version    Date         Name             Description
+  --------  ----------   ---------------  --------------------
+  V1.4      2026-08-18   echizen_hua      新增预付款抵充处理过程
+  V1.5      2026-08-19   echizen_hua      业务全败由错误2调整为警告1
+  ---------------------------------------------------------------
+  与应付路径的差异（依据方案文档第8章，均经PROD/UAT实测）：
+  1) CPS.EXPENSE_DOC_NUM存CHECK_REQUEST_NUMBER，经CRH取EMS_CHECK_NUM定位AP预付发票；
+  2) 仅处理CRH.SOURCE='N_HEC'的新费控数据；
+  3) 只允许全额抵充，金额不一致整单fail-closed；
+  4) 核销互斥按DEDPAY虚拟支付打标判定；
+  5) 收款成功即COMMIT，虚拟支付失败回写ERROR后重跑续做。
   ===============================================================*/
   PROCEDURE PROCESS_PREPAY_REQUEST(ERRBUF   OUT VARCHAR2,
                                    RETCODE  OUT VARCHAR2,
@@ -2515,7 +2522,8 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     IF L_TOTAL_CNT = 0 OR (L_ERR_CNT = 0 AND L_WARN_CNT = 0) THEN
       RETCODE := '0';
     ELSIF L_ERR_CNT >= L_TOTAL_CNT THEN
-      RETCODE := '2';
+      -- 4.1 全部单据因业务闸门失败仍属可修复业务警告，不升级为系统错误。
+      RETCODE := '1';
     ELSE
       RETCODE := '1';
     END IF;
@@ -2528,21 +2536,26 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       LOG_MSG('format_error_backtrace:' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
   END PROCESS_PREPAY_REQUEST;
 
-  /* ===============================================================
-  *    PROGRAM NAME:   MAIN
-  *    AUTHOR      :   IS_CHENMANQIONG
-  *    DATE        :   2018-07-20
-  *    PURPOSE     :   抵充货款报销单生成收款单
-  *    PARAMETER   :
-                       OUT     ERRBUF              错误信息
-  *                    OUT     RETCODE             返回标识（0正常，1警告，2错误）
-                       IN      P_COM               公司编码
-                       IN      P_PERIOD            期间
-  *    UPDATE HISTORY
-  *    VERSION    DATE         NAME            DESCRIPTION
-  *    --------  ----------  ---------------  --------------------
-  *     V1.0     2018-07-20   IS_CHENMANQIONG CREATION
-   *     V1.2     2026-08-12   echizen_hua       抵充货款V1.2：W/E返回状态分支与驱动源/口径切换
+  /*===============================================================
+  Program Name:   MAIN
+  Author      :   IS_CHENMANQIONG / echizen_hua
+  Created     :   2018-07-20
+  Purpose     :   统一处理应付及预付抵充货款，生成收款单与虚拟支付。
+  Parameters  :
+               out    ERRBUF      -- 两条处理路径的汇总信息
+               out    RETCODE     -- 0正常、1业务警告、2系统错误
+               in     P_COM       -- 公司编码
+               in     P_PERIOD    -- 期间YYYY-MM
+  Return      :   无
+  Description :   先执行应付路径，再执行预付路径；任一路业务失败不阻断
+                  另一路，最终状态取两路最严重级别。仅公共环境异常或
+                  未捕获ORA异常返回错误2。
+  Update History
+  Version    Date         Name             Description
+  --------  ----------   ---------------  --------------------
+  V1.0      2018-07-20   IS_CHENMANQIONG  Creation
+  V1.2      2026-08-12   echizen_hua      增加应付抵充返回状态映射
+  V1.5      2026-08-19   echizen_hua      统一编排应付及预付抵充路径
   ===============================================================*/
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
                  RETCODE  OUT VARCHAR2,
@@ -2565,9 +2578,14 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
     L_API_VERSION CONSTANT NUMBER := 1.0;
 
-    L_RETURN_STATUS VARCHAR2(30);
-    L_MSG_COUNT     NUMBER;
-    L_MSG_DATA      VARCHAR2(4000);
+    L_RETURN_STATUS   VARCHAR2(30);
+    L_MSG_COUNT       NUMBER;
+    L_MSG_DATA        VARCHAR2(4000);
+    L_REIMB_RETCODE   VARCHAR2(1) := '0';
+    L_REIMB_MSG       VARCHAR2(4000);
+    L_PREPAY_RETCODE  VARCHAR2(1) := '0';
+    L_PREPAY_MSG      VARCHAR2(4000);
+    L_FINAL_RETCODE   VARCHAR2(1) := '0';
     L_PRG_NAME      VARCHAR2(30);
 
     X_RUNNING VARCHAR2(1);
@@ -2607,7 +2625,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     -- convert parameter data type, such as varchar2 to date
     -- l_date := fnd_conc_date.string_to_date(p_parameter1);
 
-    -- call process request api
+    -- 1. 先执行应付发票抵充路径；保留原过程及其行级提交、幂等逻辑不变。
     PROCESS_REQUEST(P_INIT_MSG_LIST => FND_API.G_TRUE,
                     P_COMMIT        => FND_API.G_TRUE,
                     X_RETURN_STATUS => L_RETURN_STATUS, --方法返回的状态值
@@ -2617,17 +2635,62 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                     P_COM    => P_COM,
                     P_PERIOD => P_PERIOD);
 
-    IF L_RETURN_STATUS = FND_API.G_RET_STS_ERROR THEN
-      -- V1.2：全部失败直接返回聚合可读信息，错误级结束（RETCODE=2）
-      RETCODE := '2';
-      ERRBUF  := L_MSG_DATA;
+    L_REIMB_MSG := L_MSG_DATA;
+
+    -- 1.1 应付业务全败/部分失败统一映射警告1；公共环境或未预期异常映射错误2。
+    IF L_RETURN_STATUS = FND_API.G_RET_STS_SUCCESS THEN
+      L_REIMB_RETCODE := '0';
+    ELSIF L_RETURN_STATUS = FND_API.G_RET_STS_ERROR THEN
+      L_REIMB_RETCODE := '1';
     ELSIF L_RETURN_STATUS = 'W' THEN
-      -- V1.2：部分失败（收款成功/虚拟支付待补/闸门告警等），警告级结束（RETCODE=1）
-      RETCODE := '1';
-      ERRBUF  := L_MSG_DATA;
+      L_REIMB_RETCODE := '1';
     ELSIF L_RETURN_STATUS = FND_API.G_RET_STS_UNEXP_ERROR THEN
-      RAISE FND_API.G_EXC_UNEXPECTED_ERROR;
+      L_REIMB_RETCODE := '2';
+    ELSE
+      L_REIMB_RETCODE := '2';
+      L_REIMB_MSG := '应付抵充路径返回未知状态：' || NVL(L_RETURN_STATUS, 'NULL') ||
+                     '；原消息=' || NVL(L_MSG_DATA, 'NULL');
     END IF;
+
+    LOG_MSG('[应付路径] RETCODE=' || L_REIMB_RETCODE || '，' ||
+            NVL(L_REIMB_MSG, '处理完成，无返回消息'));
+
+    -- 2. 应付业务警告不阻断预付路径；只有公共环境/系统错误2才停止后续处理。
+    IF L_REIMB_RETCODE <> '2' THEN
+      FND_MSG_PUB.INITIALIZE;
+      PROCESS_PREPAY_REQUEST(ERRBUF   => L_PREPAY_MSG,
+                             RETCODE  => L_PREPAY_RETCODE,
+                             P_COM    => P_COM,
+                             P_PERIOD => P_PERIOD);
+
+      -- 2.1 预付过程按契约只允许0/1/2；未知值按系统错误2封闭处理。
+      IF NVL(L_PREPAY_RETCODE, '#') NOT IN ('0', '1', '2') THEN
+        L_PREPAY_MSG := '预付抵充路径返回未知状态：' ||
+                        NVL(L_PREPAY_RETCODE, 'NULL') || '；原消息=' ||
+                        NVL(L_PREPAY_MSG, 'NULL');
+        L_PREPAY_RETCODE := '2';
+      END IF;
+    ELSE
+      L_PREPAY_RETCODE := '0';
+      L_PREPAY_MSG := '因应付路径发生公共环境或系统异常，预付路径未执行';
+    END IF;
+
+    LOG_MSG('[预付路径] RETCODE=' || L_PREPAY_RETCODE || '，' ||
+            NVL(L_PREPAY_MSG, '处理完成，无返回消息'));
+
+    -- 3. 最终状态取两路最严重级别：0正常、1业务警告、2系统错误。
+    L_FINAL_RETCODE := TO_CHAR(GREATEST(TO_NUMBER(L_REIMB_RETCODE),
+                                        TO_NUMBER(L_PREPAY_RETCODE)));
+    RETCODE := L_FINAL_RETCODE;
+    ERRBUF := SUBSTRB('[应付路径][RETCODE=' || L_REIMB_RETCODE || '] ' ||
+                      SUBSTRB(NVL(L_REIMB_MSG, '处理完成，无返回消息'), 1, 1800) ||
+                      CHR(10) || '[预付路径][RETCODE=' || L_PREPAY_RETCODE || '] ' ||
+                      SUBSTRB(NVL(L_PREPAY_MSG, '处理完成，无返回消息'), 1, 1800),
+                      1,
+                      4000);
+    LOG_MSG('统一抵充入口处理完成，最终RETCODE=' || RETCODE);
+    OUT_MSG(ERRBUF);
+
     -- conc end body
     -- concurrent footer log
     CUX_CONC_UTL.LOG_FOOTER;
