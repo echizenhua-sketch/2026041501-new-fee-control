@@ -73,11 +73,15 @@ Assert-Contract ($techBlock -notmatch 'UPDATE\s+CUX_PAYMENT_SCHEDULES') `
 
 Assert-Contract (($pubText -split 'X_RETURN_MSG\s+OUT\s+CLOB').Count -ge 3) `
     'HTTP helper spec and body both return CLOB'
-Assert-Contract ($pubText -match 'UTL_HTTP\.READ_TEXT\(RESP, L_RESPONSE_CHUNK, 32767\)') `
-    'HTTP response is read in chunks'
+Assert-Contract ($pubText -match 'UTL_HTTP\.READ_RAW\(RESP, L_RESPONSE_RAW, 32767\)') `
+    'HTTP response is read as raw chunks'
 Assert-Contract ($pubText -match 'UTL_HTTP\.END_OF_BODY') `
     'HTTP response is read until END_OF_BODY'
-Assert-Contract ($pubText -match 'DBMS_LOB\.WRITEAPPEND\(L_RESPONSE_CLOB') `
-    'response chunks are accumulated in CLOB'
+Assert-Contract ($pubText -match 'DBMS_LOB\.WRITEAPPEND\(L_RESPONSE_BLOB') `
+    'response chunks are accumulated in BLOB'
+Assert-Contract ($pubText -match 'DBMS_LOB\.CONVERTTOCLOB') `
+    'raw response bytes are converted to CLOB'
+Assert-Contract ($pubText -match "NLS_CHARSET_ID\('AL32UTF8'\)") `
+    'UTF-8 response bytes keep Chinese text intact'
 
 Write-Host 'Contract test completed.'

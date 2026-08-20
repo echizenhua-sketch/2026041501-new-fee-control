@@ -603,7 +603,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-15    echizen        Creation
-     V1.1      2026-08-20    codex          响应按块读取到 CLOB，避免批量响应溢出 VARCHAR2 缓冲区
+     V1.1      2026-08-20    codex          响应按原始字节分块转换到 CLOB，避免缓冲区溢出及中文乱码
     ===============================================================*/
    PROCEDURE SEND_HTTP_POST4(P_REQURL        IN VARCHAR2,
                              P_JSON_PARAMS   IN CLOB,
@@ -627,9 +627,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
 
       L_RETURN_JSON     JSON;
       L_RESP_CODE       VARCHAR2(100);
+      L_RESPONSE_BLOB   BLOB;
+      L_RESPONSE_BLOB_TEMP BOOLEAN := FALSE;
       L_RESPONSE_CLOB   CLOB;
       L_RESPONSE_ERROR  CLOB;
-      L_RESPONSE_CHUNK  VARCHAR2(32767);
+      L_RESPONSE_RAW    RAW(32767);
+      L_RESPONSE_AMOUNT INTEGER;
+      L_RESPONSE_DEST_OFFSET NUMBER := 1;
+      L_RESPONSE_SRC_OFFSET  NUMBER := 1;
+      L_RESPONSE_LANG_CONTEXT NUMBER := 0;
+      L_RESPONSE_CSID    NUMBER;
+      L_RESPONSE_WARNING NUMBER;
       L_RESPONSE_TEXT   VARCHAR2(32767);
       L_RESPONSE_PREFIX VARCHAR2(100);
       L_RESPONSE_OPEN   BOOLEAN := FALSE;
@@ -675,22 +683,40 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
             L_BLOB_TEMP := FALSE;
          END IF;
 
-         -- 4. 分块读取响应正文，避免把完整响应放入 VARCHAR2
-         DBMS_LOB.CREATETEMPORARY(L_RESPONSE_CLOB, TRUE);
+         -- 4. 按原始字节分块读取响应，避免 READ_TEXT 按错误默认字符集解码中文
+         DBMS_LOB.CREATETEMPORARY(L_RESPONSE_BLOB, FALSE);
+         L_RESPONSE_BLOB_TEMP := TRUE;
          BEGIN
             LOOP
-               L_RESPONSE_CHUNK := NULL;
-               UTL_HTTP.READ_TEXT(RESP, L_RESPONSE_CHUNK, 32767);
-               IF L_RESPONSE_CHUNK IS NOT NULL THEN
-                  DBMS_LOB.WRITEAPPEND(L_RESPONSE_CLOB,
-                                       LENGTH(L_RESPONSE_CHUNK),
-                                       L_RESPONSE_CHUNK);
+               L_RESPONSE_RAW := NULL;
+               UTL_HTTP.READ_RAW(RESP, L_RESPONSE_RAW, 32767);
+               IF L_RESPONSE_RAW IS NOT NULL THEN
+                  DBMS_LOB.WRITEAPPEND(L_RESPONSE_BLOB,
+                                       UTL_RAW.LENGTH(L_RESPONSE_RAW),
+                                       L_RESPONSE_RAW);
                END IF;
             END LOOP;
          EXCEPTION
             WHEN UTL_HTTP.END_OF_BODY THEN
                NULL;
          END;
+
+         -- 4.1 按 HEC 接口 UTF-8 字节流转换为数据库 CLOB，保留中文错误信息
+         DBMS_LOB.CREATETEMPORARY(L_RESPONSE_CLOB, TRUE);
+         L_RESPONSE_AMOUNT := DBMS_LOB.LOBMAXSIZE;
+         L_RESPONSE_CSID := NLS_CHARSET_ID('AL32UTF8');
+         DBMS_LOB.CONVERTTOCLOB(DEST_LOB     => L_RESPONSE_CLOB,
+                                SRC_BLOB     => L_RESPONSE_BLOB,
+                                AMOUNT       => L_RESPONSE_AMOUNT,
+                                DEST_OFFSET  => L_RESPONSE_DEST_OFFSET,
+                                SRC_OFFSET   => L_RESPONSE_SRC_OFFSET,
+                                BLOB_CSID    => L_RESPONSE_CSID,
+                                LANG_CONTEXT => L_RESPONSE_LANG_CONTEXT,
+                                WARNING      => L_RESPONSE_WARNING);
+         IF L_RESPONSE_BLOB_TEMP THEN
+            DBMS_LOB.FREETEMPORARY(L_RESPONSE_BLOB);
+            L_RESPONSE_BLOB_TEMP := FALSE;
+         END IF;
 
          -- 5. HTTP 200 时只校验中台外层 code，完整正文交由调用方解析 data
          IF RESP.STATUS_CODE = 200 THEN
@@ -742,6 +768,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
                DBMS_LOB.FREETEMPORARY(L_BLOB);
                L_BLOB_TEMP := FALSE;
             END IF;
+            IF L_RESPONSE_BLOB_TEMP THEN
+               DBMS_LOB.FREETEMPORARY(L_RESPONSE_BLOB);
+               L_RESPONSE_BLOB_TEMP := FALSE;
+            END IF;
             IF L_RESPONSE_CLOB IS NOT NULL AND
                DBMS_LOB.ISTEMPORARY(L_RESPONSE_CLOB) = 1 THEN
                DBMS_LOB.FREETEMPORARY(L_RESPONSE_CLOB);
@@ -765,6 +795,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
             IF L_BLOB_TEMP THEN
                DBMS_LOB.FREETEMPORARY(L_BLOB);
                L_BLOB_TEMP := FALSE;
+            END IF;
+            IF L_RESPONSE_BLOB_TEMP THEN
+               DBMS_LOB.FREETEMPORARY(L_RESPONSE_BLOB);
+               L_RESPONSE_BLOB_TEMP := FALSE;
             END IF;
             IF L_RESPONSE_CLOB IS NOT NULL AND
                DBMS_LOB.ISTEMPORARY(L_RESPONSE_CLOB) = 1 THEN
