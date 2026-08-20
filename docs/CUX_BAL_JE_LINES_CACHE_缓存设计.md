@@ -1,22 +1,25 @@
-# CUX_BAL_JE_LINES_CACHE 缓存设计（GET_BAL_JE_LINES 只读缓存）
+# CUX_BAL_JE_LINES_CACHE 缓存设计（GET_BAL_JE_LINES 实时查询 + 同步持久化）
 
 ## 结论
 
-`APPS.CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES` 从 19s 级实时重算改为**只读缓存表**：
+`APPS.CUX_DATABASE_HEC_PKG_V2.GET_BAL_JE_LINES` 每次以实时游标作为接口返回数据源，并同步刷新缓存主表和明细表：
 
-- 命中 `CUX_BAL_JE_LINES_CACHE(STATUS='C')`：毫秒级直接返回缓存报文。
-- 未命中：返回空数组 `[]`（接口保持成功语义），并**自动提交刷新并发请求** `CUXBALJECACHEREFRESH`。
-- 刷新由 `APPS.CUX_PROC_BAL_JE_LINES_CACHE_PKG.REFRESH_CACHE` 重算并原子替换缓存。
+- 实时查询 `CUX_GL_BAL_JE_LINES_V`，按期间、公司、过账状态和费控排除口径生成返回 JSON。
+- 返回 JSON 生成成功后，同步调用 `APPS.CUX_PROC_BAL_JE_LINES_CACHE_PKG.REFRESH_CACHE(P_MODE='ONLINE')`。
+- 刷新过程原子替换 `CUX_BAL_JE_LINES_CACHE`，并同步重建 `CUX_BAL_JE_LINES_DTL`。
+- 刷新过程抛出异常时，接口进入统一异常处理并返回失败，不返回假成功。
 
 ## 数据流
 
 ```text
 GET_BAL_JE_LINES(期间, 公司)
-  ├─ 命中 C 行 ──> 直接返回缓存 JSON
-  └─ 未命中 ──> 插入占位行(P/RUNNING) ──> 提交并发请求 CUXBALJECACHEREFRESH
-                                       └─> 返回 '[]'
-CUXBALJECACHEREFRESH(REQUEST/ONLINE_TRIGGERED)
-  └─ 重算 CUX_GL_BAL_JE_LINES_V + 排除口径 ──> 原子替换(P->O->C) ──> COMMIT
+  ├─ 实时游标查询 CUX_GL_BAL_JE_LINES_V
+  ├─ 生成并直接返回实时 JSON
+  └─ 同步调用 REFRESH_CACHE(ONLINE)
+       ├─ 重算同口径游标
+       ├─ 原子替换 CUX_BAL_JE_LINES_CACHE
+       ├─ 同事务写入 CUX_BAL_JE_LINES_DTL
+       └─ COMMIT；异常则接口失败
 ```
 
 ## 缓存表
@@ -25,7 +28,7 @@ CUXBALJECACHEREFRESH(REQUEST/ONLINE_TRIGGERED)
 
 - 缓存键：`PERIOD_NAME + COMPANY_CODE`（公司为空用 `'ALL'`，Oracle 唯一索引 NULL 不参与唯一约束）。
 - 唯一索引：`CUX_BAL_JE_LINES_CACHE_U1(PERIOD_NAME, COMPANY_CODE)`。
-- 状态：`C`=当前有效（接口只读 C）；`P`=在线未命中占位；`O`=刷新替换中。
+- 状态：`C`=当前有效持久化结果；`O`=刷新替换中；历史未命中流程遗留的 `P` 行不再由接口创建。
 - 刷新状态：`RUNNING / SUCCESS / FAILED`；30 分钟 RUNNING 窗口作用户互斥。
 
 ## 并发程序
@@ -41,18 +44,18 @@ CUXBALJECACHEREFRESH(REQUEST/ONLINE_TRIGGERED)
 
 注册脚本：`sql/release/register_cux_bal_je_cache_refresh_sqlplus.sql`（幂等可重跑）。
 
-## 自动提交防重
+## 同步刷新与并发保护
 
-- 未命中时先清理过期占位行（P/O 且非 30 分钟 RUNNING），再插入 `P/RUNNING` 占位行；
-  唯一键保证同一期间+公司仅一个刷新在途，`DUP_VAL_ON_INDEX` 即跳过提交。
-- 提交成功回写真实 `REFRESH_REQUEST_ID`；提交失败删除占位行，避免占用缓存键。
-- 刷新包互斥检查只统计 `STATUS='O'` 的真实刷新，`P` 占位行不阻塞自身请求。
-- 刷新失败回滚并标记 `REFRESH_STATUS=FAILED`（只标记 RUNNING 行，不误标有效 C 行）。
+- `GET_BAL_JE_LINES` 不再读取已有缓存作为返回数据，也不再插入在线未命中占位行或自动提交并发请求。
+- 接口生成实时返回后同步调用 `REFRESH_CACHE(P_MODE='ONLINE')`，由刷新包负责原子替换缓存行和同步写入明细行。
+- 刷新包保留同一期间+公司的并发保护；已有刷新进行时沿用现有互斥逻辑，避免并发重算破坏缓存原子性。
+- 刷新失败回滚缓存和明细表变更，并由主接口统一返回失败状态。
 
 ## 新鲜度口径（业务确认）
 
-- 接口只返回缓存内数据；GL 过账后到下一次刷新前，接口返回旧数据。
-- 刷新触发：未命中自动提交 + 手工跑数 + 可加入定时调度（GL 过账完成后触发/每日）。
+- 接口返回值以本次实时游标结果为准，不受历史缓存新鲜度影响。
+- 本次调用成功完成后，缓存主表和明细表同步更新为本次刷新结果。
+- 并发刷新期间可能沿用已有刷新结果，但接口本身仍直接返回本次实时游标数据。
 
 ## 一致性保障
 
@@ -62,5 +65,6 @@ CUXBALJECACHEREFRESH(REQUEST/ONLINE_TRIGGERED)
 ## 验证
 
 - `sql/precheck/precheck_cux_bal_je_cache_refresh_sqlplus.sql`
+- `sql/test/smoke_get_bal_je_lines_cache_sqlplus.sql`
 - `sql/test/test_cux_bal_je_cache_refresh_sqlplus.sql`
 - `sql/postcheck/postcheck_cux_bal_je_cache_refresh_sqlplus.sql`
