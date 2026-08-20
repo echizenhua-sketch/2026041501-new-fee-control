@@ -80,19 +80,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                           P_SOURCE_CODE IN VARCHAR2,
                           P_LOG_REC     OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE) IS
    BEGIN
-      -- 1 填充接口日志字段
-      P_LOG_REC.PACKAGE_NAME  := G_PKG_NAME;
+      -- 1 清空复用的日志记录，避免上一条记录的返回信息串入当前日志
+      P_LOG_REC := NULL;
       -- 2 填充接口日志字段
-      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
+      P_LOG_REC.PACKAGE_NAME  := G_PKG_NAME;
       -- 3 填充接口日志字段
-      P_LOG_REC.REQ_MSG       := P_REQ_MSG;
+      P_LOG_REC.FUNCTION_NAME := P_API_NAME;
       -- 4 填充接口日志字段
-      P_LOG_REC.STATUS        := 'R';
+      P_LOG_REC.REQ_MSG       := P_REQ_MSG;
       -- 5 填充接口日志字段
-      P_LOG_REC.SOURCE_CODE   := P_SOURCE_CODE;
+      P_LOG_REC.STATUS        := 'R';
       -- 6 填充接口日志字段
+      P_LOG_REC.SOURCE_CODE   := P_SOURCE_CODE;
+      -- 7 填充接口日志字段
       P_LOG_REC.REQUEST_ID    := G_REQUEST_ID;
-      -- 7 写入接口日志
+      -- 8 写入接口日志
       CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG(P_CUX_ERP_2_HEC_LOG => P_LOG_REC,
                                           P_OPERATE_CODE      => 'INSERT');
    END INIT_LOG_REC;
@@ -114,7 +116,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
      V1.0      2026-05-22   vinsion           Creation
    ===============================================================*/
    PROCEDURE HANDLE_SUCCESS(P_LOG_REC     IN OUT NOCOPY CUX_ERP_2_HEC_LOG%ROWTYPE,
-                            P_RETURN_DATA IN VARCHAR2) IS
+                            P_RETURN_DATA IN CLOB) IS
    BEGIN
       -- 1 填充接口日志字段
       P_LOG_REC.RET_MSG := P_RETURN_DATA;
@@ -161,6 +163,35 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    END HANDLE_EXCEPTION;
 
    /*===============================================================
+     Program Name:   FREE_TEMP_CLOB
+     Author      :   codex
+     Created     :   2026-08-20
+     Purpose     :   释放逐条 HTTP 调用产生的临时 CLOB
+     Parameters  :
+                   in out P_CLOB             -- 待释放的临时 CLOB
+     Return      :   无
+     Description :   逐条调用场景下每条请求和响应都会产生临时 LOB，
+                     统一释放避免处理 100 条记录时累积会话资源。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-20   codex             Creation
+   ===============================================================*/
+   PROCEDURE FREE_TEMP_CLOB(P_CLOB IN OUT NOCOPY CLOB) IS
+   BEGIN
+      -- 1 检查并释放临时 CLOB
+      IF P_CLOB IS NOT NULL AND DBMS_LOB.ISTEMPORARY(P_CLOB) = 1 THEN
+         DBMS_LOB.FREETEMPORARY(P_CLOB);
+      END IF;
+      -- 2 清空定位器，避免后续重复使用已释放的 LOB
+      P_CLOB := NULL;
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 3 清理失败不影响下一条记录处理，但保留主流程继续执行
+         P_CLOB := NULL;
+   END FREE_TEMP_CLOB;
+
+   /*===============================================================
    *    Program Name:   SYNC_PAYMENT_CONFIRM
    *    Author      :   vinsion
    *    Date        :   2026-05-21
@@ -182,6 +213,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.8     2026-07-16   echizen_hua PAYMENT_TIME 改为取 AC.LAST_UPDATE_DATE
    *     V1.9     2026-07-16   echizen_hua ATTRIBUTE2 支持 SOURCE_ID 以-拼接匹配
    *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
+   *     V1.11    2026-08-20   codex        付款确认改为逐条调用接口并按逐条响应回写状态
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -309,7 +341,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
           WHERE ROWNUM <= 100;
       L_JSON_BODY     CLOB;
       L_RETURN_STATUS VARCHAR2(10);
-      L_RETURN_MSG    VARCHAR2(32767);
+      L_RETURN_MSG    CLOB;
+      L_RESPONSE_TEXT VARCHAR2(32767);
       L_RECORD_COUNT  NUMBER := 0;
       -- vinsion@2026-05-22 新增：接口级结构化日志记录变量
       L_CUX_ERP_2_HEC_LOG CUX_ERP_2_HEC_LOG%ROWTYPE;
@@ -321,32 +354,45 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       L_IS_SUCCESS    VARCHAR2(10);
       L_ERROR_MESSAGE VARCHAR2(4000);
       L_RESULT_STATUS VARCHAR2(30);
-      L_UPDATE_COUNT  NUMBER := 0;
-      -- 1.1 业务明细成功/失败计数：用于把 isSuccess=false 汇总为并发警告 RETCODE=1
+      L_ROW_UPDATE_COUNT NUMBER := 0;
+      L_UPDATE_COUNT    NUMBER := 0;
+      -- 1.1 逐条结果计数：业务失败和技术失败分别统计，技术失败保留可重试状态
       L_SUCCESS_BIZ_CNT NUMBER := 0;
       L_FAIL_BIZ_CNT    NUMBER := 0;
-      -- 1.2 解析返回 JSON 时若发生 ORA 异常，标记为 RETCODE=2
-      L_PARSE_ORA_FLAG  VARCHAR2(1) := 'N';
-      L_PARSE_ORA_MSG   VARCHAR2(4000);
+      L_TECH_FAIL_CNT   NUMBER := 0;
+      L_FAIL_TOTAL_CNT  NUMBER := 0;
+      L_LAST_TECH_ERROR VARCHAR2(4000);
+      -- 1.2 接口配置只读取一次；读取失败后缓存错误，避免每条记录重复查询
+      L_HTTP_CONFIG_ATTEMPTED BOOLEAN := FALSE;
+      L_HTTP_CONFIG_ERROR     VARCHAR2(4000);
+      -- 1.3 当前记录日志和临时 CLOB 的生命周期标记
+      L_LOG_INITIALIZED BOOLEAN := FALSE;
+      L_RECORD_HANDLED  BOOLEAN := FALSE;
    BEGIN
-      -- 2. 初始化返回值
+      -- 2. 初始化并发程序返回值
       ERRBUF  := NULL;
       RETCODE := '0';
 
-      -- 3. 拼接JSON数组请求体
-      L_JSON_BODY := '[';
+      -- 3. 游标仍最多取 100 条，但每条记录独立构造请求、调用接口和解析结果
       FOR REC IN CUR_PAYMENT_CONFIRM LOOP
          L_RECORD_COUNT := L_RECORD_COUNT + 1;
+         L_RECORD_HANDLED := FALSE;
+         L_LOG_INITIALIZED := FALSE;
+         L_RETURN_STATUS := NULL;
+         L_RETURN_MSG := NULL;
+         L_RESP_JSON := NULL;
+         L_DATA_LIST := NULL;
+         L_DATA_ITEM := NULL;
+         L_BIZ_CODE := NULL;
+         L_IS_SUCCESS := NULL;
+         L_ERROR_MESSAGE := NULL;
+         L_RESULT_STATUS := NULL;
+         L_ROW_UPDATE_COUNT := 0;
 
-         -- 3.1 多条记录之间添加逗号分隔
-         IF L_RECORD_COUNT > 1 THEN
-            L_JSON_BODY := L_JSON_BODY || ',';
-         END IF;
-
-         -- 3.2 拼接单条JSON对象，字段值中的双引号需转义避免破坏JSON结构
-         L_JSON_BODY := L_JSON_BODY || '{' || '"businessCode":"' ||
+         -- 3.1 每条记录单独封装为一个一元素 JSON 数组，保持原业务字段口径
+         L_JSON_BODY := '[' || '{' || '"businessCode":"' ||
                         REPLACE(NVL(REC.BUSINESS_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
-                        -- 3.2.1 corporateFlag 默认空值 null，不再固定 true
+                        -- 3.1.1 corporateFlag 默认空值 null，不再固定 true
                         '"comment":"",' || '"corporateFlag":null,' ||
                         '"createPaymentJournal":true,' || '"documentCompanyCode":"' ||
                         REPLACE(NVL(REC.DOCUMENT_COMPANY_CODE, ''), CHR(34), CHR(92) || CHR(34)) || '",' ||
@@ -355,106 +401,133 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                         '"orderType":' || NVL(REC.ORDER_TYPE, '0') || ',' ||
                         '"payAccountNumber":"",' || '"payCompanyCode":"",' || '"paymentTime":"' ||
                         NVL(REC.PAYMENT_TIME, '') || ' 23:59:59"' || ',' || '"docType":"' ||
-                        REPLACE(NVL(REC.DOC_TYPE, ''), CHR(34), CHR(92) || CHR(34))  || '"}';
-      END LOOP;
-      L_JSON_BODY := L_JSON_BODY || ']';
+                        REPLACE(NVL(REC.DOC_TYPE, ''), CHR(34), CHR(92) || CHR(34)) || '"}' || ']';
 
-      -- 3.3 vinsion@2026-06-02 修改：拼接完请求参数后再新增日志，同时将请求参数写入 REQ_MSG
-      -- 原因：原逻辑先新增日志再UPDATE回写REQ_MSG，改为拼接完参数后一次性写入，
-      --       减少一次UPDATE操作，且日志新增时即包含完整请求报文
-      IF L_RECORD_COUNT = 0 THEN
-         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
-                      P_REQ_MSG     => NULL,
-                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
-                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
-      ELSE
+         -- 3.2 每条调用单独落一条接口日志，便于按业务号重试和追踪
          INIT_LOG_REC(P_API_NAME    => L_API_NAME,
                       P_REQ_MSG     => L_JSON_BODY,
                       P_SOURCE_CODE => 'PAYMENT_CONFIRM',
                       P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
-      END IF;
+         L_LOG_INITIALIZED := TRUE;
 
-      -- 4. 判断是否有数据需要推送
-      IF L_RECORD_COUNT = 0 THEN
-         ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
-         -- 4.1 无数据时更新日志为成功
-         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
-                        P_RETURN_DATA => ERRBUF);
-         RETURN;
-      END IF;
-
-      -- 5.0 从快码读取付款确认接口地址，避免环境地址和 clientId 写死在包内。
-      SELECT MAX(CASE
-                    WHEN LOWER(FLV.MEANING) = 'url' THEN
-                     TRIM(FLV.DESCRIPTION)
-                 END),
-             MAX(CASE
-                    WHEN LOWER(FLV.MEANING) = 'clientid' THEN
-                     TRIM(FLV.DESCRIPTION)
-                 END)
-        INTO L_HTTP_BASE_URL,
-             L_HTTP_CLIENT_ID
-        FROM FND_LOOKUP_VALUES_VL FLV
-       WHERE FLV.LOOKUP_TYPE = 'CUX_ERP_2_HEC_HTTP'
-         AND FLV.ENABLED_FLAG = 'Y'
-         AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FLV.START_DATE_ACTIVE), TRUNC(SYSDATE))
-                                AND NVL(TRUNC(FLV.END_DATE_ACTIVE), TRUNC(SYSDATE));
-      IF L_HTTP_BASE_URL IS NULL OR L_HTTP_CLIENT_ID IS NULL THEN
-         RAISE_APPLICATION_ERROR(-20001,
-                                 '付款确认接口快码 CUX_ERP_2_HEC_HTTP 缺少 url 或 clientid 配置');
-      END IF;
-      L_HTTP_URL := L_HTTP_BASE_URL || 'clientId=' || L_HTTP_CLIENT_ID;
-      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '付款确认接口地址已从快码 CUX_ERP_2_HEC_HTTP 获取',
-                                           P_MODULE => L_API_NAME,
-                                           P_PACKAGE_NAME => G_PKG_NAME);
-
-      -- 5. 调用HTTP POST接口推送JSON数据
-      -- vinsion@2026-05-22 改为调用 SEND_HTTP_POST4，支持 JSON 响应码解析
-      -- 5.1 设置 HTTP 传输超时 60 秒，避免网络不通时无限挂起导致日志无法闭环
-      UTL_HTTP.SET_TRANSFER_TIMEOUT(60);
-      BEGIN
-         CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
-                                           P_JSON_PARAMS   => L_JSON_BODY,
-                                           X_RETURN_STATUS => L_RETURN_STATUS,
-                                           X_RETURN_MSG    => L_RETURN_MSG);
-      EXCEPTION
-         WHEN UTL_HTTP.REQUEST_FAILED THEN
-            L_RETURN_STATUS := 'E';
-            L_RETURN_MSG    := 'HTTP请求失败：' || SQLERRM;
-         WHEN UTL_HTTP.TOO_MANY_REQUESTS THEN
-            L_RETURN_STATUS := 'E';
-            L_RETURN_MSG    := 'HTTP请求过多：' || SQLERRM;
-         WHEN OTHERS THEN
-            L_RETURN_STATUS := 'E';
-            L_RETURN_MSG    := 'HTTP调用异常：' || SQLERRM;
-      END;
-
-      -- 6. 根据接口返回状态处理结果
-      IF L_RETURN_STATUS = 'S' THEN
-         -- 6.1 vinsion@2026-06-02 新增：解析第三方接口返回 JSON，按 businessCode 回写 CUX_PAYMENT_SCHEDULES
-         -- 原因：接口返回每条记录的 isSuccess 和 errorMessage，需逐条回写到付款计划表
-         -- 使用 PLJSON 库：JSON=PLJSON, JSON_LIST=PLJSON_LIST, JSON_EXT 解析字段
          BEGIN
-            L_RESP_JSON := JSON(L_RETURN_MSG);
-            L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
-            FOR I IN 1 .. L_DATA_LIST.COUNT LOOP
-               -- vinsion@2026-06-02 修正：PLJSON_LIST.GET 返回 PLJSON_VALUE，需用 JSON() 构造器转为对象
-               L_DATA_ITEM    := JSON(L_DATA_LIST.GET(I));
-               L_BIZ_CODE     := JSON_EXT.GET_STRING(L_DATA_ITEM, 'businessCode');
-               -- vinsion@2026-06-02 修正：isSuccess 为布尔类型，GET_STRING 返回空，改用 .GET().TO_CHAR
-               L_IS_SUCCESS   := NVL(L_DATA_ITEM.GET('isSuccess').TO_CHAR, 'false');
-               L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
+            -- 4. 首条记录时读取接口快码，后续记录复用同一接口配置
+            IF NOT L_HTTP_CONFIG_ATTEMPTED THEN
+               L_HTTP_CONFIG_ATTEMPTED := TRUE;
+               BEGIN
+                  SELECT MAX(CASE
+                                WHEN LOWER(FLV.MEANING) = 'url' THEN
+                                 TRIM(FLV.DESCRIPTION)
+                             END),
+                         MAX(CASE
+                                WHEN LOWER(FLV.MEANING) = 'clientid' THEN
+                                 TRIM(FLV.DESCRIPTION)
+                             END)
+                    INTO L_HTTP_BASE_URL,
+                         L_HTTP_CLIENT_ID
+                    FROM FND_LOOKUP_VALUES_VL FLV
+                   WHERE FLV.LOOKUP_TYPE = 'CUX_ERP_2_HEC_HTTP'
+                     AND FLV.ENABLED_FLAG = 'Y'
+                     AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(FLV.START_DATE_ACTIVE), TRUNC(SYSDATE))
+                                            AND NVL(TRUNC(FLV.END_DATE_ACTIVE), TRUNC(SYSDATE));
+                  IF L_HTTP_BASE_URL IS NULL OR L_HTTP_CLIENT_ID IS NULL THEN
+                     RAISE_APPLICATION_ERROR(-20001,
+                                             '付款确认接口快码 CUX_ERP_2_HEC_HTTP 缺少 url 或 clientid 配置');
+                  END IF;
+                  L_HTTP_URL := L_HTTP_BASE_URL || 'clientId=' || L_HTTP_CLIENT_ID;
+                  UTL_HTTP.SET_TRANSFER_TIMEOUT(60);
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => '付款确认接口地址已从快码 CUX_ERP_2_HEC_HTTP 获取',
+                     P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+               EXCEPTION
+                  WHEN OTHERS THEN
+                     L_HTTP_CONFIG_ERROR := SUBSTR('付款确认接口配置读取失败：' || SQLCODE || '-' || SQLERRM,
+                                                   1, 3900);
+               END;
+            END IF;
 
-               -- 6.1.1 isSuccess 枚举映射：true → SUCCESS，false → ERROR，并累计业务结果
-               IF L_IS_SUCCESS = 'true' THEN
-                  L_RESULT_STATUS    := 'SUCCESS';
-                  L_SUCCESS_BIZ_CNT  := L_SUCCESS_BIZ_CNT + 1;
-               ELSE
-                  L_RESULT_STATUS    := 'ERROR';
-                  L_FAIL_BIZ_CNT     := L_FAIL_BIZ_CNT + 1;
+            IF L_HTTP_CONFIG_ERROR IS NOT NULL THEN
+               RAISE_APPLICATION_ERROR(-20002, SUBSTR(L_HTTP_CONFIG_ERROR, 1, 1900));
+            END IF;
+
+            -- 5. 调用一次 HTTP POST；异常只影响当前记录，后续记录继续处理
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '付款确认逐条调用开始，序号=' || L_RECORD_COUNT ||
+                        '，businessCode=' || NVL(REC.BUSINESS_CODE, '<空>'),
+               P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            BEGIN
+               CUX_ERP_2_HEC_PUB.SEND_HTTP_POST4(P_REQURL        => L_HTTP_URL,
+                                                 P_JSON_PARAMS   => L_JSON_BODY,
+                                                 X_RETURN_STATUS => L_RETURN_STATUS,
+                                                 X_RETURN_MSG    => L_RETURN_MSG);
+            EXCEPTION
+               WHEN UTL_HTTP.REQUEST_FAILED THEN
+                  L_RETURN_STATUS := 'E';
+                  L_RETURN_MSG := 'HTTP请求失败：' || SQLERRM;
+               WHEN UTL_HTTP.TOO_MANY_REQUESTS THEN
+                  L_RETURN_STATUS := 'E';
+                  L_RETURN_MSG := 'HTTP请求过多：' || SQLERRM;
+               WHEN OTHERS THEN
+                  L_RETURN_STATUS := 'E';
+                  L_RETURN_MSG := 'HTTP调用异常：' || SQLERRM;
+            END;
+
+            -- 6. HTTP/中台外层失败属于技术失败，不回写付款计划状态，保留下一次重试机会
+            IF NVL(L_RETURN_STATUS, 'E') <> 'S' THEN
+               L_LAST_TECH_ERROR := SUBSTR(L_API_NAME || '，businessCode=' ||
+                                           NVL(REC.BUSINESS_CODE, '<空>') ||
+                                           '，HTTP返回状态=' || NVL(L_RETURN_STATUS, '<空>') ||
+                                           '，错误消息=' ||
+                                           NVL(DBMS_LOB.SUBSTR(L_RETURN_MSG, 1000, 1),
+                                               '<HTTP接口未返回错误详情>'),
+                                           1, 3900);
+               L_TECH_FAIL_CNT  := L_TECH_FAIL_CNT + 1;
+               L_FAIL_TOTAL_CNT := L_FAIL_TOTAL_CNT + 1;
+               HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                                P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
+                                P_RETURN_MESG   => L_LAST_TECH_ERROR);
+               L_LOG_INITIALIZED := FALSE;
+               L_RECORD_HANDLED := TRUE;
+            ELSE
+               -- 7. 逐条解析响应，必须得到当前 businessCode 对应的一条 data 明细
+               L_RESPONSE_TEXT := DBMS_LOB.SUBSTR(L_RETURN_MSG, 32767, 1);
+               L_RESP_JSON := JSON(L_RESPONSE_TEXT);
+               L_DATA_LIST := JSON_EXT.GET_JSON_LIST(L_RESP_JSON, 'data');
+               IF L_DATA_LIST IS NULL THEN
+                  RAISE_APPLICATION_ERROR(-20003, '付款确认响应缺少 data 数组');
+               END IF;
+               IF L_DATA_LIST.COUNT <> 1 THEN
+                  RAISE_APPLICATION_ERROR(-20004,
+                                          '付款确认逐条响应 data 数量异常，实际数量=' ||
+                                          L_DATA_LIST.COUNT);
                END IF;
 
-               -- 6.1.2 按 businessCode 关联 CUX_PAYMENT_SCHEDULES 回写处理结果
+               L_DATA_ITEM := JSON(L_DATA_LIST.GET(1));
+               L_BIZ_CODE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'businessCode');
+               IF NVL(L_BIZ_CODE, '#') <> NVL(REC.BUSINESS_CODE, '#') THEN
+                  RAISE_APPLICATION_ERROR(-20005,
+                                          '付款确认响应 businessCode 不匹配，请求=' ||
+                                          NVL(REC.BUSINESS_CODE, '<空>') ||
+                                          '，响应=' || NVL(L_BIZ_CODE, '<空>'));
+               END IF;
+
+               -- 7.1 isSuccess 是布尔值，统一转小写后只接受 true/false 两种结果
+               L_IS_SUCCESS := LOWER(NVL(L_DATA_ITEM.GET('isSuccess').TO_CHAR, '#'));
+               IF L_IS_SUCCESS NOT IN ('true', 'false') THEN
+                  RAISE_APPLICATION_ERROR(-20006,
+                                          '付款确认响应 isSuccess 非法，businessCode=' ||
+                                          NVL(REC.BUSINESS_CODE, '<空>') ||
+                                          '，值=' || L_IS_SUCCESS);
+               END IF;
+               L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
+
+               -- 7.2 true 回写 SUCCESS；false 回写 ERROR 和接口业务错误信息
+               IF L_IS_SUCCESS = 'true' THEN
+                  L_RESULT_STATUS := 'SUCCESS';
+               ELSE
+                  L_RESULT_STATUS := 'ERROR';
+               END IF;
+
                UPDATE CUX_PAYMENT_SCHEDULES CPS
                   SET CPS.PAYMENT_RESULT_STATUS  = L_RESULT_STATUS,
                       CPS.PAYMENT_RESULT_MESSAGE = L_ERROR_MESSAGE,
@@ -462,92 +535,110 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                 WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
                   AND CPS.SOURCE_CODE = G_DOC_SOURCE
                   AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
-               L_UPDATE_COUNT := L_UPDATE_COUNT + SQL%ROWCOUNT;
+               L_ROW_UPDATE_COUNT := SQL%ROWCOUNT;
+               L_UPDATE_COUNT := L_UPDATE_COUNT + L_ROW_UPDATE_COUNT;
+               IF L_IS_SUCCESS = 'true' THEN
+                  L_SUCCESS_BIZ_CNT := L_SUCCESS_BIZ_CNT + 1;
+               ELSE
+                  L_FAIL_BIZ_CNT   := L_FAIL_BIZ_CNT + 1;
+                  L_FAIL_TOTAL_CNT := L_FAIL_TOTAL_CNT + 1;
+               END IF;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                  P_MSG => '付款确认回写，businessCode=' || L_BIZ_CODE ||
+                  P_MSG => '付款确认逐条回写，序号=' || L_RECORD_COUNT ||
+                           '，businessCode=' || L_BIZ_CODE ||
                            '，isSuccess=' || L_IS_SUCCESS ||
                            '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<空>') ||
-                           '，更新行数=' || SQL%ROWCOUNT,
+                           '，更新行数=' || L_ROW_UPDATE_COUNT,
                   P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
-            END LOOP;
+
+               -- 7.3 接口调用成功时日志状态为成功，保留完整单条响应 CLOB
+               HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                              P_RETURN_DATA => L_RETURN_MSG);
+               L_LOG_INITIALIZED := FALSE;
+               L_RECORD_HANDLED := TRUE;
+            END IF;
          EXCEPTION
             WHEN OTHERS THEN
-               -- 6.1.3 解析返回 JSON 发生 ORA 异常时标记，外层汇总为 RETCODE=2
-               L_PARSE_ORA_FLAG := 'Y';
-               L_PARSE_ORA_MSG  := '解析付款确认返回JSON异常：' || SQLCODE || '-' || SQLERRM;
-               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                  P_MSG => L_PARSE_ORA_MSG,
-                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+               -- 8. JSON、回写或 Oracle 异常均为技术失败，不改变付款计划结果状态
+               IF NOT L_RECORD_HANDLED THEN
+                  L_LAST_TECH_ERROR := SUBSTR(L_API_NAME || '，businessCode=' ||
+                                              NVL(REC.BUSINESS_CODE, '<空>') ||
+                                              '，技术处理失败：' || SQLCODE || '-' || SQLERRM || '-' ||
+                                              DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                              1, 3900);
+                  L_TECH_FAIL_CNT  := L_TECH_FAIL_CNT + 1;
+                  L_FAIL_TOTAL_CNT := L_FAIL_TOTAL_CNT + 1;
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                     P_MSG => L_LAST_TECH_ERROR,
+                     P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+                  IF L_LOG_INITIALIZED THEN
+                     HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                                      P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
+                                      P_RETURN_MESG   => L_LAST_TECH_ERROR);
+                     L_LOG_INITIALIZED := FALSE;
+                  END IF;
+               END IF;
          END;
 
-         -- 6.2 按业务明细结果汇总并发返回码：
-         --     0=全部业务成功；1=存在业务失败(含全部失败)；2=仅ORA异常
-         IF L_PARSE_ORA_FLAG = 'Y' THEN
-            ERRBUF  := L_API_NAME || ' ' || L_PARSE_ORA_MSG ||
-                       '，推送记录数=' || L_RECORD_COUNT ||
-                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
-                       '，业务失败=' || L_FAIL_BIZ_CNT ||
-                       '，回写行数=' || L_UPDATE_COUNT;
-            RETCODE := '2';
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
-            HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
-                             P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
-                             P_RETURN_MESG   => ERRBUF);
-         ELSIF L_FAIL_BIZ_CNT > 0 THEN
-            ERRBUF  := L_API_NAME || ' 推送完成但存在业务失败，推送记录数=' || L_RECORD_COUNT ||
-                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
-                       '，业务失败=' || L_FAIL_BIZ_CNT ||
-                       '，回写行数=' || L_UPDATE_COUNT ||
-                       '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
-            RETCODE := '1';
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
-                                                 P_MODULE => L_API_NAME,
-                                                 P_PACKAGE_NAME => G_PKG_NAME);
-            -- 6.2.1 HTTP/中台通道成功，仅业务明细失败，接口日志仍按成功闭环并保留返回报文
-            HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
-                           P_RETURN_DATA => ERRBUF);
-         ELSE
-            ERRBUF  := L_API_NAME || ' 推送成功，推送记录数=' || L_RECORD_COUNT ||
-                       '，业务成功=' || L_SUCCESS_BIZ_CNT ||
-                       '，业务失败=' || L_FAIL_BIZ_CNT ||
-                       '，回写行数=' || L_UPDATE_COUNT ||
-                       '，返回消息=' || SUBSTR(L_RETURN_MSG, 1, 500);
-            RETCODE := '0';
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
-            HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
-                           P_RETURN_DATA => ERRBUF);
-         END IF;
-      ELSE
-         -- vinsion@2026-06-02 修改：推送失败时错误信息写入 ERR_MSG，STATUS 设为 E
-         -- 原逻辑把错误信息写到 REQ_MSG 且没有更新 STATUS；改为通过 HANDLE_EXCEPTION
-         -- 统一写入 ERR_MSG 和 STATUS=E，REQ_MSG 保留请求报文不变
-         ERRBUF  := L_API_NAME || ' 推送失败，记录数=' || L_RECORD_COUNT ||
-                    '，HTTP返回状态=' || L_RETURN_STATUS ||
-                    '，错误消息=' || NVL(SUBSTR(L_RETURN_MSG, 1, 1000), '<HTTP接口未返回错误详情>');
-         -- 6.3 通道失败默认警告 RETCODE=1；仅消息中含 ORA- 时按错误 RETCODE=2
-         IF INSTR(UPPER(NVL(L_RETURN_MSG, '')), 'ORA-') > 0 THEN
-            RETCODE := '2';
-         ELSE
-            RETCODE := '1';
-         END IF;
+         -- 9. 释放当前记录请求和响应临时 CLOB，再进入下一条记录
+         FREE_TEMP_CLOB(L_RETURN_MSG);
+         FREE_TEMP_CLOB(L_JSON_BODY);
+      END LOOP;
+
+      -- 10. 无候选数据时保留原有成功语义，并写一条空请求日志
+      IF L_RECORD_COUNT = 0 THEN
+         ERRBUF := L_API_NAME || ' 没有需要推送的付款确认数据';
+         INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                      P_REQ_MSG     => NULL,
+                      P_SOURCE_CODE => 'PAYMENT_CONFIRM',
+                      P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+         HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                        P_RETURN_DATA => ERRBUF);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
-         -- 6.3.1 推送失败时更新日志
-         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
-                          P_RETURN_STATUS => FND_API.G_RET_STS_ERROR,
-                          P_RETURN_MESG   => ERRBUF);
+         RETURN;
       END IF;
 
-   -- 7. 异常分支：仅 ORA/未捕获异常回写 RETCODE=2，与业务警告 RETCODE=1 区分
+      -- 11. 汇总逐条结果：技术失败优先返回 2，只有业务失败返回 1，全成功返回 0
+      IF L_TECH_FAIL_CNT > 0 THEN
+         RETCODE := '2';
+      ELSIF L_FAIL_BIZ_CNT > 0 THEN
+         RETCODE := '1';
+      ELSE
+         RETCODE := '0';
+      END IF;
+      ERRBUF := SUBSTR(L_API_NAME || ' 逐条推送完成，候选记录=' || L_RECORD_COUNT ||
+                       '，成功=' || L_SUCCESS_BIZ_CNT ||
+                       '，业务失败=' || L_FAIL_BIZ_CNT ||
+                       '，技术失败=' || L_TECH_FAIL_CNT ||
+                       '，失败总数=' || L_FAIL_TOTAL_CNT ||
+                       '，回写行数=' || L_UPDATE_COUNT,
+                       1, 3500);
+      IF L_LAST_TECH_ERROR IS NOT NULL THEN
+         ERRBUF := SUBSTR(ERRBUF || '，最后技术错误=' || L_LAST_TECH_ERROR, 1, 3900);
+      END IF;
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+   -- 12. 兜底异常：记录系统错误并保持 RETCODE=2
    EXCEPTION
       WHEN OTHERS THEN
-         ERRBUF  := L_API_NAME || ' 异常：' || SQLCODE || '-' || SQLERRM;
+         ERRBUF := SUBSTR(L_API_NAME || ' 异常：' || SQLCODE || '-' || SQLERRM || '-' ||
+                          DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                          1, 3900);
          RETCODE := '2';
-         -- 7.1 ORA 异常时更新日志状态为失败
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
-         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
-                          P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
-                          P_RETURN_MESG   => ERRBUF);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         IF L_LOG_INITIALIZED THEN
+            HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                             P_RETURN_STATUS => FND_API.G_RET_STS_UNEXP_ERROR,
+                             P_RETURN_MESG   => ERRBUF);
+         END IF;
+         FREE_TEMP_CLOB(L_RETURN_MSG);
+         FREE_TEMP_CLOB(L_JSON_BODY);
    END SYNC_PAYMENT_CONFIRM;
 END CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG;
 /

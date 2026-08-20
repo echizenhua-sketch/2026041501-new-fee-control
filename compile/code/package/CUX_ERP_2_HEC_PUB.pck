@@ -94,10 +94,10 @@
                              P_JSON_PARAMS   IN CLOB,
                              X_RETURN_STATUS OUT VARCHAR2,
                              X_RETURN_MSG    OUT VARCHAR2);
-   PROCEDURE SEND_HTTP_POST4(P_REQURL        IN VARCHAR2,
-                             P_JSON_PARAMS   IN CLOB,
-                             X_RETURN_STATUS OUT VARCHAR2,
-                             X_RETURN_MSG    OUT VARCHAR2);
+    PROCEDURE SEND_HTTP_POST4(P_REQURL        IN VARCHAR2,
+                              P_JSON_PARAMS   IN CLOB,
+                              X_RETURN_STATUS OUT VARCHAR2,
+                              X_RETURN_MSG    OUT CLOB);
 
    PROCEDURE SEND_HTTP_POST2(P_REQURL        IN VARCHAR2,
                              P_JSON_PARAMS   IN CLOB,
@@ -603,39 +603,47 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-15    echizen        Creation
-   ===============================================================*/
+     V1.1      2026-08-20    codex          响应按块读取到 CLOB，避免批量响应溢出 VARCHAR2 缓冲区
+    ===============================================================*/
    PROCEDURE SEND_HTTP_POST4(P_REQURL        IN VARCHAR2,
                              P_JSON_PARAMS   IN CLOB,
                              X_RETURN_STATUS OUT VARCHAR2,
-                             X_RETURN_MSG    OUT VARCHAR2) IS
+                             X_RETURN_MSG    OUT CLOB) IS
       L_API_NAME CONSTANT VARCHAR2(30) := 'SEND_HTTP_POST';
       REQ       UTL_HTTP.REQ;
       RESP      UTL_HTTP.RESP;
-      V_RETURN  VARCHAR2(8000); -- 存放返回值
-      V_ERR_MSG VARCHAR2(2048); -- 存放异常信息
       L_LENGTH  NUMBER;
-   
-      L_BLOB         BLOB;
-      L_DEST_OFFSET  NUMBER := 1;
-      L_SRC_OFFSET   NUMBER := 1;
-      L_LANG_CONTEXT NUMBER := 0;
-      L_CSID         NUMBER := 0;
-      L_WARNING      NUMBER;
-      AMT_TO_READ    INTEGER := 1;
-      OFFSET         INTEGER := 1;
-      L_RAW_DATA     RAW(512);
-      L_RETURN_JSON  JSON;
-      L_RESP_CODE    VARCHAR2(100);
+
+      L_BLOB          BLOB;
+      L_BLOB_TEMP     BOOLEAN := FALSE;
+      L_DEST_OFFSET   NUMBER := 1;
+      L_SRC_OFFSET    NUMBER := 1;
+      L_LANG_CONTEXT  NUMBER := 0;
+      L_CSID          NUMBER := 0;
+      L_WARNING       NUMBER;
+      L_AMOUNT        INTEGER := 1;
+      L_OFFSET        INTEGER := 1;
+      L_RAW_DATA      RAW(512);
+
+      L_RETURN_JSON     JSON;
+      L_RESP_CODE       VARCHAR2(100);
+      L_RESPONSE_CLOB   CLOB;
+      L_RESPONSE_ERROR  CLOB;
+      L_RESPONSE_CHUNK  VARCHAR2(32767);
+      L_RESPONSE_TEXT   VARCHAR2(32767);
+      L_RESPONSE_PREFIX VARCHAR2(100);
+      L_RESPONSE_OPEN   BOOLEAN := FALSE;
    BEGIN
       BEGIN
+         -- 1. 初始化返回值并创建 HTTP 请求
          X_RETURN_STATUS := 'S';
-         -- 创建请求
+         X_RETURN_MSG    := NULL;
          REQ := UTL_HTTP.BEGIN_REQUEST(P_REQURL, 'POST');
-      
          UTL_HTTP.SET_HEADER(REQ, 'content-type', 'application/json;charset=UTF8');
-      
+
+         -- 2. 将 CLOB 请求体转换为 BLOB，并按 512 字节分块发送
          DBMS_LOB.CREATETEMPORARY(L_BLOB, FALSE);
-         --dbms_lob.createtemporary(lob_loc => l_blob, cache => false);
+         L_BLOB_TEMP := TRUE;
          DBMS_LOB.CONVERTTOBLOB(DEST_LOB     => L_BLOB,
                                 SRC_CLOB     => P_JSON_PARAMS,
                                 AMOUNT       => DBMS_LOB.LOBMAXSIZE,
@@ -644,65 +652,134 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_2_HEC_PUB" IS
                                 BLOB_CSID    => L_CSID,
                                 LANG_CONTEXT => L_LANG_CONTEXT,
                                 WARNING      => L_WARNING);
-      
-         L_LENGTH := LENGTHB(L_BLOB);
-         --DBMS_OUTPUT.PUT_LINE('byte length:' || L_LENGTH);
-      
+         L_LENGTH := DBMS_LOB.GETLENGTH(L_BLOB);
          UTL_HTTP.SET_HEADER(REQ, 'Content-Length', L_LENGTH);
-      
-         FOR I IN 0 .. CEIL(L_LENGTH / 512) - 1
-         LOOP
+
+         FOR I IN 0 .. CEIL(L_LENGTH / 512) - 1 LOOP
             BEGIN
-               AMT_TO_READ := 512; -- Set it all the time. DBMS_LOB.read() may overwrite.
-               OFFSET      := I * 512 + 1;
-               -- Read bytes into the raw buffer
-               DBMS_LOB.READ(L_BLOB, AMT_TO_READ, OFFSET, L_RAW_DATA);
-            
+               L_AMOUNT := 512;
+               L_OFFSET := I * 512 + 1;
+               DBMS_LOB.READ(L_BLOB, L_AMOUNT, L_OFFSET, L_RAW_DATA);
                UTL_HTTP.WRITE_RAW(R => REQ, DATA => L_RAW_DATA);
             EXCEPTION
                WHEN NO_DATA_FOUND THEN
                   EXIT;
             END;
          END LOOP;
-      
-         -- 发送请求并获取响应
+
+         -- 3. 获取响应，并释放已经发送完毕的请求体临时 BLOB
          RESP := UTL_HTTP.GET_RESPONSE(REQ);
-      
-         -- 检查响应状态码
+         L_RESPONSE_OPEN := TRUE;
+         IF L_BLOB_TEMP THEN
+            DBMS_LOB.FREETEMPORARY(L_BLOB);
+            L_BLOB_TEMP := FALSE;
+         END IF;
+
+         -- 4. 分块读取响应正文，避免把完整响应放入 VARCHAR2
+         DBMS_LOB.CREATETEMPORARY(L_RESPONSE_CLOB, TRUE);
+         BEGIN
+            LOOP
+               L_RESPONSE_CHUNK := NULL;
+               UTL_HTTP.READ_TEXT(RESP, L_RESPONSE_CHUNK, 32767);
+               IF L_RESPONSE_CHUNK IS NOT NULL THEN
+                  DBMS_LOB.WRITEAPPEND(L_RESPONSE_CLOB,
+                                       LENGTH(L_RESPONSE_CHUNK),
+                                       L_RESPONSE_CHUNK);
+               END IF;
+            END LOOP;
+         EXCEPTION
+            WHEN UTL_HTTP.END_OF_BODY THEN
+               NULL;
+         END;
+
+         -- 5. HTTP 200 时只校验中台外层 code，完整正文交由调用方解析 data
          IF RESP.STATUS_CODE = 200 THEN
-            -- 读取响应文本
-            --UTL_HTTP.READ_TEXT(RESP, X_RETURN_MSG, LENGTH(X_RETURN_MSG));
-            UTL_HTTP.READ_RAW(RESP, X_RETURN_MSG, LENGTH(X_RETURN_MSG));
-         
-            X_RETURN_MSG  := UTL_RAW.CAST_TO_VARCHAR2(X_RETURN_MSG);
-            L_RETURN_JSON := JSON(X_RETURN_MSG);
-            L_RESP_CODE   := JSON_EXT.GET_STRING(L_RETURN_JSON, 'code');
-            IF L_RESP_CODE <> '200' THEN
+            L_RESPONSE_TEXT := DBMS_LOB.SUBSTR(L_RESPONSE_CLOB, 32767, 1);
+            L_RETURN_JSON  := JSON(L_RESPONSE_TEXT);
+            L_RESP_CODE    := JSON_EXT.GET_STRING(L_RETURN_JSON, 'code');
+            IF NVL(L_RESP_CODE, '#') <> '200' THEN
                X_RETURN_STATUS := 'E';
             END IF;
-            -- 关闭响应
-            UTL_HTTP.END_RESPONSE(RESP);
          ELSE
-            -- 错误处理
-            X_RETURN_STATUS := 'E';
-            UTL_HTTP.READ_TEXT(RESP, X_RETURN_MSG, LENGTH(X_RETURN_MSG));
-            X_RETURN_MSG := '网络访问错误,错误：' || X_RETURN_MSG;
-            UTL_HTTP.END_RESPONSE(RESP);
+            -- 6. 非 HTTP 200 返回技术错误，保留完整响应正文供调用方记录
+            X_RETURN_STATUS   := 'E';
+            L_RESPONSE_PREFIX := '网络访问错误,错误：';
+            DBMS_LOB.CREATETEMPORARY(L_RESPONSE_ERROR, TRUE);
+            DBMS_LOB.WRITEAPPEND(L_RESPONSE_ERROR,
+                                 LENGTH(L_RESPONSE_PREFIX),
+                                 L_RESPONSE_PREFIX);
+            DBMS_LOB.APPEND(L_RESPONSE_ERROR, L_RESPONSE_CLOB);
          END IF;
-      
-         --打印响应文本
-         --PUT_LOG(X_RETURN_MSG);
+
+         -- 7. 关闭 HTTP 响应后，将响应 CLOB 的所有权交给调用方
+         UTL_HTTP.END_RESPONSE(RESP);
+         L_RESPONSE_OPEN := FALSE;
+         IF RESP.STATUS_CODE = 200 THEN
+            X_RETURN_MSG := L_RESPONSE_CLOB;
+            L_RESPONSE_CLOB := NULL;
+         ELSE
+            X_RETURN_MSG := L_RESPONSE_ERROR;
+            L_RESPONSE_ERROR := NULL;
+         END IF;
+
+         -- 8. 释放本地仍持有的临时 LOB
+         IF L_RESPONSE_CLOB IS NOT NULL AND
+            DBMS_LOB.ISTEMPORARY(L_RESPONSE_CLOB) = 1 THEN
+            DBMS_LOB.FREETEMPORARY(L_RESPONSE_CLOB);
+         END IF;
+         IF L_RESPONSE_ERROR IS NOT NULL AND
+            DBMS_LOB.ISTEMPORARY(L_RESPONSE_ERROR) = 1 THEN
+            DBMS_LOB.FREETEMPORARY(L_RESPONSE_ERROR);
+         END IF;
       EXCEPTION
-         -- 异常处理
          WHEN UTL_HTTP.REQUEST_FAILED THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MSG    := L_API_NAME || '-SQLERRM:' || SQLERRM || '-' ||
-                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
+            IF L_RESPONSE_OPEN THEN
+               UTL_HTTP.END_RESPONSE(RESP);
+               L_RESPONSE_OPEN := FALSE;
+            END IF;
+            IF L_BLOB_TEMP THEN
+               DBMS_LOB.FREETEMPORARY(L_BLOB);
+               L_BLOB_TEMP := FALSE;
+            END IF;
+            IF L_RESPONSE_CLOB IS NOT NULL AND
+               DBMS_LOB.ISTEMPORARY(L_RESPONSE_CLOB) = 1 THEN
+               DBMS_LOB.FREETEMPORARY(L_RESPONSE_CLOB);
+            END IF;
+            IF L_RESPONSE_ERROR IS NOT NULL AND
+               DBMS_LOB.ISTEMPORARY(L_RESPONSE_ERROR) = 1 THEN
+               DBMS_LOB.FREETEMPORARY(L_RESPONSE_ERROR);
+            END IF;
+            IF X_RETURN_MSG IS NOT NULL AND
+               DBMS_LOB.ISTEMPORARY(X_RETURN_MSG) = 1 THEN
+               DBMS_LOB.FREETEMPORARY(X_RETURN_MSG);
+            END IF;
+            X_RETURN_MSG := L_API_NAME || '-SQLERRM:' || SQLERRM || '-' ||
+                            DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
          WHEN OTHERS THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MSG    := L_API_NAME || '-SQLERRM:' || SQLERRM || '-' ||
-                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
-            UTL_HTTP.END_RESPONSE(RESP);
+            IF L_RESPONSE_OPEN THEN
+               UTL_HTTP.END_RESPONSE(RESP);
+               L_RESPONSE_OPEN := FALSE;
+            END IF;
+            IF L_BLOB_TEMP THEN
+               DBMS_LOB.FREETEMPORARY(L_BLOB);
+               L_BLOB_TEMP := FALSE;
+            END IF;
+            IF L_RESPONSE_CLOB IS NOT NULL AND
+               DBMS_LOB.ISTEMPORARY(L_RESPONSE_CLOB) = 1 THEN
+               DBMS_LOB.FREETEMPORARY(L_RESPONSE_CLOB);
+            END IF;
+            IF L_RESPONSE_ERROR IS NOT NULL AND
+               DBMS_LOB.ISTEMPORARY(L_RESPONSE_ERROR) = 1 THEN
+               DBMS_LOB.FREETEMPORARY(L_RESPONSE_ERROR);
+            END IF;
+            IF X_RETURN_MSG IS NOT NULL AND
+               DBMS_LOB.ISTEMPORARY(X_RETURN_MSG) = 1 THEN
+               DBMS_LOB.FREETEMPORARY(X_RETURN_MSG);
+            END IF;
+            X_RETURN_MSG := L_API_NAME || '-SQLERRM:' || SQLERRM || '-' ||
+                            DBMS_UTILITY.FORMAT_ERROR_BACKTRACE;
       END;
    END SEND_HTTP_POST4;
 
