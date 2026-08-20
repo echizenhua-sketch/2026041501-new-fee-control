@@ -83,7 +83,7 @@ UPDATE CUX_PAYMENT_SCHEDULES CPS
 
 1. 当前 UPDATE CPS 的 `APS_PAYMENT_NUM` 非空时，验证其在当前 `INVOICE_ID` 下唯一存在。
 2. 当前字段为空且 `PLANNED_PAYMENT_ID` 非空时，按 `SOURCE_CODE='N_HEC'`、`SOURCE_ID=PLANNED_PAYMENT_ID`、同发票号/供应商/组织、`UPDATE_FLAG='N'` 反查原 CREATE CPS。
-3. 仍未解析到时，通过 `MATCH_APS_SOURCE_ID(APS.ATTRIBUTE2, PLANNED_PAYMENT_ID)` 读取历史关联。
+3. 仍未解析到时，按 `MATCH_APS_SOURCE_ID` 相同的全等/首段/中段/尾段边界规则读取 `APS.ATTRIBUTE2` 历史关联。
 4. 历史回落唯一命中后，普通 UPDATE 流程通过到期日更新或拆分回写自愈当前 CPS。
 
 以下情况必须终止当前发票处理，不允许 `ROWNUM=1` 静默选取：
