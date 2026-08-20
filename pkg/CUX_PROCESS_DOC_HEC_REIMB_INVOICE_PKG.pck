@@ -41,6 +41,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V3.4     2026-08-12  echizen_hua      GET_DEDPAY_CUSTOMER_CODE 提升为规范公开方法，供付款计划包路径二关联前期发票时复用
    *     V3.5     2026-08-14  echizen_hua      正数 QUANTITY 匹配统一按毛接收可开票(接收+纠正-已开票)，不再扣减退货；退货由后续负数/红字单据回收，负数预检 POS_EFFECTIVE 同口径
    *     V3.6     2026-08-19  echizen_hua      三项全空时按事务明细先处理 RECEIVE/DELIVER 正向，再逐笔处理期间内 RETURN TO VENDOR 负向
+   *     V3.7     2026-08-20  echizen_hua      自动模式同期间存在 RTV 时仅定向放开同发运行 CLOSED/CLOSED FOR INVOICE，所有匹配路径永久排除 FINALLY CLOSED
    *===============================================================*/
 
 /*===============================================================
@@ -664,6 +665,37 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          RETURN G_DATE_BASIS_RECEIVE;
    END GET_RECEIPT_DATE_BASIS;
 
+   /*===============================================================
+     Program Name:   GET_PO_RECEIPT_LINES
+     Author      :   echizen_hua
+     Created     :   2026-07-15
+     Purpose     :   查询 HEC 应付发票可参与 PO 接收匹配的 RECEIVE/MATCH 候选
+     Parameters  :
+                  in     P_PO_NUMBER                    -- 采购单号，可为空
+                  in     P_ITEM_CODE                    -- 物料编码，可为空
+                  in     P_VENDOR_ID                    -- 供应商ID
+                  in     P_VENDOR_SITE_ID               -- 供应商地点ID
+                  in     P_ORG_ID                       -- 采购组织ID
+                  in     P_CURRENCY_CODE                -- 币种
+                  in     P_RECEIVE_START_DATE           -- 接收期间起
+                  in     P_RECEIVE_END_DATE             -- 接收期间止
+                  in     P_ALLOW_CLOSED_FOR_NEG         -- 负数路径是否放开普通关闭状态
+                  in     P_ALLOW_CLOSED_FOR_AUTO_RTV    -- 自动模式是否按同期间 RTV 定向放开发运行
+                  in     P_DATE_BASIS                   -- RECEIVE/DELIVER 日期口径
+                  out    X_RECEIPT_LINES                -- 接收候选集合
+                  out    X_RETURN_STATUS                -- 返回状态
+                  out    X_RETURN_MSG                   -- 返回消息
+     Return      :   无
+     Description :   普通正向路径排除关闭 PO/发运行；负数路径可放开普通关闭状态；
+                     自动模式仅允许同期间存在 RETURN TO VENDOR 的同一
+                     PO_LINE_LOCATION_ID 放开 CLOSED/CLOSED FOR INVOICE；
+                     所有路径永久排除 FINALLY CLOSED。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   echizen_hua       Creation
+     V3.7      2026-08-20   echizen_hua       自动 RTV 同发运行定向放开并硬排除 FINALLY CLOSED
+   ===============================================================*/
    PROCEDURE GET_PO_RECEIPT_LINES(P_PO_NUMBER          IN  VARCHAR2,
                                   P_ITEM_CODE          IN  VARCHAR2,
                                   P_VENDOR_ID          IN  NUMBER,
@@ -673,6 +705,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                   P_RECEIVE_START_DATE IN  DATE,
                                   P_RECEIVE_END_DATE   IN  DATE,
                                   P_ALLOW_CLOSED_FOR_NEG IN VARCHAR2 DEFAULT 'N',
+                                  -- V3.7：自动模式仅允许同期间存在 RTV 的同发运行突破 CLOSED/CLOSED FOR INVOICE。
+                                  P_ALLOW_CLOSED_FOR_AUTO_RTV IN VARCHAR2 DEFAULT 'N',
                                   -- V3.2：接收日期口径：RECEIVE 暂收(默认/现状) / DELIVER 库存接收。
                                   P_DATE_BASIS         IN  VARCHAR2 DEFAULT 'RECEIVE',
                                   X_RECEIPT_LINES      OUT T_RECEIPT_LINE_TBL,
@@ -774,13 +808,28 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                     -- 1.3 V1.5 2026-07-21 echizen_hua: 放开发运行 CANCEL_FLAG 限制。
                     --     发运行取消剩余未交数量后，已接收未开票事务仍挂在原发运行上，需允许匹配开票
                     --     （如 BG260701521 / PO 26051800025）。仍排除 CLOSED / CLOSED FOR INVOICE / FINALLY CLOSED。
-                    -- 1.4 V2.5 2026-07-29：仅负数冲减路径可显式放开关闭状态。
+                    -- 1.4 V2.5 2026-07-29：仅负数冲减路径可显式放开普通关闭状态。
                     --     业务确认关闭状态符合预期时，负数行用于冲减历史已开票数量；
                     --     正数开票仍保持原过滤，避免已关闭 PO/发运行继续产生新的正向 AP 接口行。
-                    AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
-                         NVL(PH.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'FINALLY CLOSED'))
-                    AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y' OR
-                         NVL(PS.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'CLOSED FOR INVOICE', 'FINALLY CLOSED'))
+                    -- 1.5 V3.7 2026-08-20：FINALLY CLOSED 为永久硬排除，不允许负数或自动模式绕过；
+                    --     自动模式只对白名单发运行放开 CLOSED/CLOSED FOR INVOICE。白名单定义为：
+                    --     同供应商、地点、币种、期间且 PO_LINE_LOCATION_ID 相同的 RETURN TO VENDOR。
+                    AND NVL(PH.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
+                    AND NVL(PS.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
+                    AND (NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') = 'Y'
+                         OR (NVL(PH.CLOSED_CODE, 'OPEN') <> 'CLOSED'
+                             AND NVL(PS.CLOSED_CODE, 'OPEN') NOT IN ('CLOSED', 'CLOSED FOR INVOICE'))
+                         OR (NVL(P_ALLOW_CLOSED_FOR_AUTO_RTV, 'N') = 'Y'
+                             AND EXISTS
+                                 (SELECT 1
+                                    FROM RCV_TRANSACTIONS RTV
+                                   WHERE RTV.PO_LINE_LOCATION_ID = RT.PO_LINE_LOCATION_ID
+                                     AND RTV.TRANSACTION_TYPE = 'RETURN TO VENDOR'
+                                     AND RTV.VENDOR_ID = P_VENDOR_ID
+                                     AND RTV.VENDOR_SITE_ID = P_VENDOR_SITE_ID
+                                     AND RTV.CURRENCY_CODE = P_CURRENCY_CODE
+                                     AND TRUNC(RTV.TRANSACTION_DATE)
+                                             BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE)))
                     -- 币种一致：与 CUX_AP_INVOICE_MATCH_PVT.INIT_LINE_DATA 1196 行一致
                     AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
                     AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
@@ -839,6 +888,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   '，DATE=' || TO_CHAR(P_RECEIVE_START_DATE, 'YYYY-MM-DD') ||
                   '~' || TO_CHAR(P_RECEIVE_END_DATE, 'YYYY-MM-DD') ||
                   '，ALLOW_CLOSED_FOR_NEG=' || NVL(P_ALLOW_CLOSED_FOR_NEG, 'N') ||
+                  '，ALLOW_CLOSED_FOR_AUTO_RTV=' || NVL(P_ALLOW_CLOSED_FOR_AUTO_RTV, 'N') ||
                   '，DATE_BASIS=' || NVL(P_DATE_BASIS, G_DATE_BASIS_RECEIVE),
          P_MODULE => 'GET_PO_RECEIPT_LINES',
          P_PACKAGE_NAME => G_PKG_NAME);
@@ -878,6 +928,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-07-30   echizen_hua       Creation
+     V3.7      2026-08-20   echizen_hua       永久排除 FINALLY CLOSED
    ===============================================================*/
    PROCEDURE GET_PO_RETURN_LINES(P_PO_NUMBER          IN  VARCHAR2,
                                  P_ITEM_CODE          IN  VARCHAR2,
@@ -962,6 +1013,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             AND SH.RECEIPT_SOURCE_CODE   = 'VENDOR'
             AND PH.TYPE_LOOKUP_CODE      = 'STANDARD'
             AND PS.APPROVED_FLAG         = 'Y'
+            -- 1.2 V3.7：FINALLY CLOSED 永久排除，负数退货匹配同样不得绕过。
+            AND NVL(PH.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
+            AND NVL(PS.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
             AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
             AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
@@ -1042,6 +1096,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-08-19   echizen_hua       Creation
+     V3.7      2026-08-20   echizen_hua       自动 RTV 候选永久排除 FINALLY CLOSED
    ===============================================================*/
    PROCEDURE GET_AUTO_RTV_LINES(P_VENDOR_ID          IN  NUMBER,
                                 P_VENDOR_SITE_ID     IN  NUMBER,
@@ -1123,6 +1178,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             AND SH.RECEIPT_SOURCE_CODE   = 'VENDOR'
             AND PH.TYPE_LOOKUP_CODE      = 'STANDARD'
             AND PS.APPROVED_FLAG         = 'Y'
+            -- 1.1 V3.7：自动 RTV 候选也永久排除 FINALLY CLOSED。
+            AND NVL(PH.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
+            AND NVL(PS.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
             AND RT.VENDOR_ID             = P_VENDOR_ID
             AND RT.VENDOR_SITE_ID        = P_VENDOR_SITE_ID
@@ -3236,49 +3294,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   END IF;
                END IF;
 
-               IF L_RECEIPT_LINES.COUNT = 0 THEN
-                  -- V2.5：仅负数冲减行允许匹配业务确认已关闭的 PO/发运行；
-                  -- V3.0：同票退货对组正数同样放开关闭态，否则全退/CLOSED FOR RECEIVING 无法取到源 RECEIVE。
-                  --       普通正数仍排除关闭状态，避免关闭发运行继续产生无关正向开票。
-                  GET_PO_RECEIPT_LINES(
-                     P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
-                     P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
-                     P_VENDOR_ID          => L_VENDOR_ID,
-                     P_VENDOR_SITE_ID     => L_VENDOR_SITE_ID,
-                     P_ORG_ID             => P_ORG_ID,
-                     P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
-                     P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
-                     P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
-                     P_ALLOW_CLOSED_FOR_NEG => CASE
-                                                  WHEN NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0 THEN 'Y'
-                                                  -- V3.0：仅当同组负行且已查到退货候选时，正数才放开关闭态
-                                                  WHEN NVL(R_INVOICES_L.MATCH_QUANTITY, 0) > 0
-                                                       AND L_POS_RETURN_PAIR_CNT > 0
-                                                       AND L_RETURN_LINES.COUNT > 0 THEN 'Y'
-                                                  ELSE 'N'
-                                               END,
-                     P_DATE_BASIS         => L_DATE_BASIS,
-                     X_RECEIPT_LINES      => L_RECEIPT_LINES,
-                     X_RETURN_STATUS      => X_RETURN_STATUS,
-                     X_RETURN_MSG         => X_RETURN_MSG);
-               ELSE
-                  X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
-                  X_RETURN_MSG    := NULL;
-               END IF;
-
-               -- 1041：PO 接收事务查询执行失败
-               IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-                  V_RETCODE    := G_STATUS_ERROR;
-                  V_ERROR_CODE := '1041';
-                  V_ERROR_MSG  := SUBSTRB('查询 PO 接收事务失败，行号=' ||
-                                  R_INVOICES_L.LINE_NUMBER || '：' || X_RETURN_MSG, 1, 1000);
-                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
-                                        P_PROCESS_MSG     => V_ERROR_MSG);
-                  RAISE ERROR1_EXP;
-               END IF;
-
-               -- 12.A.1.04 V3.6：三项全空时，正向候选查询完成后再按 RTV 自身日期查询负事务；
-               --                 将 RTV 逐笔追加到集合尾部，保证固定先正后负且不按源 RECEIVE 汇总。
+               -- 12.A.1.03 V3.7：自动模式先取得本期间 RTV 明细，作为关闭发运行的定向白名单。
+               --                  后续正向查询只允许相同 PO_LINE_LOCATION_ID 突破 CLOSED/CLOSED FOR INVOICE；
+               --                  RTV 明细仍在正向候选之后追加，保持接口行固定先正后负。
                IF L_AUTO_TXN_MODE THEN
                   GET_AUTO_RTV_LINES(
                      P_VENDOR_ID          => L_VENDOR_ID,
@@ -3302,7 +3320,57 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                            P_PROCESS_MSG     => V_ERROR_MSG);
                      RAISE ERROR1_EXP;
                   END IF;
+               END IF;
 
+               IF L_RECEIPT_LINES.COUNT = 0 THEN
+                  -- V2.5：仅负数冲减行允许匹配业务确认已关闭的 PO/发运行；
+                  -- V3.0：同票退货对组正数同样放开关闭态，否则全退/CLOSED FOR RECEIVING 无法取到源 RECEIVE。
+                  --       普通正数仍排除关闭状态，避免关闭发运行继续产生无关正向开票。
+                  GET_PO_RECEIPT_LINES(
+                     P_PO_NUMBER          => R_INVOICES_L.PO_NUMBER,
+                     P_ITEM_CODE          => R_INVOICES_L.ITEM_CODE,
+                     P_VENDOR_ID          => L_VENDOR_ID,
+                     P_VENDOR_SITE_ID     => L_VENDOR_SITE_ID,
+                     P_ORG_ID             => P_ORG_ID,
+                     P_CURRENCY_CODE      => R_INVOICES_H.ENTERED_CURRENCY_CODE,
+                     P_RECEIVE_START_DATE => R_INVOICES_H.RECEIVE_START_DATE,
+                     P_RECEIVE_END_DATE   => R_INVOICES_H.RECEIVE_END_DATE,
+                     P_ALLOW_CLOSED_FOR_NEG => CASE
+                                                  WHEN NVL(R_INVOICES_L.MATCH_QUANTITY, 0) < 0 THEN 'Y'
+                                                  -- V3.0：仅当同组负行且已查到退货候选时，正数才放开关闭态
+                                                  WHEN NVL(R_INVOICES_L.MATCH_QUANTITY, 0) > 0
+                                                       AND L_POS_RETURN_PAIR_CNT > 0
+                                                       AND L_RETURN_LINES.COUNT > 0 THEN 'Y'
+                                                  ELSE 'N'
+                                               END,
+                     P_ALLOW_CLOSED_FOR_AUTO_RTV => CASE
+                                                       WHEN L_AUTO_TXN_MODE
+                                                            AND L_AUTO_RTV_LINES.COUNT > 0 THEN 'Y'
+                                                       ELSE 'N'
+                                                    END,
+                     P_DATE_BASIS         => L_DATE_BASIS,
+                     X_RECEIPT_LINES      => L_RECEIPT_LINES,
+                     X_RETURN_STATUS      => X_RETURN_STATUS,
+                     X_RETURN_MSG         => X_RETURN_MSG);
+               ELSE
+                  X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+                  X_RETURN_MSG    := NULL;
+               END IF;
+
+               -- 1041：PO 接收事务查询执行失败
+               IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '1041';
+                  V_ERROR_MSG  := SUBSTRB('查询 PO 接收事务失败，行号=' ||
+                                  R_INVOICES_L.LINE_NUMBER || '：' || X_RETURN_MSG, 1, 1000);
+                  SAVE_REIMB_LINE_ERROR(P_INVOICE_LINE_ID => R_INVOICES_L.INVOICE_LINE_ID,
+                                        P_PROCESS_MSG     => V_ERROR_MSG);
+                  RAISE ERROR1_EXP;
+               END IF;
+
+               -- 12.A.1.04 V3.6/V3.7：正向候选完成后，将预先取得的 RTV 逐笔追加到集合尾部，
+               --                       保证固定先正后负且不按源 RECEIVE 汇总。
+               IF L_AUTO_TXN_MODE THEN
                   L_AUTO_RTV_START_IDX := L_RECEIPT_LINES.COUNT + 1;
                   L_AUTO_RTV_EXPECTED_COUNT := L_AUTO_RTV_LINES.COUNT;
                   IF L_AUTO_RTV_LINES.COUNT > 0 THEN
