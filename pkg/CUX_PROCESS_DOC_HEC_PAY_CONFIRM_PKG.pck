@@ -19,11 +19,15 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
 /*===============================================================
    *    Program Name:   SYNC_PAYMENT_CONFIRM
    *    Author      :   vinsion
-   *    Date        :   2026-05-21
+   *    Created     :   2026-05-21
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
-   *    PARAMETER   :   ITEM                           DESC
-                        ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，1警告，2错误(ORA)
+   *    Parameters  :
+   *                 out    ERRBUF             -- 并发程序错误信息
+   *                 out    RETCODE            -- 0成功，1警告，2错误(ORA)
+   *                 in     P_BUSINESS_CODE    -- 可选业务单据号
+   *    Return      :   无
+   *    Description :   同票 APS_PAYMENT_NUM 优先关联，字段为空时兼容 ATTRIBUTE2；
+   *                    保持逐条 HTTP 调用、金额去重、CREDIT 排除和返回码语义。
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
@@ -34,6 +38,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.5     2026-07-16   echizen_hua 排除 CREDIT 贷项通知单，不回传费控
    *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
    *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
+   *     V1.12    2026-08-20   echizen_hua CPS 新字段优先关联 APS.PAYMENT_NUM，空值时兼容 ATTRIBUTE2 历史关联
      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -214,6 +219,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.9     2026-07-16   echizen_hua ATTRIBUTE2 支持 SOURCE_ID 以-拼接匹配
    *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
    *     V1.11    2026-08-20   codex        付款确认改为逐条调用接口并按逐条响应回写状态
+   *     V1.12    2026-08-20   echizen_hua  CPS 新字段优先关联 APS.PAYMENT_NUM，空值时兼容 ATTRIBUTE2 历史关联
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -291,11 +297,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                     AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
                     AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND
                         PF.EFFECTIVE_END_DATE(+)
-                    -- 1.2a V1.9 2026-07-16 echizen_hua: ATTRIBUTE2 支持多 SOURCE_ID 以 - 拼接后的分段匹配
-                    AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
-                     OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
-                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
-                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID)
+                    -- 1.2a V1.12 2026-08-20 echizen_hua: 新字段按同票 PAYMENT_NUM 优先关联；
+                    --      仅新字段为空时回落 ATTRIBUTE2 分段匹配，避免新旧关联冲突时重复计数。
+                    AND ((CPS.APS_PAYMENT_NUM IS NOT NULL
+                          AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
+                      OR (CPS.APS_PAYMENT_NUM IS NULL
+                          AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                           OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+                           OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+                           OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID)))
                     AND CPS.SOURCE_CODE = G_DOC_SOURCE
                     -- 1.3 发票号对齐：标准 AP 发票号必须等于付款计划接口 EXPENSE_DOC_NUM，避免 ATTRIBUTE2 历史串号带出他票。
                     AND AI.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
@@ -306,10 +316,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                            FROM CUX_PAYMENT_SCHEDULES CPS2
                           WHERE CPS2.SOURCE_CODE = G_DOC_SOURCE
                             AND NVL(CPS2.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS'
-                            AND (CPS2.SOURCE_ID = APS.ATTRIBUTE2
-                             OR APS.ATTRIBUTE2 LIKE CPS2.SOURCE_ID || '-%'
-                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS2.SOURCE_ID || '-%'
-                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS2.SOURCE_ID))
+                            -- 1.4.1 待回传判断也限定当前发票和组织，PAYMENT_NUM 不作为跨票全局键。
+                            AND CPS2.EXPENSE_DOC_NUM = AI.INVOICE_NUM
+                            AND CPS2.ORG_ID = HOU.SHORT_CODE
+                            AND ((CPS2.APS_PAYMENT_NUM IS NOT NULL
+                                  AND APS.PAYMENT_NUM = CPS2.APS_PAYMENT_NUM)
+                              OR (CPS2.APS_PAYMENT_NUM IS NULL
+                                  AND (CPS2.SOURCE_ID = APS.ATTRIBUTE2
+                                   OR APS.ATTRIBUTE2 LIKE CPS2.SOURCE_ID || '-%'
+                                   OR APS.ATTRIBUTE2 LIKE '%-' || CPS2.SOURCE_ID || '-%'
+                                   OR APS.ATTRIBUTE2 LIKE '%-' || CPS2.SOURCE_ID))))
                        -- vinsion@2026-06-02 新增：按业务单据号过滤，为空全查询
                     AND (P_BUSINESS_CODE IS NULL OR
                         NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = P_BUSINESS_CODE)

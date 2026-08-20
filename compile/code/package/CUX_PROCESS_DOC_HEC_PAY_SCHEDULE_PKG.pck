@@ -18,6 +18,10 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.2     2026-07-21  echizen_hua      FREEZE/RELEASE/后置创建支持传入 LOCK_REQUEST_ID；锁号优先实时 CONC_REQUEST_ID。
    *     V1.3     2026-08-03  echizen_hua      主入口公司编码 ALL 视为显式全公司范围，不再触发空参全量护栏。
    *     V1.4     2026-08-03  echizen_hua      CREATE 非冻结合并 ATTRIBUTE2 超长改为按 SOURCE_ID 边界截断，截断明细记日志。
+   *     V1.5     2026-08-12  echizen_hua      抵充货款路径二：UPDATE 流程关联前期发票时按供应商名自动匹配写客户编码（仅空值、唯一命中才写）。
+   *     V1.5.1   2026-08-13  echizen_hua      噪声值 '0' 归一与收款请求包 V1.3.3 口径对齐。
+   *     V1.5.2   2026-08-13  echizen_hua      客户编码写入改为自治事务 WRITE_DEDPAY_CUSTOMER_CODE，解耦外层回滚。
+   *     V1.6     2026-08-20  echizen_hua      新增 CPS.APS_PAYMENT_NUM 单票关联，覆盖 CREATE、普通 UPDATE、拆分和冻结转付款；UPDATE2 不维护单值。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -75,6 +79,11 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
                                        P_RELEASE_MSG  IN VARCHAR2,
                                        P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
+   /* V1.5.2 抵充货款路径二：自治事务写 AP 发票客户编码（ATTRIBUTE15），
+      仅空值/噪声值 '0' 可写，已有真实客户编码不覆盖；写入立即提交，不受外层回滚影响。 */
+   PROCEDURE WRITE_DEDPAY_CUSTOMER_CODE(P_INVOICE_ID   IN NUMBER,
+                                        P_INVOICE_NUM  IN VARCHAR2,
+                                        P_CUST_CODE    IN VARCHAR2);
 
 END CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG;
 /
@@ -112,6 +121,40 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       WHEN OTHERS THEN
          NULL;
    END LOG_PAY_SCHEDULE;
+
+   /*============================================================================
+   Procedure :  WRITE_DEDPAY_CUSTOMER_CODE
+   Purpose   :  自治事务：将供应商名称匹配到的客户编码写入 AP_INVOICES_ALL.ATTRIBUTE15。
+                使用 PRAGMA AUTONOMOUS_TRANSACTION 确保写入立即提交，不受外层
+                付款计划处理事务回滚影响（参照包内 FREEZE/RELEASE 同款模式）。
+   V1.5.2    2026-08-13 echizen_hua  新增，解耦写入与付款计划处理事务
+   ==============================================================================*/
+   PROCEDURE WRITE_DEDPAY_CUSTOMER_CODE(P_INVOICE_ID   IN NUMBER,
+                                        P_INVOICE_NUM  IN VARCHAR2,
+                                        P_CUST_CODE    IN VARCHAR2) IS
+      PRAGMA AUTONOMOUS_TRANSACTION;
+      L_ROWS NUMBER;
+   BEGIN
+      UPDATE AP_INVOICES_ALL AIA
+         SET AIA.ATTRIBUTE15       = P_CUST_CODE,
+             AIA.LAST_UPDATE_DATE  = SYSDATE,
+             AIA.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+             AIA.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+       WHERE AIA.INVOICE_ID = P_INVOICE_ID
+         AND (AIA.ATTRIBUTE15 IS NULL OR
+              TRIM(TRANSLATE(AIA.ATTRIBUTE15, '0', ' ')) IS NULL);
+      L_ROWS := SQL%ROWCOUNT;
+      COMMIT;
+      LOG_PAY_SCHEDULE('抵充货款关联客户编码写入完成（自治事务）：INVOICE_ID=' || P_INVOICE_ID ||
+                       '，INVOICE_NUM=' || P_INVOICE_NUM ||
+                       '，客户编码=' || P_CUST_CODE ||
+                       '，影响行数=' || L_ROWS);
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+         LOG_PAY_SCHEDULE('抵充货款关联客户编码自治事务写入异常（已回滚本自治事务，不影响主流程）：' ||
+                          'INVOICE_NUM=' || P_INVOICE_NUM || '，错误：' || SQLERRM);
+   END WRITE_DEDPAY_CUSTOMER_CODE;
    FUNCTION GET_PAY_SCHED_LOCK_REQUEST_ID RETURN NUMBER IS
       L_REQUEST_ID           NUMBER;
       L_LIVE_CONC_REQUEST_ID NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
@@ -225,6 +268,221 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
 
       RETURN 'N';
    END MATCH_APS_SOURCE_ID;
+
+   /*===============================================================
+     Program Name:   WRITEBACK_CPS_APS_PAYMENT_NUM
+     Author      :   echizen_hua
+     Created     :   2026-08-20
+     Purpose     :   将新生成或已解析的 APS 付款计划号精确回写到 CPS 接口行
+     Parameters  :
+                  in     P_INTERFACE_ID   -- CPS 接口行主键
+                  in     P_PAYMENT_NUM    -- 同票 APS.PAYMENT_NUM
+                  in     P_CONTEXT        -- 调用业务节点
+     Return      :   无
+     Description :   仅按 INTERFACE_ID 与 N_HEC 来源精确更新一行；影响行数不为 1
+                     时立即报错，确保 APS 与 CPS 关联在同一事务内同进同退。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-20   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE WRITEBACK_CPS_APS_PAYMENT_NUM(P_INTERFACE_ID IN NUMBER,
+                                            P_PAYMENT_NUM  IN NUMBER,
+                                            P_CONTEXT      IN VARCHAR2) IS
+      L_ROW_COUNT NUMBER;
+   BEGIN
+      -- 1. 入参必须能唯一描述 CPS 接口行及同票 APS 付款计划号。
+      IF P_INTERFACE_ID IS NULL OR P_PAYMENT_NUM IS NULL THEN
+         RAISE_APPLICATION_ERROR(-20020,
+            'APS_PAYMENT_NUM 回写入参为空，INTERFACE_ID=' ||
+            NVL(TO_CHAR(P_INTERFACE_ID), 'NULL') || '，PAYMENT_NUM=' ||
+            NVL(TO_CHAR(P_PAYMENT_NUM), 'NULL') || '，CONTEXT=' || P_CONTEXT);
+      END IF;
+
+      -- 2. 仅精确更新当前 N_HEC 接口行，不使用票号或 SOURCE_ID 批量回写。
+      UPDATE CUX_PAYMENT_SCHEDULES CPS
+         SET CPS.APS_PAYMENT_NUM = P_PAYMENT_NUM,
+             CPS.LAST_UPDATE_DATE = SYSDATE
+       WHERE CPS.INTERFACE_ID = P_INTERFACE_ID
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE;
+
+      L_ROW_COUNT := SQL%ROWCOUNT;
+      LOG_PAY_SCHEDULE('CPS APS_PAYMENT_NUM 回写，CONTEXT=' || P_CONTEXT ||
+                       '，INTERFACE_ID=' || P_INTERFACE_ID ||
+                       '，PAYMENT_NUM=' || P_PAYMENT_NUM ||
+                       '，影响行数=' || L_ROW_COUNT);
+
+      -- 3. 0 行或多行均表示关联契约被破坏，禁止带着半成功状态继续提交。
+      IF L_ROW_COUNT <> 1 THEN
+         RAISE_APPLICATION_ERROR(-20021,
+            'APS_PAYMENT_NUM 精确回写影响行数必须为1，实际=' || L_ROW_COUNT ||
+            '，INTERFACE_ID=' || P_INTERFACE_ID ||
+            '，PAYMENT_NUM=' || P_PAYMENT_NUM || '，CONTEXT=' || P_CONTEXT);
+      END IF;
+   EXCEPTION
+      WHEN OTHERS THEN
+         LOG_PAY_SCHEDULE('CPS APS_PAYMENT_NUM 回写失败，CONTEXT=' || P_CONTEXT ||
+                          '，INTERFACE_ID=' || NVL(TO_CHAR(P_INTERFACE_ID), 'NULL') ||
+                          '，PAYMENT_NUM=' || NVL(TO_CHAR(P_PAYMENT_NUM), 'NULL') ||
+                          '，错误：' || SQLCODE || SQLERRM ||
+                          '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+         RAISE;
+   END WRITEBACK_CPS_APS_PAYMENT_NUM;
+
+   /*===============================================================
+     Program Name:   RESOLVE_APS_PAYMENT_NUM
+     Author      :   echizen_hua
+     Created     :   2026-08-20
+     Purpose     :   为有明确发票号的 UPDATE 接口行解析唯一 APS 付款计划号
+     Parameters  :
+                  in     P_INTERFACE_ID          -- 当前 CPS 接口行主键
+                  in     P_INVOICE_ID            -- AP 发票主键
+                  in     P_EXPENSE_DOC_NUM       -- CPS 发票号
+                  in     P_VENDOR_ID             -- CPS 供应商主键
+                  in     P_SHORT_CODE            -- CPS 公司编码
+                  in     P_PLANNED_PAYMENT_ID     -- 原 CREATE CPS.SOURCE_ID
+                  in     P_CURRENT_PAYMENT_NUM    -- 当前 CPS 已保存的 APS 付款计划号
+                  out    X_PAYMENT_NUM            -- 唯一解析出的 APS 付款计划号
+                  out    X_RESOLVE_MODE           -- CURRENT_CPS/PRIOR_CPS/LEGACY_ATTR2
+     Return      :   无
+     Description :   优先当前 CPS 字段，其次按 PLANNED_PAYMENT_ID 反查原 CREATE CPS，
+                     最后兼容 APS.ATTRIBUTE2；多命中、冲突或无命中均封闭失败。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-20   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE RESOLVE_APS_PAYMENT_NUM(P_INTERFACE_ID       IN NUMBER,
+                                     P_INVOICE_ID         IN NUMBER,
+                                     P_EXPENSE_DOC_NUM    IN VARCHAR2,
+                                     P_VENDOR_ID          IN NUMBER,
+                                     P_SHORT_CODE         IN NUMBER,
+                                     P_PLANNED_PAYMENT_ID IN VARCHAR2,
+                                     P_CURRENT_PAYMENT_NUM IN NUMBER,
+                                     X_PAYMENT_NUM        OUT NUMBER,
+                                     X_RESOLVE_MODE       OUT VARCHAR2) IS
+      L_CURRENT_APS_COUNT NUMBER := 0;
+      L_PRIOR_ROW_COUNT   NUMBER := 0;
+      L_PRIOR_DISTINCT_COUNT NUMBER := 0;
+      L_PRIOR_PAYMENT_NUM NUMBER;
+      L_LEGACY_COUNT      NUMBER := 0;
+      L_LEGACY_PAYMENT_NUM NUMBER;
+   BEGIN
+      X_PAYMENT_NUM  := NULL;
+      X_RESOLVE_MODE := NULL;
+
+      -- 1. 当前 CPS 已有新字段时，先验证它在当前发票内唯一存在。
+      IF P_CURRENT_PAYMENT_NUM IS NOT NULL THEN
+         SELECT COUNT(*)
+           INTO L_CURRENT_APS_COUNT
+           FROM AP_PAYMENT_SCHEDULES_ALL APS
+          WHERE APS.INVOICE_ID = P_INVOICE_ID
+            AND APS.PAYMENT_NUM = P_CURRENT_PAYMENT_NUM;
+
+         IF L_CURRENT_APS_COUNT <> 1 THEN
+            RAISE_APPLICATION_ERROR(-20022,
+               '当前 CPS.APS_PAYMENT_NUM 未在同票唯一命中 APS，INTERFACE_ID=' ||
+               P_INTERFACE_ID || '，INVOICE_ID=' || P_INVOICE_ID ||
+               '，PAYMENT_NUM=' || P_CURRENT_PAYMENT_NUM ||
+               '，命中数=' || L_CURRENT_APS_COUNT);
+         END IF;
+
+         X_PAYMENT_NUM  := P_CURRENT_PAYMENT_NUM;
+         X_RESOLVE_MODE := 'CURRENT_CPS';
+      END IF;
+
+      -- 2. 当前字段为空时，按 PLANNED_PAYMENT_ID 精确反查同票原 CREATE CPS。
+      IF X_PAYMENT_NUM IS NULL AND P_PLANNED_PAYMENT_ID IS NOT NULL THEN
+         SELECT COUNT(*),
+                COUNT(DISTINCT CPS.APS_PAYMENT_NUM),
+                MIN(CPS.APS_PAYMENT_NUM)
+           INTO L_PRIOR_ROW_COUNT,
+                L_PRIOR_DISTINCT_COUNT,
+                L_PRIOR_PAYMENT_NUM
+           FROM CUX_PAYMENT_SCHEDULES CPS
+          WHERE CPS.SOURCE_CODE = G_DOC_SOURCE
+            AND CPS.SOURCE_ID = P_PLANNED_PAYMENT_ID
+            AND CPS.EXPENSE_DOC_NUM = P_EXPENSE_DOC_NUM
+            AND (P_VENDOR_ID IS NULL OR CPS.VENDOR_ID = P_VENDOR_ID)
+            AND CPS.ORG_ID = P_SHORT_CODE
+            AND CPS.UPDATE_FLAG = 'N';
+
+         IF L_PRIOR_ROW_COUNT > 1 OR L_PRIOR_DISTINCT_COUNT > 1 THEN
+            RAISE_APPLICATION_ERROR(-20023,
+               'PLANNED_PAYMENT_ID 反查原 CREATE CPS 非唯一，INTERFACE_ID=' ||
+               P_INTERFACE_ID || '，PLANNED_PAYMENT_ID=' || P_PLANNED_PAYMENT_ID ||
+               '，记录数=' || L_PRIOR_ROW_COUNT ||
+               '，付款计划号数=' || L_PRIOR_DISTINCT_COUNT);
+         ELSIF L_PRIOR_ROW_COUNT = 1 AND L_PRIOR_PAYMENT_NUM IS NOT NULL THEN
+            X_PAYMENT_NUM  := L_PRIOR_PAYMENT_NUM;
+            X_RESOLVE_MODE := 'PRIOR_CPS';
+         END IF;
+      END IF;
+
+      -- 3. 查询历史 ATTR2 兼容关联；新旧关联同时存在时必须一致。
+      IF P_PLANNED_PAYMENT_ID IS NOT NULL THEN
+         SELECT COUNT(DISTINCT APS.PAYMENT_NUM), MIN(APS.PAYMENT_NUM)
+           INTO L_LEGACY_COUNT, L_LEGACY_PAYMENT_NUM
+           FROM AP_PAYMENT_SCHEDULES_ALL APS
+          WHERE APS.INVOICE_ID = P_INVOICE_ID
+            AND MATCH_APS_SOURCE_ID(APS.ATTRIBUTE2, P_PLANNED_PAYMENT_ID) = 'Y';
+
+         IF L_LEGACY_COUNT > 1 THEN
+            RAISE_APPLICATION_ERROR(-20024,
+               'APS.ATTRIBUTE2 历史关联命中多个付款计划，INTERFACE_ID=' ||
+               P_INTERFACE_ID || '，INVOICE_ID=' || P_INVOICE_ID ||
+               '，PLANNED_PAYMENT_ID=' || P_PLANNED_PAYMENT_ID ||
+               '，命中数=' || L_LEGACY_COUNT);
+         ELSIF X_PAYMENT_NUM IS NOT NULL AND L_LEGACY_COUNT = 1
+            AND X_PAYMENT_NUM <> L_LEGACY_PAYMENT_NUM THEN
+            RAISE_APPLICATION_ERROR(-20025,
+               'APS_PAYMENT_NUM 与 ATTRIBUTE2 历史关联冲突，INTERFACE_ID=' ||
+               P_INTERFACE_ID || '，新字段=' || X_PAYMENT_NUM ||
+               '，历史字段=' || L_LEGACY_PAYMENT_NUM);
+         ELSIF X_PAYMENT_NUM IS NULL AND L_LEGACY_COUNT = 1 THEN
+            X_PAYMENT_NUM  := L_LEGACY_PAYMENT_NUM;
+            X_RESOLVE_MODE := 'LEGACY_ATTR2';
+         END IF;
+      END IF;
+
+      -- 4. 所有路径均未解析到唯一 APS 时终止当前发票处理。
+      IF X_PAYMENT_NUM IS NULL THEN
+         RAISE_APPLICATION_ERROR(-20026,
+            '未解析到唯一 APS 付款计划，INTERFACE_ID=' || P_INTERFACE_ID ||
+            '，INVOICE_ID=' || P_INVOICE_ID ||
+            '，PLANNED_PAYMENT_ID=' || NVL(P_PLANNED_PAYMENT_ID, 'NULL'));
+      END IF;
+
+      -- 4.1 原 CREATE CPS 保存的号码也必须在当前发票内唯一存在，防止陈旧指针参与更新。
+      SELECT COUNT(*)
+        INTO L_CURRENT_APS_COUNT
+        FROM AP_PAYMENT_SCHEDULES_ALL APS
+       WHERE APS.INVOICE_ID = P_INVOICE_ID
+         AND APS.PAYMENT_NUM = X_PAYMENT_NUM;
+
+      IF L_CURRENT_APS_COUNT <> 1 THEN
+         RAISE_APPLICATION_ERROR(-20027,
+            '解析出的 APS 付款计划未在同票唯一存在，INTERFACE_ID=' ||
+            P_INTERFACE_ID || '，INVOICE_ID=' || P_INVOICE_ID ||
+            '，PAYMENT_NUM=' || X_PAYMENT_NUM ||
+            '，RESOLVE_MODE=' || X_RESOLVE_MODE ||
+            '，命中数=' || L_CURRENT_APS_COUNT);
+      END IF;
+
+      LOG_PAY_SCHEDULE('APS 付款计划号解析完成，INTERFACE_ID=' || P_INTERFACE_ID ||
+                       '，INVOICE_ID=' || P_INVOICE_ID ||
+                       '，PAYMENT_NUM=' || X_PAYMENT_NUM ||
+                       '，RESOLVE_MODE=' || X_RESOLVE_MODE);
+   EXCEPTION
+      WHEN OTHERS THEN
+         LOG_PAY_SCHEDULE('APS 付款计划号解析失败，INTERFACE_ID=' ||
+                          NVL(TO_CHAR(P_INTERFACE_ID), 'NULL') ||
+                          '，INVOICE_ID=' || NVL(TO_CHAR(P_INVOICE_ID), 'NULL') ||
+                          '，PLANNED_PAYMENT_ID=' || NVL(P_PLANNED_PAYMENT_ID, 'NULL') ||
+                          '，错误：' || SQLCODE || SQLERRM ||
+                          '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+         RAISE;
+   END RESOLVE_APS_PAYMENT_NUM;
 
    /*===============================================================
      Program Name:   GET_PAY_SCHED_MERGE_AMOUNT
@@ -822,6 +1080,30 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 付款计划锁失败：' || SQLCODE || SQLERRM ||
                  '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'RELEASE_PAY_SCHEDULE_LOCK', P_PACKAGE_NAME => G_PKG_NAME);
    END RELEASE_PAY_SCHEDULE_LOCK;
+
+   /*===============================================================
+     Program Name:   CREATE_PAY_SCHEDULE
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   按有发票号的 CREATE 接口数据重建标准付款计划
+     Parameters  :
+                  out    X_RETURN_STATUS       -- 返回状态
+                  out    X_RETURN_MSG          -- 返回消息
+                  out    X_ERR_COUNT           -- 错误数量
+                  in     P_ORG_ID              -- 组织主键
+                  in     P_INVOICE_NUM         -- AP 发票号
+                  in     P_USER                -- 接口用户过滤
+                  in     P_LOCK_REQUEST_ID     -- 锁定请求号
+                  in     P_PAY_SCHEDULE_NUM    -- 付款计划业务单号
+     Return      :   无
+     Description :   保留原金额、冻结和合并逻辑；APS 插入后按精确接口行回写
+                     CPS.APS_PAYMENT_NUM，并在同一事务内校验后提交。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua         Creation
+     V1.6      2026-08-20   echizen_hua       新增合并及冻结 APS 付款计划号回写
+   ===============================================================*/
    PROCEDURE CREATE_PAY_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                              X_RETURN_MSG    OUT VARCHAR2,
                              X_ERR_COUNT     OUT NUMBER,
@@ -1404,6 +1686,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                     P_PAYMENT_NUM    => L_PAYMENT_NUM,
                                                     P_AMOUNT         => L_MERGE_AMOUNT,
                                                     P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+
+                     -- 3.2.4 合并生成一条 APS 后，逐个精确回写本组全部非冻结 CPS 接口行。
+                     FOR REC_MERGED_WRITEBACK IN CUR_INS_SCHEDULE_LINES(P_INVOICE_NUMBER => REC_INS_SCHEDULE_HEADERS.EXPENSE_DOC_NUM,
+                                                                        P_VENDOR_ID      => L_VENDOR_ID,
+                                                                        P_SHORT_CODE     => L_SHORT_CODE,
+                                                                        P_UPDATE_FLAG    => L_UPDATE_FLAG)
+                     LOOP
+                        IF NVL(REC_MERGED_WRITEBACK.FROZEN_FLAG, 'N') <> 'Y' THEN
+                           WRITEBACK_CPS_APS_PAYMENT_NUM(P_INTERFACE_ID => REC_MERGED_WRITEBACK.INTERFACE_ID,
+                                                         P_PAYMENT_NUM  => L_PAYMENT_NUM,
+                                                         P_CONTEXT      => 'CREATE_MERGED');
+                        END IF;
+                     END LOOP;
                      L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
                   EXCEPTION
                      WHEN OTHERS THEN
@@ -1522,6 +1817,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                     P_PAYMENT_NUM    => L_PAYMENT_NUM,
                                                     P_AMOUNT         => REC_INS_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                                     P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+                     -- 3.3.1 冻结 CREATE 为一对一关系，插入后精确回写当前 CPS。
+                     WRITEBACK_CPS_APS_PAYMENT_NUM(P_INTERFACE_ID => REC_INS_SCHEDULE_LINES.INTERFACE_ID,
+                                                   P_PAYMENT_NUM  => L_PAYMENT_NUM,
+                                                   P_CONTEXT      => 'CREATE_FROZEN');
                      L_PAYMENT_NUM := L_PAYMENT_NUM + 1;
                   EXCEPTION
                      WHEN OTHERS THEN
@@ -1604,6 +1903,29 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                P_MODULE => 'CREATE_PAY_SCHEDULE',
                                                P_PACKAGE_NAME => G_PKG_NAME);
    END CREATE_PAY_SCHEDULE;
+
+   /*===============================================================
+     Program Name:   UPDATE_PAY_SCHEDULE
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   处理有发票号的付款计划更新、拆分和冻结转付款
+     Parameters  :
+                  out    X_RETURN_STATUS       -- 返回状态
+                  out    X_RETURN_MSG          -- 返回消息
+                  out    X_ERR_COUNT           -- 错误数量
+                  in     P_ORG_ID              -- 组织主键
+                  in     P_INVOICE_NUM         -- AP 发票号
+                  in     P_USER                -- 接口用户过滤
+                  in     P_LOCK_REQUEST_ID     -- 锁定请求号
+     Return      :   无
+     Description :   先解析同票唯一 APS.PAYMENT_NUM，再沿用原业务门闩执行到期日
+                     更新、普通拆分或冻结转付款，并维护当前 CPS 单值关联。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua         Creation
+     V1.6      2026-08-20   echizen_hua       增加新字段优先、历史回落和拆分回写
+   ===============================================================*/
    PROCEDURE UPDATE_PAY_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                              X_RETURN_MSG    OUT VARCHAR2,
                              X_ERR_COUNT     OUT NUMBER,
@@ -1663,9 +1985,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                 CPS.UPDATE_FLAG,
                 CPS.PAYMENT_PRIORITY,
                 CPS.INT_STATUS,
-                CPS.PAYMENT_METHOD,
-                CPS.ATTRIBUTE3 REQUEST_NO, --付款申请单号
-                CPS.DESCRIPTION
+                 CPS.PAYMENT_METHOD,
+                 CPS.ATTRIBUTE3 REQUEST_NO, --付款申请单号
+                 CPS.APS_PAYMENT_NUM,
+                 CPS.DESCRIPTION
            FROM CUX_PAYMENT_SCHEDULES CPS
           WHERE 1 = 1
             AND CPS.SOURCE_CODE = G_DOC_SOURCE
@@ -1705,7 +2028,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       L_SAFE_STATUS               VARCHAR2(1);
       L_SAFE_MSG                  VARCHAR2(4000);
       L_FROZEN_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
+      L_SOURCE_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
+      L_APS_RESOLVE_MODE          VARCHAR2(30);
       L_SPECIAL_PAY_LINE_HANDLED  BOOLEAN;
+      -- V1.5 抵充货款(DEDPAY)关联前期发票自动写客户编码相关变量（2026-08-12）
+      L_DEDPAY_LINE_CNT   NUMBER;         -- 本发票当前锁定批内 DEDPAY 计划行数
+      L_DEDPAY_CUR_CUST   VARCHAR2(150);  -- AP 发票当前客户编码（ATTRIBUTE15）
+      L_DEDPAY_VENDOR_NAME VARCHAR2(240); -- AP 发票供应商名称（匹配输入）
+      L_DEDPAY_CUST_CODE  VARCHAR2(150);  -- 供应商名匹配到的客户编码
+      L_DEDPAY_MATCH_MSG  VARCHAR2(1000); -- 匹配结果/差异信息
       L_EXCEPTION EXCEPTION;
    -- UPDATE_PAY_SCHEDULE 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -1775,6 +2106,81 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                X_ERR_COUNT := X_ERR_COUNT + 1;
                RAISE L_EXCEPTION;
             END IF;
+
+            -- 2.0 V1.5 抵充货款(DEDPAY)关联前期发票客户编码自动写入（方案文档 1.2/3.2 路径二）：
+            --     本发票存在本次锁定的 ATTRIBUTE2='DEDPAY' 计划付款行且 AP 发票客户编码为空时，
+            --     按供应商名称精确匹配客户并写入 AP_INVOICES_ALL.ATTRIBUTE15；
+            --     多码/无码不写并记差异日志，等待财务补录；本段异常不阻断付款计划主流程。
+            BEGIN
+               -- 2.1 判定本发票当前锁定批内是否存在 DEDPAY 计划付款行（路径二标识）。
+               SELECT COUNT(1)
+                 INTO L_DEDPAY_LINE_CNT
+                 FROM CUX_PAYMENT_SCHEDULES CPS
+                WHERE CPS.EXPENSE_DOC_NUM = L_INVOICE_NUMBER
+                  AND CPS.ORG_ID = L_SHORT_CODE
+                  AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                  AND CPS.ATTRIBUTE2 = 'DEDPAY'
+                  AND (P_LOCK_REQUEST_ID IS NULL OR
+                      (CPS.OBJECT_VERSION_NUMBER = 2 AND
+                      CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+
+               IF NVL(L_DEDPAY_LINE_CNT, 0) > 0 THEN
+                  -- 2.2 读取发票当前客户编码与供应商名称；已有客户编码（含财务补录）不覆盖。
+                  BEGIN
+                     SELECT AIA.ATTRIBUTE15, PV.VENDOR_NAME
+                       INTO L_DEDPAY_CUR_CUST, L_DEDPAY_VENDOR_NAME
+                       FROM AP_INVOICES_ALL AIA, PO_VENDORS PV
+                      WHERE AIA.INVOICE_ID = L_INVOICE_ID
+                        AND AIA.VENDOR_ID = PV.VENDOR_ID(+);
+                  EXCEPTION
+                     WHEN OTHERS THEN
+                        L_DEDPAY_CUR_CUST    := NULL;
+                        L_DEDPAY_VENDOR_NAME := NULL;
+                  END;
+
+                  -- 2.2.1 V1.5.1 2026-08-13 噪声值归一：ATTRIBUTE15 的纯零串（'0'，UAT 实测
+                  --       1,460 张 2014-01~2026-04 历史发票带此值）不是有效客户编码，按空处理
+                  --       允许自动写入覆盖；与收款请求包 V1.3.3 的 4.5.0 噪声口径保持一致，
+                  --       否则该类发票在本环节被视为"已有客户编码"跳过，到收款环节又被判为
+                  --       噪声行级跳过，形成必须人工补录才能推进的死角。
+                  IF L_DEDPAY_CUR_CUST IS NOT NULL AND
+                     TRIM(TRANSLATE(L_DEDPAY_CUR_CUST, '0', ' ')) IS NULL THEN
+                     LOG_PAY_SCHEDULE('抵充货款关联：发票 ATTRIBUTE15 为历史噪声值(' ||
+                                      L_DEDPAY_CUR_CUST || ')，按空值处理并允许自动写入，INVOICE_NUM=' ||
+                                      L_INVOICE_NUMBER);
+                     L_DEDPAY_CUR_CUST := NULL;
+                  END IF;
+
+                  IF L_DEDPAY_CUR_CUST IS NULL THEN
+                     -- 2.3 复用发票生成包供应商名→客户匹配：唯一命中返回编码，多码/无码返回空并附差异原因。
+                     CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          => L_DEDPAY_VENDOR_NAME,
+                                                                                    P_INVOICE_INTERFACE_ID => NULL,
+                                                                                    X_CUSTOMER_CODE        => L_DEDPAY_CUST_CODE,
+                                                                                    X_MATCH_MSG            => L_DEDPAY_MATCH_MSG);
+                     LOG_PAY_SCHEDULE('抵充货款关联客户编码匹配：INVOICE_NUM=' || L_INVOICE_NUMBER ||
+                                      '，' || NVL(L_DEDPAY_MATCH_MSG, 'NULL'));
+
+                     -- 2.4 唯一命中才写入；V1.5.2 2026-08-13 改用自治事务过程，
+                     --     写入成功后立即提交，不受外层付款计划处理事务回滚影响。
+                     --     (V1.5.1 的噪声口径已由自治事务过程内部复用)
+                     IF L_DEDPAY_CUST_CODE IS NOT NULL THEN
+                        WRITE_DEDPAY_CUSTOMER_CODE(P_INVOICE_ID  => L_INVOICE_ID,
+                                                   P_INVOICE_NUM => L_INVOICE_NUMBER,
+                                                   P_CUST_CODE   => L_DEDPAY_CUST_CODE);
+                     END IF;
+                  ELSE
+                     -- 2.5 已有客户编码：记录后跳过，保留财务补录值。
+                     LOG_PAY_SCHEDULE('抵充货款关联：发票已存在客户编码，不覆盖，INVOICE_NUM=' ||
+                                      L_INVOICE_NUMBER || '，ATTRIBUTE15=' || L_DEDPAY_CUR_CUST);
+                  END IF;
+               END IF;
+            EXCEPTION
+               WHEN OTHERS THEN
+                  -- 2.6 自动写客户编码异常仅记日志，不影响付款计划主流程（重跑自愈）。
+                  LOG_PAY_SCHEDULE('抵充货款关联客户编码自动写入异常（不阻断主流程）：INVOICE_NUM=' ||
+                                   L_INVOICE_NUMBER || '，错误：' || SQLERRM);
+            END;
+
             IF X_RETURN_STATUS = 'S' THEN
                FOR REC_UPD_SCHEDULE_LINES IN CUR_UPD_SCHEDULE_LINES(P_INVOICE_NUMBER => L_INVOICE_NUMBER,
                                                                     P_VENDOR_ID      => L_VENDOR_ID,
@@ -1784,24 +2190,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                   BEGIN
                      L_SPECIAL_PAY_LINE_HANDLED := FALSE;
 
+                     -- 3.0 每条有发票号 UPDATE 先解析唯一源 APS；新字段为空才回落历史 ATTR2。
+                     RESOLVE_APS_PAYMENT_NUM(P_INTERFACE_ID        => REC_UPD_SCHEDULE_LINES.INTERFACE_ID,
+                                             P_INVOICE_ID          => L_INVOICE_ID,
+                                             P_EXPENSE_DOC_NUM     => REC_UPD_SCHEDULE_LINES.EXPENSE_DOC_NUM,
+                                             P_VENDOR_ID           => REC_UPD_SCHEDULE_LINES.VENDOR_ID,
+                                             P_SHORT_CODE          => REC_UPD_SCHEDULE_LINES.ORG_ID,
+                                             P_PLANNED_PAYMENT_ID  => REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                             P_CURRENT_PAYMENT_NUM => REC_UPD_SCHEDULE_LINES.APS_PAYMENT_NUM,
+                                             X_PAYMENT_NUM         => L_SOURCE_PAYMENT_NUM,
+                                             X_RESOLVE_MODE        => L_APS_RESOLVE_MODE);
+
                      -- 1.0 UPDATE_FLAG=Y 且 FROZEN_FLAG=N、付款申请号不为空时，
                      --     当前接口行表示付款行；需从同发票原冻结行扣减金额，再生成新的付款行。
                      IF NVL(REC_UPD_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'N' AND
                         REC_UPD_SCHEDULE_LINES.REQUEST_NO IS NOT NULL THEN
                         BEGIN
-                           SELECT PAYMENT_NUM
+                           SELECT APS.PAYMENT_NUM
                              INTO L_FROZEN_PAYMENT_NUM
-                             FROM (SELECT APS.PAYMENT_NUM
-                                     FROM AP_PAYMENT_SCHEDULES_ALL APS
-                                    WHERE APS.INVOICE_ID = L_INVOICE_ID
-                                      AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
-                                      AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
-                                      AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
-                                      AND APS.AMOUNT_REMAINING >=
-                                          REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
-                                      AND APS.AMOUNT_REMAINING > 0
-                                    ORDER BY APS.PAYMENT_NUM)
-                            WHERE ROWNUM = 1;
+                             FROM AP_PAYMENT_SCHEDULES_ALL APS
+                            WHERE APS.INVOICE_ID = L_INVOICE_ID
+                              AND APS.PAYMENT_NUM = L_SOURCE_PAYMENT_NUM
+                              AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
+                              AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                              AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
+                              AND APS.AMOUNT_REMAINING >=
+                                  REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                              AND APS.AMOUNT_REMAINING > 0;
                         EXCEPTION
                            WHEN NO_DATA_FOUND THEN
                               L_MSG       := '未找到可扣减的冻结付款计划行，发票号=' ||
@@ -1957,6 +2372,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                        P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                                        P_SNAPSHOT_STAGE => 'AFTER_INSERT');
 
+                        -- 3.1 冻结转付款后，当前 CPS 改指新生成的可付款 APS。
+                        WRITEBACK_CPS_APS_PAYMENT_NUM(P_INTERFACE_ID => REC_UPD_SCHEDULE_LINES.INTERFACE_ID,
+                                                      P_PAYMENT_NUM  => L_PAYMENT_NUM,
+                                                      P_CONTEXT      => 'FROZEN_TO_PAYMENT');
+
                         L_SPECIAL_PAY_LINE_HANDLED := TRUE;
                      END IF;
 
@@ -1967,7 +2387,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                        INTO L_DUMMY
                        FROM AP_PAYMENT_SCHEDULES_ALL APS
                       WHERE APS.INVOICE_ID = L_INVOICE_ID
-                        AND APS.ATTRIBUTE2 = REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                        AND APS.PAYMENT_NUM = L_SOURCE_PAYMENT_NUM
                         AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未推送到资金--add by sery 20161114
                         AND APS.AMOUNT_REMAINING >= REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
                         AND APS.AMOUNT_REMAINING <> 0;
@@ -1983,7 +2403,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                        INTO L_DUMMY
                        FROM AP_PAYMENT_SCHEDULES_ALL APS
                       WHERE APS.INVOICE_ID = L_INVOICE_ID
-                        AND APS.ATTRIBUTE2 = REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                        AND APS.PAYMENT_NUM = L_SOURCE_PAYMENT_NUM
                         AND APS.AMOUNT_REMAINING = REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
                         AND APS.PAYMENT_STATUS_FLAG <> 'Y'
                         AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
@@ -2003,7 +2423,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                          UPDATE AP_PAYMENT_SCHEDULES_ALL APS
                             SET APS.DUE_DATE = REC_UPD_SCHEDULE_LINES.DUE_DATE
                          WHERE APS.INVOICE_ID = L_INVOICE_ID
-                           AND APS.ATTRIBUTE2 = REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                           AND APS.PAYMENT_NUM = L_SOURCE_PAYMENT_NUM
                            AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
                             AND APS.AMOUNT_REMAINING = REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
                             AND APS.PAYMENT_STATUS_FLAG <> 'Y';
@@ -2011,6 +2431,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                          '，PLANNED_PAYMENT_ID=' ||
                                          REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID ||
                                          '，影响行数=' || SQL%ROWCOUNT);
+
+                        -- 3.2 到期日更新未生成新 APS，但仍回写解析结果以自愈历史 CPS。
+                        WRITEBACK_CPS_APS_PAYMENT_NUM(P_INTERFACE_ID => REC_UPD_SCHEDULE_LINES.INTERFACE_ID,
+                                                      P_PAYMENT_NUM  => L_SOURCE_PAYMENT_NUM,
+                                                      P_CONTEXT      => 'UPDATE_DUE_DATE');
 
                          L_DUMMY := 0;
                       END IF;
@@ -2022,8 +2447,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                        FROM (SELECT APS.*
                                                FROM AP_PAYMENT_SCHEDULES_ALL APS
                                               WHERE APS.INVOICE_ID = L_INVOICE_ID
-                                                AND APS.ATTRIBUTE2 =
-                                                    REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID
+                                                AND APS.PAYMENT_NUM = L_SOURCE_PAYMENT_NUM
                                                 AND APS.AMOUNT_REMAINING >=
                                                     REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT --MODIFIED BY ECHIZEN_HUA 20161219 增加金额相等的情况
                                                 AND APS.AMOUNT_REMAINING > 0
@@ -2173,6 +2597,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                            P_PAYMENT_NUM    => L_PAYMENT_NUM,
                                                            P_AMOUNT         => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                                            P_SNAPSHOT_STAGE => 'AFTER_INSERT');
+                            -- 3.3 普通拆分后，只有当前 CPS 改指新目标 APS，其余合并组接口行保持源号。
+                            WRITEBACK_CPS_APS_PAYMENT_NUM(P_INTERFACE_ID => REC_UPD_SCHEDULE_LINES.INTERFACE_ID,
+                                                          P_PAYMENT_NUM  => L_PAYMENT_NUM,
+                                                          P_CONTEXT      => 'SPLIT_TARGET');
                            END LOOP;
                       END IF;
                      END IF;
@@ -2250,6 +2678,28 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                P_MODULE => 'UPDATE_PAY_SCHEDULE',
                                                P_PACKAGE_NAME => G_PKG_NAME);
    END UPDATE_PAY_SCHEDULE;
+
+   /*===============================================================
+     Program Name:   UPDATE_PAY_SCHEDULE2
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   处理无发票号的供应商余额付款计划拆分
+     Parameters  :
+                  out    X_RETURN_STATUS       -- 返回状态
+                  out    X_RETURN_MSG          -- 返回消息
+                  out    X_ERR_COUNT           -- 错误数量
+                  in     P_ORG_ID              -- 组织主键
+                  in     P_USER                -- 接口用户过滤
+                  in     P_LOCK_REQUEST_ID     -- 锁定请求号
+     Return      :   无
+     Description :   单条 CPS 可跨多张发票生成多条 APS，保持原分摊逻辑且明确
+                     不维护单值 CPS.APS_PAYMENT_NUM。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua         Creation
+     V1.6      2026-08-20   echizen_hua       明确排除单值 APS_PAYMENT_NUM 维护
+   ===============================================================*/
    PROCEDURE UPDATE_PAY_SCHEDULE2(X_RETURN_STATUS OUT VARCHAR2,
                                X_RETURN_MSG    OUT VARCHAR2,
                                X_ERR_COUNT     OUT NUMBER,
@@ -2330,6 +2780,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       LOG_PAY_SCHEDULE('UPDATE_PAY_SCHEDULE2批次开始，P_ORG_ID=' || NVL(TO_CHAR(P_ORG_ID), 'ALL') ||
                        '，P_USER=' || NVL(P_USER, 'ALL') ||
                        '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'));
+      -- 1.0 无发票号 CPS 可跨多张发票生成多条 APS，不维护误导性的单值 APS_PAYMENT_NUM。
+      LOG_PAY_SCHEDULE('UPDATE_PAY_SCHEDULE2 不维护 CPS.APS_PAYMENT_NUM：该流程不存在唯一单票映射。');
       FOR UPD_DATA IN (SELECT CPS.VENDOR_ID,
                               CPS.INTERFACE_ID,
                               CPS.VENDOR_SITE_ID,
