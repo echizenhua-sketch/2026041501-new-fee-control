@@ -11,6 +11,7 @@
   Version    Date         Name             Description
   --------  ----------   ---------------   --------------------
   V1.0      2026-08-21   echizen_hua       Creation
+  V1.1      2026-08-21   echizen_hua       Allow ENABLED_FLAG to be NULL
 ===============================================================*/
 
 -- 1. 创建供应商与客户映射主表
@@ -27,7 +28,7 @@ CREATE TABLE CUX.CUX_VENDOR_CUSTOMER_MAP
   CUST_ACCOUNT_ID        NUMBER,
   ORG_ID                 NUMBER,
   ORGANIZATION_ID        NUMBER,
-  ENABLED_FLAG           VARCHAR2(1)    DEFAULT 'Y' NOT NULL,
+  ENABLED_FLAG           VARCHAR2(1)    DEFAULT 'Y',
   DESCRIPTION            VARCHAR2(4000),
   SOURCE_CODE            VARCHAR2(30),
   SOURCE_LINE_ID         NUMBER,
