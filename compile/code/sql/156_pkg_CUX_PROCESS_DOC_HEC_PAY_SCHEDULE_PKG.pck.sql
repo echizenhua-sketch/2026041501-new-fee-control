@@ -1921,13 +1921,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                   in     P_USER                -- 接口用户过滤
                   in     P_LOCK_REQUEST_ID     -- 锁定请求号
      Return      :   无
-     Description :   先解析同票唯一 APS.PAYMENT_NUM，再沿用原业务门闩执行到期日
-                     更新、普通拆分或冻结转付款，并维护当前 CPS 单值关联。
+     Description :   冻结转付款按同票冻结状态解析唯一 APS，普通更新按 CPS 关联解析
+                     唯一 APS.PAYMENT_NUM，再沿用原业务门闩处理并维护 CPS 单值关联。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-07-15   liguanhua         Creation
      V1.6      2026-08-20   echizen_hua       增加新字段优先、历史回落和拆分回写
+     V1.7      2026-08-21   echizen_hua       冻结释放跳过 ATTRIBUTE2 关联并修复错误消息串行污染
    ===============================================================*/
    PROCEDURE UPDATE_PAY_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                              X_RETURN_MSG    OUT VARCHAR2,
@@ -2030,6 +2031,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       L_MSG                       VARCHAR2(500);
       L_SAFE_STATUS               VARCHAR2(1);
       L_SAFE_MSG                  VARCHAR2(4000);
+      L_FROZEN_MATCH_COUNT        NUMBER;
       L_FROZEN_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
       L_SOURCE_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
       L_APS_RESOLVE_MODE          VARCHAR2(30);
@@ -2049,6 +2051,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       LOOP
 
          BEGIN
+            -- 1.0 每张发票开始前清空错误消息，防止上一张发票的失败原因污染当前处理结果。
+            L_MSG := NULL;
             -- 1.1 每张发票更新付款计划使用固定分隔日志，方便并发请求输出中区分单据明细。
             LOG_PAY_SCHEDULE('=============第' || TO_CHAR(CUR_UPD_SCHEDULE_HEADERS%ROWCOUNT) ||
                              '张付款计划更新' ||
@@ -2191,45 +2195,55 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                                     P_UPDATE_FLAG    => L_UPDATE_FLAG)
                LOOP
                   BEGIN
+                     -- 3.0 每条接口行独立初始化错误消息和特殊分支标记，避免批次内串行污染。
+                     L_MSG                       := NULL;
                      L_SPECIAL_PAY_LINE_HANDLED := FALSE;
 
-                     -- 3.0 每条有发票号 UPDATE 先解析唯一源 APS；新字段为空才回落历史 ATTR2。
-                     RESOLVE_APS_PAYMENT_NUM(P_INTERFACE_ID        => REC_UPD_SCHEDULE_LINES.INTERFACE_ID,
-                                             P_INVOICE_ID          => L_INVOICE_ID,
-                                             P_EXPENSE_DOC_NUM     => REC_UPD_SCHEDULE_LINES.EXPENSE_DOC_NUM,
-                                             P_VENDOR_ID           => REC_UPD_SCHEDULE_LINES.VENDOR_ID,
-                                             P_SHORT_CODE          => REC_UPD_SCHEDULE_LINES.ORG_ID,
-                                             P_PLANNED_PAYMENT_ID  => REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
-                                             P_CURRENT_PAYMENT_NUM => REC_UPD_SCHEDULE_LINES.APS_PAYMENT_NUM,
-                                             X_PAYMENT_NUM         => L_SOURCE_PAYMENT_NUM,
-                                             X_RESOLVE_MODE        => L_APS_RESOLVE_MODE);
-
-                     -- 1.0 UPDATE_FLAG=Y 且 FROZEN_FLAG=N、付款申请号不为空时，
+                     -- 3.1 UPDATE_FLAG=Y 且 FROZEN_FLAG=N、付款申请号不为空时，
                      --     当前接口行表示付款行；需从同发票原冻结行扣减金额，再生成新的付款行。
                      IF NVL(REC_UPD_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'N' AND
                         REC_UPD_SCHEDULE_LINES.REQUEST_NO IS NOT NULL THEN
-                        BEGIN
-                           SELECT APS.PAYMENT_NUM
-                             INTO L_FROZEN_PAYMENT_NUM
-                             FROM AP_PAYMENT_SCHEDULES_ALL APS
-                            WHERE APS.INVOICE_ID = L_INVOICE_ID
-                              AND APS.PAYMENT_NUM = L_SOURCE_PAYMENT_NUM
-                              AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
-                              AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
-                              AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
-                              AND APS.AMOUNT_REMAINING >=
-                                  REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
-                              AND APS.AMOUNT_REMAINING > 0;
-                        EXCEPTION
-                           WHEN NO_DATA_FOUND THEN
-                              L_MSG       := '未找到可扣减的冻结付款计划行，发票号=' ||
-                                             L_INVOICE_NUMBER ||
-                                             '，付款申请号=' ||
-                                             REC_UPD_SCHEDULE_LINES.REQUEST_NO;
-                              X_ERR_COUNT := X_ERR_COUNT + 1;
-                              LOG_PAY_SCHEDULE(L_MSG);
-                              RAISE L_EXCEPTION;
-                        END;
+                        -- 3.1.1 冻结释放不依赖 CPS.PLANNED_PAYMENT_ID 或 APS.ATTRIBUTE2，
+                        --       仅按同票、冻结、未支付、未推资金及可扣减金额筛选候选 APS。
+                        SELECT COUNT(*), MIN(APS.PAYMENT_NUM)
+                          INTO L_FROZEN_MATCH_COUNT, L_FROZEN_PAYMENT_NUM
+                          FROM AP_PAYMENT_SCHEDULES_ALL APS
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID
+                           AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
+                           AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                           AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
+                           AND APS.AMOUNT_REMAINING >=
+                               REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
+                           AND APS.AMOUNT_REMAINING > 0;
+
+                        -- 3.1.2 候选冻结行必须严格唯一；0 行或多行均封闭失败，禁止任取一行扣减。
+                        IF L_FROZEN_MATCH_COUNT = 0 THEN
+                           L_MSG       := '未找到可扣减的冻结付款计划行，发票号=' ||
+                                          L_INVOICE_NUMBER ||
+                                          '，付款申请号=' ||
+                                          REC_UPD_SCHEDULE_LINES.REQUEST_NO ||
+                                          '，INTERFACE_ID=' ||
+                                          REC_UPD_SCHEDULE_LINES.INTERFACE_ID;
+                           X_ERR_COUNT := X_ERR_COUNT + 1;
+                           LOG_PAY_SCHEDULE(L_MSG);
+                           RAISE L_EXCEPTION;
+                        ELSIF L_FROZEN_MATCH_COUNT > 1 THEN
+                           L_MSG       := '存在多个可扣减的冻结付款计划行，发票号=' ||
+                                          L_INVOICE_NUMBER ||
+                                          '，付款申请号=' ||
+                                          REC_UPD_SCHEDULE_LINES.REQUEST_NO ||
+                                          '，INTERFACE_ID=' ||
+                                          REC_UPD_SCHEDULE_LINES.INTERFACE_ID ||
+                                          '，候选数=' || L_FROZEN_MATCH_COUNT;
+                           X_ERR_COUNT := X_ERR_COUNT + 1;
+                           LOG_PAY_SCHEDULE(L_MSG);
+                           RAISE L_EXCEPTION;
+                        END IF;
+
+                        LOG_PAY_SCHEDULE('冻结释放唯一 APS 解析完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，INTERFACE_ID=' || REC_UPD_SCHEDULE_LINES.INTERFACE_ID ||
+                                         '，PAYMENT_NUM=' || L_FROZEN_PAYMENT_NUM ||
+                                         '，候选数=' || L_FROZEN_MATCH_COUNT);
 
                         VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => L_INVOICE_ID,
                                                    P_PAYMENT_NUM   => L_FROZEN_PAYMENT_NUM,
@@ -2381,6 +2395,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                       P_CONTEXT      => 'FROZEN_TO_PAYMENT');
 
                         L_SPECIAL_PAY_LINE_HANDLED := TRUE;
+                     ELSE
+                        -- 3.2 普通到期日更新和拆分继续按 CPS 新字段、原 CREATE CPS、历史 ATTRIBUTE2 顺序解析。
+                        RESOLVE_APS_PAYMENT_NUM(P_INTERFACE_ID        => REC_UPD_SCHEDULE_LINES.INTERFACE_ID,
+                                                P_INVOICE_ID          => L_INVOICE_ID,
+                                                P_EXPENSE_DOC_NUM     => REC_UPD_SCHEDULE_LINES.EXPENSE_DOC_NUM,
+                                                P_VENDOR_ID           => REC_UPD_SCHEDULE_LINES.VENDOR_ID,
+                                                P_SHORT_CODE          => REC_UPD_SCHEDULE_LINES.ORG_ID,
+                                                P_PLANNED_PAYMENT_ID  => REC_UPD_SCHEDULE_LINES.PLANNED_PAYMENT_ID,
+                                                P_CURRENT_PAYMENT_NUM => REC_UPD_SCHEDULE_LINES.APS_PAYMENT_NUM,
+                                                X_PAYMENT_NUM         => L_SOURCE_PAYMENT_NUM,
+                                                X_RESOLVE_MODE        => L_APS_RESOLVE_MODE);
                      END IF;
 
                      IF NOT L_SPECIAL_PAY_LINE_HANDLED THEN
