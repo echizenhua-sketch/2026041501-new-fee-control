@@ -204,6 +204,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *    V1.1      2026-07-15   echizen_hua       COMPLETED 占用按接口头ID关联，
    *                                              兼容发票号改号后取消释放。
    *    V1.2      2026-07-23   echizen_hua       支持负数量预占：冲减已开票接收数量。
+   *    V1.4      2026-08-21   liguanhua         RTV 预占按源 RECEIVE/MATCH 关联 AP 行，
+   *                                              支持已取消历史 AP 正确释放占用。
      ===============================================================*/
    PROCEDURE RESERVE_PO_RCV_MATCH_QTY(P_REQUEST_ID           IN NUMBER,
                                       P_INVOICE_INTERFACE_ID IN NUMBER,
@@ -240,7 +242,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *    Description :   与 RESERVE_PO_RCV_MATCH_QTY 第 3 步的占用统计口径完全一致：
    *                    统计 NEW 与有效 COMPLETED 的同向预占，COMPLETED 有效性按
    *                    INVOICE_INTERFACE_ID 关联本单 AP 发票并兼容 原号-N 改号，
-   *                    关联到已取消/discard 的 AP 时不计入占用。
+   *                    RTV 预占同时按其源 RECEIVE/MATCH 事务关联 AP 行，关联到
+   *                    已取消/discard 的 AP 时不计入占用。
    *                    供写接口前的只读预检复用，避免预检与实处理口径分叉。
    *                    本函数不加锁、不写表，只用于预检估算；真正的额度裁决仍在
    *                    RESERVE_PO_RCV_MATCH_QTY 内加 DBMS_LOCK 后重算。
@@ -248,6 +251,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *    Version    Date         Name             Description
    *    --------  ----------   ---------------   --------------------
    *    V1.0      2026-07-25   echizen_hua       Creation：修复预检不扣 CUX 预占缺陷
+   *    V1.4      2026-08-21   liguanhua         RTV 预占按源 RECEIVE/MATCH 关联 AP 行，
+   *                                              修复取消发票占用未释放。
      ===============================================================*/
    FUNCTION GET_PO_RCV_OCCUPIED_QTY(P_RCV_TRANSACTION_ID IN NUMBER,
                                     P_DIRECTION_FLAG     IN VARCHAR2) RETURN NUMBER;
@@ -665,6 +670,54 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    END CLEAN_STALE_PO_RCV_MATCH_QTY;
 
    /*===============================================================
+     Program Name:   GET_RCV_SOURCE_TRANSACTION_ID
+     Author      :   liguanhua
+     Created     :   2026-08-21
+     Purpose     :   从当前接收事务沿父事务链回溯源 RECEIVE/MATCH 事务。
+     Parameters  :
+                  in     P_RCV_TRANSACTION_ID    -- 当前接收事务 ID
+     Return      :   源 RECEIVE/MATCH 事务 ID；无源或异常时返回入参
+     Description :   RTV 预占记录保留 RETURN TO VENDOR 事务 ID，但 AP 发票行
+                     通过标准接口落在源 RECEIVE/MATCH 事务上；本函数统一解析
+                     两者之间的 RCV_TRANSACTIONS 父链。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------  --------------------
+     V1.0      2026-08-21   liguanhua         Creation：支持 RTV 预占回溯源事务。
+   ===============================================================*/
+   FUNCTION GET_RCV_SOURCE_TRANSACTION_ID(P_RCV_TRANSACTION_ID IN NUMBER)
+      RETURN NUMBER IS
+      L_SOURCE_RCV_TRANSACTION_ID NUMBER;
+   BEGIN
+      -- 1. 入参缺失时无可回溯，保持 NULL 语义。
+      IF P_RCV_TRANSACTION_ID IS NULL THEN
+         RETURN NULL;
+      END IF;
+
+      -- 2. 沿 RCV_TRANSACTIONS.PARENT_TRANSACTION_ID 向上回溯，取最深层源 RECEIVE/MATCH。
+      SELECT MAX(TRANSACTION_ID) KEEP (DENSE_RANK LAST ORDER BY LVL)
+        INTO L_SOURCE_RCV_TRANSACTION_ID
+        FROM (SELECT UP_RT.TRANSACTION_ID,
+                     UP_RT.TRANSACTION_TYPE,
+                     LEVEL LVL
+                FROM RCV_TRANSACTIONS UP_RT
+               START WITH UP_RT.TRANSACTION_ID = P_RCV_TRANSACTION_ID
+             CONNECT BY NOCYCLE
+                     PRIOR UP_RT.PARENT_TRANSACTION_ID = UP_RT.TRANSACTION_ID)
+       WHERE TRANSACTION_TYPE IN ('RECEIVE', 'MATCH');
+
+      -- 3. 无源事务时保留原事务 ID，确保历史直接按 RTV ID 的并发保护不被削弱。
+      RETURN NVL(L_SOURCE_RCV_TRANSACTION_ID, P_RCV_TRANSACTION_ID);
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 4. 回溯异常不阻断只读占用查询，回退原事务 ID并记录诊断信息。
+         LOG_MSG(P_MSG    => '回溯 PO 接收源 RECEIVE/MATCH 失败，RCV_TRANSACTION_ID=' ||
+                             P_RCV_TRANSACTION_ID || '，错误：' || SQLERRM,
+                 P_MODULE => 'GET_RCV_SOURCE_TRANSACTION_ID');
+         RETURN P_RCV_TRANSACTION_ID;
+   END GET_RCV_SOURCE_TRANSACTION_ID;
+
+   /*===============================================================
      Program Name:   GET_PO_RCV_OCCUPIED_QTY
      Author      :   echizen_hua
      Created     :   2026-07-25
@@ -675,6 +728,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
      Return      :   已占用数量绝对值；无占用或入参为空时返回 0
      Description :   统计 NEW 与有效 COMPLETED 的同向预占，口径与
                      RESERVE_PO_RCV_MATCH_QTY 第 3 步一致，由该过程与写接口前预检共用。
+                     COMPLETED 的 AP 行同时按当前事务及源 RECEIVE/MATCH 事务关联，
+                     以识别 RTV 预占对应的标准 AP 发票行。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -682,20 +737,26 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    ===============================================================*/
    FUNCTION GET_PO_RCV_OCCUPIED_QTY(P_RCV_TRANSACTION_ID IN NUMBER,
                                     P_DIRECTION_FLAG     IN VARCHAR2) RETURN NUMBER IS
-      L_OCCUPIED_QTY NUMBER := 0;
+      L_OCCUPIED_QTY              NUMBER := 0;
+      L_SOURCE_RCV_TRANSACTION_ID NUMBER;
    BEGIN
       -- 1. 入参缺失时按无占用处理，避免调用方额外判空
       IF P_RCV_TRANSACTION_ID IS NULL OR P_DIRECTION_FLAG IS NULL THEN
          RETURN 0;
       END IF;
 
-      -- 2. 按方向分别累计已占用数量绝对值：
-      --    2.1 N=负向只累计负预占（占用可冲减的已开票数量）；
-      --    2.2 P=正向只累计正预占（占用可开票数量）。
-      -- 3. COMPLETED 有效性判断（与预占过程同口径）：
-      --    3.1 能关联到本单未取消/未 discard 的 AP 发票行 → 计入占用；
-      --    3.2 完全找不到本单 AP 行 → 仍计入占用，防并发抢量；
-      --    3.3 只能关联到已取消/discard 的 AP → 不计入占用。
+      -- 2. RTV 预占按父事务链解析源 RECEIVE/MATCH，直接 RECEIVE/MATCH 会解析为自身。
+      L_SOURCE_RCV_TRANSACTION_ID := GET_RCV_SOURCE_TRANSACTION_ID(
+                                        P_RCV_TRANSACTION_ID);
+
+      -- 3. 按方向分别累计已占用数量绝对值：
+      --    3.1 N=负向只累计负预占（占用可冲减的已开票数量）；
+      --    3.2 P=正向只累计正预占（占用可开票数量）。
+      -- 4. COMPLETED 有效性判断（与预占过程同口径）：
+      --    4.1 能关联到本单未取消/未 discard 的 AP 发票行 → 计入占用；
+      --    4.2 完全找不到本单 AP 行 → 仍计入占用，防并发抢量；
+      --    4.3 只能关联到已取消/discard 的 AP → 不计入占用；
+      --    4.4 AP 行优先按当前事务或源 RECEIVE/MATCH 事务识别。
       SELECT NVL(SUM(CASE
                         WHEN P_DIRECTION_FLAG = 'N' AND NVL(Q.RESERVED_QTY, 0) < 0 THEN
                          ABS(Q.RESERVED_QTY)
@@ -718,7 +779,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                        CUX_REIMB_INVOICE_H   H
                  WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
                    AND AIL.INVOICE_ID = AIA.INVOICE_ID
-                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
+                   AND (AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID OR
+                        AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_TRANSACTION_ID)
                    AND AIA.CANCELLED_DATE IS NULL
                    AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y'
                    AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y'
@@ -735,7 +797,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
                        CUX_REIMB_INVOICE_H   H
                  WHERE H.INVOICE_INTERFACE_ID = Q.INVOICE_INTERFACE_ID
                    AND AIL.INVOICE_ID = AIA.INVOICE_ID
-                   AND AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID
+                   AND (AIL.RCV_TRANSACTION_ID = Q.RCV_TRANSACTION_ID OR
+                        AIL.RCV_TRANSACTION_ID = L_SOURCE_RCV_TRANSACTION_ID)
                    AND (Q.ORG_ID IS NULL OR AIA.ORG_ID = Q.ORG_ID)
                    AND (Q.VENDOR_ID IS NULL OR AIA.VENDOR_ID = Q.VENDOR_ID)
                    AND (AIA.INVOICE_NUM = H.INVOICE_NUM OR
