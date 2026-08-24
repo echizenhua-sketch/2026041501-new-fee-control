@@ -422,6 +422,7 @@
        V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
        V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
        V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
+       V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4156,6 +4157,7 @@ END CUX_DATABASE_HEC_PKG_V2;
        V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
        V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
        V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
+       V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4193,12 +4195,30 @@ END CUX_DATABASE_HEC_PKG_V2;
                 L.STATUS_DESC,
                 L.STATUS,
                 L.JE_LINE_NUM,
-                L.CURRENCY_CODE,
+                -- V5.1 原币借贷都为0时取账套本位币
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    NVL(GL.CURRENCY_CODE, L.CURRENCY_CODE)
+                   ELSE
+                    L.CURRENCY_CODE
+                END AS CURRENCY_CODE,
                 L.VOUCHER_NUMBER,
                 L.USER_JE_CATEGORY_NAME,
                 L.LINE_DESC,
-                L.ENTERED_DR,
-                L.ENTERED_CR,
+                -- V5.1 原币借贷都为0时取本位币借方金额
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    L.ACCOUNTED_DR
+                   ELSE
+                    L.ENTERED_DR
+                END AS ENTERED_DR,
+                -- V5.1 原币借贷都为0时取本位币贷方金额
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    L.ACCOUNTED_CR
+                   ELSE
+                    L.ENTERED_CR
+                END AS ENTERED_CR,
                 L.ACCOUNTED_DR,
                 L.ACCOUNTED_CR,
                 L.JE_HEADER_ID,
@@ -4226,6 +4246,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                 L.XLAT.CREATED_BY_NAME AS XLAT_CREATED_BY_NAME,
                 L.XLAT.TXN_DESC AS XLAT_TXN_DESC
            FROM CUX_GL_BAL_JE_LINES_V    L,
+                GL_LEDGERS               GL,
                 GL_CODE_COMBINATIONS_KFV GCC,
                 FND_FLEX_VALUES_VL       S1,
                 FND_FLEX_VALUES_VL       S2,
@@ -4235,6 +4256,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                 FND_FLEX_VALUES_VL       S6,
                 FND_FLEX_VALUES_VL       S7
           WHERE 1 = 1
+            AND L.LEDGER_ID = GL.LEDGER_ID(+)
             AND L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
             AND S1.FLEX_VALUE_SET_ID(+) = 1015871
             AND S1.FLEX_VALUE(+) = GCC.SEGMENT1
