@@ -25,6 +25,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
       V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
       V1.4      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+       V1.5      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
      ===============================================================*/
 
    /*===============================================================
@@ -461,7 +462,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                            AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7 排除费控GL直连日记账（来源名固定'费控导入'）
             AND (L.USER_JE_SOURCE_NAME IS NULL
-                 OR L.USER_JE_SOURCE_NAME <> '费控导入');
+                 OR L.USER_JE_SOURCE_NAME <> '费控导入')
+            -- V1.5 过滤金额全为0或NULL的无效分录行：原币与本位币借贷金额均无有效值（全为0/NULL）的行直接过滤
+            AND (NVL(L.ENTERED_DR, 0) <> 0 OR NVL(L.ENTERED_CR, 0) <> 0
+                 OR NVL(L.ACCOUNTED_DR, 0) <> 0 OR NVL(L.ACCOUNTED_CR, 0) <> 0);
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 

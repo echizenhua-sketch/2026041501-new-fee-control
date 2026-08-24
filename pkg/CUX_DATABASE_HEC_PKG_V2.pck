@@ -423,6 +423,7 @@
        V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
        V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
        V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+        V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4158,6 +4159,7 @@ END CUX_DATABASE_HEC_PKG_V2;
        V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
        V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
        V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+        V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4298,7 +4300,10 @@ END CUX_DATABASE_HEC_PKG_V2;
                            AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7 排除费控GL直连日记账（来源名固定'费控导入'）
             AND (L.USER_JE_SOURCE_NAME IS NULL
-                 OR L.USER_JE_SOURCE_NAME <> '费控导入');
+                 OR L.USER_JE_SOURCE_NAME <> '费控导入')
+            -- V5.2 过滤金额全为0或NULL的无效分录行：原币与本位币借贷金额均无有效值（全为0/NULL）的行直接过滤
+            AND (NVL(L.ENTERED_DR, 0) <> 0 OR NVL(L.ENTERED_CR, 0) <> 0
+                 OR NVL(L.ACCOUNTED_DR, 0) <> 0 OR NVL(L.ACCOUNTED_CR, 0) <> 0);
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
