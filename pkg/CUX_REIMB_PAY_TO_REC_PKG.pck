@@ -104,6 +104,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.4      2026-08-18   echizen_hua       预付抵充扩展：新增 PROCESS_PREPAY_REQUEST 独立过程(CPS驱动+CRH中转+只允许全额抵充+按DEDPAY打标判互斥)；PAY_DEDPAY_VIRTUAL_PAYMENT 增加可选参数 P_SCHEDULE_DOC_NUM(默认NULL,应付路径行为不变)；应付主流程代码零改动
   REM 1.5      2026-08-19   echizen_hua       MAIN统一编排应付/预付抵充；业务失败继续下一路径并返回警告1，仅ORA/公共环境异常返回错误2
   REM 1.5.1    2026-08-19   echizen_hua       公司预校验异常消息入FND消息栈，避免HANDLE_EXCEPTIONS覆盖具体原因
+  REM 1.6      2026-08-25   echizen_hua       增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -1188,6 +1189,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   --- Last Create by    ：   echizen_hua
   --- Last creation date：   2026-08-12
   --- Update History    ：   2026-08-19 V1.5.1 公司预校验异常消息入FND消息栈
+  ---                        2026-08-25 V1.6 增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   -----------------------------------------------------------------------
   PROCEDURE PROCESS_REQUEST(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                             P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -1287,6 +1289,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     L_CACHED_COMPANY VARCHAR2(30); -- 已缓存 OU/收款方法对应的公司编码（防跨公司残留）
     L_OU_ID          NUMBER; -- 账套→OU 映射后的 ORGANIZATION_ID
     L_CUSTOMER_CODE  AR_CUSTOMERS.CUSTOMER_NUMBER%TYPE; -- 客户编码（AP_INVOICES_ALL.ATTRIBUTE15）
+    L_VENDOR_NAME    PO_VENDORS.VENDOR_NAME%TYPE; -- AP 发票供应商名称（用于映射表匹配）
     L_AP_INVOICE_ID  NUMBER; -- 定位到的 AP 发票 ID
     L_AP_REMAINING   NUMBER; -- AP 发票未付金额（仅含正向待付+非冻结行，V1.3.3）
     L_GATE_FAIL_MSG  VARCHAR2(1000); -- 金额一致性闸门失败信息
@@ -1408,6 +1411,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
 
       -- 4.1 行级变量复位：禁止带上一行残留值继续调用 API（基线缺陷修复）。
       L_CUSTOMER_CODE              := NULL;
+      L_VENDOR_NAME                := NULL;
       L_AP_INVOICE_ID              := NULL;
       L_REMITTANCE_BANK_ACCOUNT_ID := NULL;
       L_SITE_USE_ID                := NULL;
@@ -1534,13 +1538,15 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         END IF;
       END IF;
 
-      -- 4.5 客户编码：读取 AP_INVOICES_ALL.ATTRIBUTE15；为空行级跳过，
-      --     财务补录后重跑自动捞取（方案 4.1.2 第 2 条）。
+      -- 4.5 客户编码：第一层优先读取 AP_INVOICES_ALL.ATTRIBUTE15；
+      --     若获取不到（为空或历史噪声值），进入第二层：按 AP 发票供应商名称在 CUX_VENDOR_CUSTOMER_MAP 查找唯一客户编码。
+      --     若获取不到或获取多条，均报错不再往下处理。
       --     V1.3.3 2026-08-13 过滤 ATTRIBUTE15 历史噪声值 '0'（该列自 2014 年起
       --     存在值为 '0' 的 LM/J 系列历史数据，非真实客户编码）。
       --     注意：不能按 ATTRIBUTE10='DEDPAY' 过滤——路径二「前期发票」的
       --     ATTRIBUTE10 是 INTERFACE/NULL 而非 DEDPAY，加该条件会误跳过全部路径二行。
       IF L_ROW_ERR IS NULL THEN
+        -- 4.5.1 第一层：读取 AP 发票头 ATTRIBUTE15
         BEGIN
           SELECT AIA.ATTRIBUTE15
             INTO L_CUSTOMER_CODE
@@ -1551,20 +1557,64 @@ END CUX_REIMB_PAY_TO_REC_PKG;
             L_CUSTOMER_CODE := NULL;
         END;
 
-        -- 4.5.0 噪声值归一：'0' 及纯零串不是有效客户编码，按未补录处理
+        -- 4.5.2 噪声值归一：'0' 及纯零串不是有效客户编码，按未维护处理
         IF L_CUSTOMER_CODE IS NOT NULL AND
            TRIM(TRANSLATE(L_CUSTOMER_CODE, '0', ' ')) IS NULL THEN
           LOG_MSG('AP 发票 ATTRIBUTE15 为历史噪声值(' || L_CUSTOMER_CODE ||
-                  ')，按未补录客户编码处理，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM);
+                  ')，尝试从映射表获取客户编码，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM);
           L_CUSTOMER_CODE := NULL;
         END IF;
 
+        -- 4.5.3 第二层：发票头 ATTRIBUTE15 获取不到时，从 CUX_VENDOR_CUSTOMER_MAP 按供应商名称查找
         IF L_CUSTOMER_CODE IS NULL THEN
-          L_ROW_ERR := 'AP 发票客户编码(ATTRIBUTE15)为空或为历史噪声值，行级跳过，请财务补录 AP_INVOICES_ALL.ATTRIBUTE15 后重跑自动捞取，INVOICE_NUM=' ||
-                       T_DATA(IDX).INVOICE_NUM;
-          LOG_MSG(L_ROW_ERR);
-        ELSE
-          -- 4.5.1 客户有效性校验
+          BEGIN
+            SELECT PV.VENDOR_NAME
+              INTO L_VENDOR_NAME
+              FROM AP_INVOICES_ALL AIA,
+                   PO_VENDORS      PV
+             WHERE AIA.INVOICE_ID = L_AP_INVOICE_ID
+               AND AIA.VENDOR_ID = PV.VENDOR_ID;
+          EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+              L_VENDOR_NAME := NULL;
+            WHEN OTHERS THEN
+              L_VENDOR_NAME := NULL;
+          END;
+
+          IF L_VENDOR_NAME IS NULL THEN
+            L_ROW_ERR := 'AP 发票客户编码(ATTRIBUTE15)为空，且未找到 AP 发票对应的供应商名称，无法从映射表获取客户编码，INVOICE_NUM=' ||
+                         T_DATA(IDX).INVOICE_NUM;
+            LOG_MSG(L_ROW_ERR);
+          ELSE
+            BEGIN
+              SELECT MAP.CUSTOMER_NUMBER
+                INTO L_CUSTOMER_CODE
+                FROM CUX_VENDOR_CUSTOMER_MAP MAP
+               WHERE MAP.VENDOR_NAME = L_VENDOR_NAME;
+              LOG_MSG('从映射表 CUX_VENDOR_CUSTOMER_MAP 获取到客户编码：' || L_CUSTOMER_CODE ||
+                      '（供应商名称=' || L_VENDOR_NAME || '，INVOICE_NUM=' ||
+                      T_DATA(IDX).INVOICE_NUM || '）');
+            EXCEPTION
+              WHEN NO_DATA_FOUND THEN
+                L_ROW_ERR := 'AP 发票客户编码(ATTRIBUTE15)为空，且根据供应商名称【' || L_VENDOR_NAME ||
+                             '】在映射表 CUX_VENDOR_CUSTOMER_MAP 中未找到对应的客户编码，INVOICE_NUM=' ||
+                             T_DATA(IDX).INVOICE_NUM;
+                LOG_MSG(L_ROW_ERR);
+              WHEN TOO_MANY_ROWS THEN
+                L_ROW_ERR := 'AP 发票客户编码(ATTRIBUTE15)为空，且根据供应商名称【' || L_VENDOR_NAME ||
+                             '】在映射表 CUX_VENDOR_CUSTOMER_MAP 中找到多条客户编码映射，无法确定唯一客户，INVOICE_NUM=' ||
+                             T_DATA(IDX).INVOICE_NUM;
+                LOG_MSG(L_ROW_ERR);
+              WHEN OTHERS THEN
+                L_ROW_ERR := 'AP 发票客户编码(ATTRIBUTE15)为空，从映射表 CUX_VENDOR_CUSTOMER_MAP 获取客户编码异常: ' ||
+                             SQLERRM || '，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM;
+                LOG_MSG(L_ROW_ERR);
+            END;
+          END IF;
+        END IF;
+
+        -- 4.5.4 客户主数据有效性校验
+        IF L_ROW_ERR IS NULL AND L_CUSTOMER_CODE IS NOT NULL THEN
           BEGIN
             SELECT AC.CUSTOMER_NUMBER
               INTO L_CUSTOMER_CODE
@@ -2031,6 +2081,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   --------  ----------   ---------------  --------------------
   V1.4      2026-08-18   echizen_hua      新增预付款抵充处理过程
   V1.5      2026-08-19   echizen_hua      业务全败由错误2调整为警告1
+  V1.6      2026-08-25   echizen_hua      增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   ---------------------------------------------------------------
   与应付路径的差异（依据方案文档第8章，均经PROD/UAT实测）：
   1) CPS.EXPENSE_DOC_NUM存CHECK_REQUEST_NUMBER，经CRH取EMS_CHECK_NUM定位AP预付发票；
@@ -2133,6 +2184,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     L_ROW_ERR        VARCHAR2(2000);
     L_GATE_FAIL_MSG  VARCHAR2(2000);
     L_CUSTOMER_CODE  AR_CUSTOMERS.CUSTOMER_NUMBER%TYPE;
+    L_VENDOR_NAME    PO_VENDORS.VENDOR_NAME%TYPE;
     L_MAX_ALLOW      NUMBER; -- 双口径上限 MIN(付款余额, 核销余额)
     L_APPLY_REMAIN   NUMBER; -- 核销余额 = 发票额 - 已核销
 
@@ -2202,6 +2254,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       L_ROW_ERR          := NULL;
       L_GATE_FAIL_MSG    := NULL;
       L_CUSTOMER_CODE    := NULL;
+      L_VENDOR_NAME      := NULL;
       L_REC_OK           := FALSE;
       L_RECEIPT_NUMBER   := NULL;
       L_CASH_RECEIPT_ID  := NULL;
@@ -2295,22 +2348,71 @@ END CUX_REIMB_PAY_TO_REC_PKG;
         LOG_MSG(L_GATE_FAIL_MSG);
       END IF;
 
-      -- 3.6 客户编码：读 AP 预付发票 ATTRIBUTE15（与应付同口径），噪声值 '0' 视为未补录
+      -- 3.6 客户编码：第一层读取 AP 预付发票 ATTRIBUTE15；
+      --     若获取不到（为空或历史噪声值），进入第二层：按 AP 发票供应商名称在 CUX_VENDOR_CUSTOMER_MAP 查找唯一客户编码。
+      --     若获取不到或获取多条，均报错不再往下处理。
       IF L_GATE_FAIL_MSG IS NULL THEN
+        -- 3.6.1 第一层：读取 AP 预付发票 ATTRIBUTE15
         L_CUSTOMER_CODE := T_DATA(IDX).CUSTOMER_CODE;
 
+        -- 3.6.2 噪声值归一：'0' 及纯零串不是有效客户编码，按未维护处理
         IF L_CUSTOMER_CODE IS NOT NULL AND
            TRIM(TRANSLATE(L_CUSTOMER_CODE, '0', ' ')) IS NULL THEN
           LOG_MSG('AP 预付发票 ATTRIBUTE15 为历史噪声值(' || L_CUSTOMER_CODE ||
-                  ')，按未补录处理');
+                  ')，尝试从映射表获取客户编码，AP发票号=' || T_DATA(IDX).EMS_CHECK_NUM);
           L_CUSTOMER_CODE := NULL;
         END IF;
 
+        -- 3.6.3 第二层：发票头 ATTRIBUTE15 获取不到时，从 CUX_VENDOR_CUSTOMER_MAP 按供应商名称查找
         IF L_CUSTOMER_CODE IS NULL THEN
-          L_ROW_ERR := 'AP 预付发票客户编码(ATTRIBUTE15)为空，行级跳过，' ||
-                       '请财务补录后重跑自动捞取，AP发票号=' || T_DATA(IDX).EMS_CHECK_NUM;
-          LOG_MSG(L_ROW_ERR);
-        ELSE
+          BEGIN
+            SELECT PV.VENDOR_NAME
+              INTO L_VENDOR_NAME
+              FROM AP_INVOICES_ALL AIA,
+                   PO_VENDORS      PV
+             WHERE AIA.INVOICE_ID = T_DATA(IDX).AP_INVOICE_ID
+               AND AIA.VENDOR_ID = PV.VENDOR_ID;
+          EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+              L_VENDOR_NAME := NULL;
+            WHEN OTHERS THEN
+              L_VENDOR_NAME := NULL;
+          END;
+
+          IF L_VENDOR_NAME IS NULL THEN
+            L_ROW_ERR := 'AP 预付发票客户编码(ATTRIBUTE15)为空，且未找到 AP 发票对应的供应商名称，无法从映射表获取客户编码，AP发票号=' ||
+                         T_DATA(IDX).EMS_CHECK_NUM;
+            LOG_MSG(L_ROW_ERR);
+          ELSE
+            BEGIN
+              SELECT MAP.CUSTOMER_NUMBER
+                INTO L_CUSTOMER_CODE
+                FROM CUX_VENDOR_CUSTOMER_MAP MAP
+               WHERE MAP.VENDOR_NAME = L_VENDOR_NAME;
+              LOG_MSG('从映射表 CUX_VENDOR_CUSTOMER_MAP 获取到预付客户编码：' || L_CUSTOMER_CODE ||
+                      '（供应商名称=' || L_VENDOR_NAME || '，AP发票号=' ||
+                      T_DATA(IDX).EMS_CHECK_NUM || '）');
+            EXCEPTION
+              WHEN NO_DATA_FOUND THEN
+                L_ROW_ERR := 'AP 预付发票客户编码(ATTRIBUTE15)为空，且根据供应商名称【' || L_VENDOR_NAME ||
+                             '】在映射表 CUX_VENDOR_CUSTOMER_MAP 中未找到对应的客户编码，AP发票号=' ||
+                             T_DATA(IDX).EMS_CHECK_NUM;
+                LOG_MSG(L_ROW_ERR);
+              WHEN TOO_MANY_ROWS THEN
+                L_ROW_ERR := 'AP 预付发票客户编码(ATTRIBUTE15)为空，且根据供应商名称【' || L_VENDOR_NAME ||
+                             '】在映射表 CUX_VENDOR_CUSTOMER_MAP 中找到多条客户编码映射，无法确定唯一客户，AP发票号=' ||
+                             T_DATA(IDX).EMS_CHECK_NUM;
+                LOG_MSG(L_ROW_ERR);
+              WHEN OTHERS THEN
+                L_ROW_ERR := 'AP 预付发票客户编码(ATTRIBUTE15)为空，从映射表 CUX_VENDOR_CUSTOMER_MAP 获取客户编码异常: ' ||
+                             SQLERRM || '，AP发票号=' || T_DATA(IDX).EMS_CHECK_NUM;
+                LOG_MSG(L_ROW_ERR);
+            END;
+          END IF;
+        END IF;
+
+        -- 3.6.4 客户主数据有效性校验
+        IF L_ROW_ERR IS NULL AND L_CUSTOMER_CODE IS NOT NULL THEN
           BEGIN
             SELECT AC.CUSTOMER_NUMBER
               INTO L_CUSTOMER_CODE
