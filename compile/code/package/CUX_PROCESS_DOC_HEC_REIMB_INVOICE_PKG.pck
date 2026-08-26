@@ -43,6 +43,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V3.6     2026-08-19  echizen_hua      三项全空时按事务明细先处理 RECEIVE/DELIVER 正向，再逐笔处理期间内 RETURN TO VENDOR 负向
    *     V3.7     2026-08-20  echizen_hua      自动模式同期间存在 RTV 时仅定向放开同发运行 CLOSED/CLOSED FOR INVOICE，所有匹配路径永久排除 FINALLY CLOSED
    *     V3.8     2026-08-21  echizen_hua      自动退货按订单日期口径选唯一事务类型：DELIVER 口径取 RTR，RECEIVE 口径取 RTV
+   *     V3.9     2026-08-26  echizen_hua      MATCH_QUANTITY 为空时自动匹配符合条件的正向与负向退货事务（先正后负），扩展 GET_AUTO_RETURN_LINES 支持 PO/物料过滤
    *===============================================================*/
 
 /*===============================================================
@@ -1120,7 +1121,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      Program Name:   GET_AUTO_RETURN_LINES
      Author      :   echizen_hua
      Created     :   2026-08-19
-     Purpose     :   查询三项全空自动展开模式的期望退货事务明细
+     Purpose     :   查询自动展开模式的期望退货事务明细（支持MATCH_QUANTITY为空时的PO/物料过滤）
      Parameters  :
                   in     P_RETURN_TRANSACTION_TYPE -- 本票期望退货事务类型：RTR 或 RTV
                   in     P_VENDOR_ID            -- 供应商ID
@@ -1143,8 +1144,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      V1.0      2026-08-19   echizen_hua       Creation
      V3.7      2026-08-20   echizen_hua       自动 RTV 候选永久排除 FINALLY CLOSED
      V3.8      2026-08-21   echizen_hua       按订单日期口径参数只查唯一 RTR/RTV 类型
+      V3.9      2026-08-26   echizen_hua       新增 P_PO_NUMBER 与 P_ITEM_CODE 支持 MATCH_QUANTITY 为空时的自动退货过滤
    ===============================================================*/
    PROCEDURE GET_AUTO_RETURN_LINES(P_RETURN_TRANSACTION_TYPE IN  VARCHAR2,
+                                   P_PO_NUMBER                IN  VARCHAR2 DEFAULT NULL,
+                                   P_ITEM_CODE                IN  VARCHAR2 DEFAULT NULL,
                                    P_VENDOR_ID                IN  NUMBER,
                                    P_VENDOR_SITE_ID           IN  NUMBER,
                                    P_ORG_ID                   IN  NUMBER,
@@ -1245,6 +1249,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             AND NVL(PH.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
             AND NVL(PS.CLOSED_CODE, 'OPEN') <> 'FINALLY CLOSED'
             AND RT.CURRENCY_CODE         = P_CURRENCY_CODE
+            AND (P_PO_NUMBER IS NULL OR PH.SEGMENT1 = P_PO_NUMBER)
+            AND (P_ITEM_CODE IS NULL OR MSI.SEGMENT1 = P_ITEM_CODE)
             AND RT.VENDOR_ID             = P_VENDOR_ID
             AND RT.VENDOR_SITE_ID        = P_VENDOR_SITE_ID
             AND PH.ORG_ID                = P_ORG_ID
@@ -1282,6 +1288,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
          P_MSG => 'GET_AUTO_RETURN_LINES 命中退货明细数=' || L_IDX ||
                   '，TRANSACTION_TYPE=' || P_RETURN_TRANSACTION_TYPE ||
+                  '，PO_NUMBER=' || NVL(P_PO_NUMBER, '<全量>') ||
+                  '，ITEM_CODE=' || NVL(P_ITEM_CODE, '<全量>') ||
                   '，VENDOR_ID=' || P_VENDOR_ID ||
                   '，VENDOR_SITE_ID=' || P_VENDOR_SITE_ID ||
                   '，ORG_ID=' || P_ORG_ID ||
@@ -2227,7 +2235,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_RECEIPT_LINES      T_RECEIPT_LINE_TBL;-- 候选接收事务集合
       L_RETURN_LINES       T_RECEIPT_LINE_TBL;-- 负数行优先绑定的 RETURN TO RECEIVING 候选集合
       L_AUTO_RETURN_LINES  T_RECEIPT_LINE_TBL;-- V3.8 三项全空自动展开的期望 RTR/RTV 明细集合
-      L_AUTO_TXN_MODE      BOOLEAN := FALSE;  -- V3.6 当前 HEC 行是否为三项全空自动事务模式
+      L_AUTO_TXN_MODE      BOOLEAN := FALSE;  -- V3.6/V3.9 当前 HEC 行是否为 MATCH_QUANTITY 为空自动事务模式
       L_AUTO_RETURN_START_IDX PLS_INTEGER := 0;  -- V3.8 合并集合中第一笔自动退货的下标
       L_AUTO_RETURN_EXPECTED_COUNT PLS_INTEGER := 0; -- V3.8 应逐笔生成的自动退货数量
       L_AUTO_RETURN_SUCCESS_COUNT  PLS_INTEGER := 0; -- V3.8 已成功生成的自动退货接口行数量
@@ -3271,9 +3279,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                --        V3.0：正数行若同票同 PO+物料存在负行（退货对组），先查退货并放开关闭态取源 RECEIVE，
                --              避免全收全退/CLOSED FOR RECEIVING 场景在 V2.7 毛接收之前就因候选为空 skip。
                L_NEG_USE_RETURN_MATCH := FALSE;
-               L_AUTO_TXN_MODE := R_INVOICES_L.PO_NUMBER IS NULL
-                                  AND R_INVOICES_L.ITEM_CODE IS NULL
-                                  AND R_INVOICES_L.MATCH_QUANTITY IS NULL;
+               L_AUTO_TXN_MODE := R_INVOICES_L.MATCH_QUANTITY IS NULL;
                L_AUTO_RETURN_START_IDX := 0;
                L_AUTO_RETURN_EXPECTED_COUNT := 0;
                L_AUTO_RETURN_SUCCESS_COUNT := 0;
@@ -3369,6 +3375,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                IF L_AUTO_TXN_MODE THEN
                   GET_AUTO_RETURN_LINES(
                      P_RETURN_TRANSACTION_TYPE => L_AUTO_RETURN_TRANSACTION_TYPE,
+                     P_PO_NUMBER                => R_INVOICES_L.PO_NUMBER,
+                     P_ITEM_CODE                => R_INVOICES_L.ITEM_CODE,
                      P_VENDOR_ID                => L_VENDOR_ID,
                      P_VENDOR_SITE_ID           => L_VENDOR_SITE_ID,
                      P_ORG_ID                   => P_ORG_ID,
@@ -3382,7 +3390,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   IF L_RETURN_GET_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
                      V_RETCODE    := G_STATUS_ERROR;
                      V_ERROR_CODE := '1041';
-                     V_ERROR_MSG  := SUBSTRB('查询三项全空自动展开退货明细失败，TRANSACTION_TYPE=' ||
+                     V_ERROR_MSG  := SUBSTRB('查询自动展开退货明细失败，TRANSACTION_TYPE=' ||
                                              L_AUTO_RETURN_TRANSACTION_TYPE || '，行号=' ||
                                              R_INVOICES_L.LINE_NUMBER || '：' || L_RETURN_GET_MSG,
                                              1,
@@ -3451,8 +3459,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   END IF;
 
                   CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                     P_MSG => '三项全空自动事务模式候选完成，行号=' ||
+                     P_MSG => '自动事务模式候选完成，行号=' ||
                               R_INVOICES_L.LINE_NUMBER ||
+                              '，PO_NUMBER=' || NVL(R_INVOICES_L.PO_NUMBER, '<全量>') ||
+                              '，ITEM_CODE=' || NVL(R_INVOICES_L.ITEM_CODE, '<全量>') ||
                               '，DATE_BASIS=' || L_DATE_BASIS ||
                               '，正向事务数=' || (L_AUTO_RETURN_START_IDX - 1) ||
                               '，退货事务类型=' || L_AUTO_RETURN_TRANSACTION_TYPE ||
@@ -3662,7 +3672,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                         AND L_RECEIPT_LINES(I).TRANSACTION_TYPE <> L_AUTO_RETURN_TRANSACTION_TYPE THEN
                         V_RETCODE    := G_STATUS_ERROR;
                         V_ERROR_CODE := '1047';
-                        V_ERROR_MSG  := SUBSTRB('三项全空自动模式负向候选不是期望退货类型，行号=' ||
+                        V_ERROR_MSG  := SUBSTRB('自动模式负向候选不是期望退货类型，行号=' ||
                                                 R_INVOICES_L.LINE_NUMBER ||
                                                 '，EXPECTED_TYPE=' || L_AUTO_RETURN_TRANSACTION_TYPE ||
                                                 '，RT_ID=' || L_RECEIPT_LINES(I).RCV_TRANSACTION_ID ||
@@ -3678,7 +3688,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                         AND L_RECEIPT_LINES(I).SOURCE_RCV_TRANSACTION_ID IS NULL THEN
                         V_RETCODE    := G_STATUS_ERROR;
                         V_ERROR_CODE := '1047';
-                        V_ERROR_MSG  := SUBSTRB('三项全空自动模式无法解析退货事务的源 RECEIVE/MATCH，行号=' ||
+                        V_ERROR_MSG  := SUBSTRB('自动模式无法解析退货事务的源 RECEIVE/MATCH，行号=' ||
                                                 R_INVOICES_L.LINE_NUMBER ||
                                                 '，TRANSACTION_TYPE=' || L_AUTO_RETURN_TRANSACTION_TYPE ||
                                                 '，RETURN_RT_ID=' || L_RECEIPT_LINES(I).RCV_TRANSACTION_ID,
@@ -4064,7 +4074,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                             IF L_AUTO_TXN_MODE THEN
                                V_RETCODE    := G_STATUS_ERROR;
                                V_ERROR_CODE := '1047';
-                               V_ERROR_MSG  := SUBSTRB('三项全空自动模式查询不到退货源 RECEIVE/MATCH，行号=' ||
+                               V_ERROR_MSG  := SUBSTRB('自动模式查询不到退货源 RECEIVE/MATCH，行号=' ||
                                                        R_INVOICES_L.LINE_NUMBER ||
                                                        '，TRANSACTION_TYPE=' || L_AUTO_RETURN_TRANSACTION_TYPE ||
                                                        '，RETURN_RT_ID=' ||
@@ -4204,7 +4214,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   AND L_AUTO_RETURN_SUCCESS_COUNT <> L_AUTO_RETURN_EXPECTED_COUNT THEN
                   V_RETCODE    := G_STATUS_ERROR;
                   V_ERROR_CODE := '1047';
-                  V_ERROR_MSG  := SUBSTRB('三项全空自动模式退货未完整生成，行号=' ||
+                  V_ERROR_MSG  := SUBSTRB('自动模式退货未完整生成，行号=' ||
                                           R_INVOICES_L.LINE_NUMBER ||
                                           '，TRANSACTION_TYPE=' || L_AUTO_RETURN_TRANSACTION_TYPE ||
                                           '，RETURN_EXPECTED=' || L_AUTO_RETURN_EXPECTED_COUNT ||
