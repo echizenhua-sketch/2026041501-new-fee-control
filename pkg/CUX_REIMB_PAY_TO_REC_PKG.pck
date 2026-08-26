@@ -105,6 +105,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.5      2026-08-19   echizen_hua       MAIN统一编排应付/预付抵充；业务失败继续下一路径并返回警告1，仅ORA/公共环境异常返回错误2
   REM 1.5.1    2026-08-19   echizen_hua       公司预校验异常消息入FND消息栈，避免HANDLE_EXCEPTIONS覆盖具体原因
   REM 1.6      2026-08-25   echizen_hua       增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
+  REM 1.6.1    2026-08-26   echizen_hua       预付抵充生成收款单备注去掉预付二字，统一为'抵充货款：'
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -2082,6 +2083,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   V1.4      2026-08-18   echizen_hua      新增预付款抵充处理过程
   V1.5      2026-08-19   echizen_hua      业务全败由错误2调整为警告1
   V1.6      2026-08-25   echizen_hua      增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
+  V1.6.1    2026-08-26   echizen_hua      预付抵充生成收款单备注去掉预付二字，统一为'抵充货款：'
   ---------------------------------------------------------------
   与应付路径的差异（依据方案文档第8章，均经PROD/UAT实测）：
   1) CPS.EXPENSE_DOC_NUM存CHECK_REQUEST_NUMBER，经CRH取EMS_CHECK_NUM定位AP预付发票；
@@ -2543,7 +2545,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                                          X_MSG_DATA                   => L_API_MSG_DATA,
                                          P_ATTRIBUTE_REC              => L_ATTRIBUTE_REC,
                                          P_CR_ID                      => L_CASH_RECEIPT_ID,
-                                         P_COMMENTS                   => '预付抵充货款：' ||
+                                         P_COMMENTS                   => '抵充货款：' ||
                                                                          T_DATA(IDX).CHECK_REQUEST_NUMBER);
 
           IF L_API_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
