@@ -43,6 +43,7 @@
   *    VERSION    DATE         NAME            DESCRIPTION
   *    --------  ----------  ---------------  --------------------
   *     V1.2     2018-02-28   YUZIJIA         MODIFIED  JIRA ERPPLAN-202 接口表数据添加创建人字段
+  *     V1.3     2026-08-27   ECHIZEN_HUA     优化预付款与4类采购单据提取真实成本中心与费用编码
   ===============================================================*/
 
   PROCEDURE MAIN_PUSH_SCHEDULE(ERRBUF           OUT VARCHAR2,
@@ -185,6 +186,26 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
       ROLLBACK;
   END INVOICE_HOLD;
 
+  /*===============================================================
+    Program Name:   GET_PLAN_ITEM_STR
+    Author      :   ECHIZEN
+    Created     :   2022-11-22
+    Purpose     :   获取发票现金流计划占用串 (JSON 格式)
+    Parameters  :
+                 in     P_INVOICE_ID     -- 发票 ID
+                 in     P_PAYMENT_AMOUNT -- 付款/计划占用金额
+                 out    X_PLAN_ITEM_STR  -- 现金流占用串 JSON
+                 out    X_ERR_MSG        -- 错误信息
+    Return      :   无
+    Description :   按发票分摊明细计算各事业部与现金流项目金额，支持预付款发票
+                    与 4 类采购支付流程真实成本中心精准映射。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V1.0      2022-11-22   ECHIZEN           Creation
+    V1.1      2026-08-27   ECHIZEN_HUA       优化预付款与4类采购单据提取真实成本中心与费用编码
+    V1.2      2026-08-27   ECHIZEN_HUA       预付款直接取发票行AILA，消除接口表关联笛卡尔积
+  ===============================================================*/
   PROCEDURE GET_PLAN_ITEM_STR(P_INVOICE_ID     IN NUMBER,
                               P_PAYMENT_AMOUNT IN NUMBER,
                               X_PLAN_ITEM_STR  OUT VARCHAR2,
@@ -196,91 +217,137 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
     V_BUSINESS_CASH VARCHAR2(100);
     V_ERROR_COUNT   NUMBER := 0;
     V_TAX_AMOUNT    NUMBER;
+
+    -- 1. 游标定义：获取发票分摊明细及现金流提取维度
     CURSOR CUR_PLAN_ITEM IS
+      -- 1.1 预付款发票分支：直接从发票行 AP_INVOICE_LINES_ALL 提取业务部门与费用编码（消除接口表关联笛卡尔积）
       SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-             GCC.SEGMENT2 BUSINESS_SUBJECT,
+             NVL(AILA.ATTRIBUTE2, GCC.SEGMENT2) BUSINESS_SUBJECT,
              AIA.INVOICE_NUM,
              AIA.INVOICE_AMOUNT,
              AIA.INVOICE_ID,
-             SUM(ZL.TAX_AMT) TAX_AMT,
-             SUM(AIDA.AMOUNT) DIST_AMOUNT
-        FROM AP_INVOICES_ALL              AIA,
-             AP_INVOICE_LINES_ALL         AILA,
-             AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
-             GL_CODE_COMBINATIONS         GCC,
-             ZX_LINES                     ZL
-      --,cux_account_cash_relation    cac
-      --,cux_business_cash_relation   cbc
-       WHERE AIA.INVOICE_ID = AIDA.INVOICE_ID
-         AND AIA.INVOICE_ID = AILA.INVOICE_ID
+             AILA.ATTRIBUTE1 HEC_EXPENSE_CODE,
+             AIA.INVOICE_TYPE_LOOKUP_CODE,
+             0 TAX_AMT,
+             AILA.AMOUNT DIST_AMOUNT
+        FROM AP_INVOICES_ALL      AIA,
+             AP_INVOICE_LINES_ALL AILA,
+             GL_CODE_COMBINATIONS GCC
+       WHERE AIA.INVOICE_ID = AILA.INVOICE_ID
          AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX'
          AND GCC.SEGMENT3 <> '22210101'
-         AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' --预付款发票
-         AND AILA.AMOUNT <> 0 --add by sery 20170425
-         AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
-         AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
-         AND AILA.INVOICE_ID = ZL.TRX_ID(+)
-         AND AILA.LINE_NUMBER = ZL.TRX_LINE_ID(+)
+         AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' -- 预付款发票
+         AND AILA.AMOUNT <> 0
+         AND AILA.DEFAULT_DIST_CCID = GCC.CODE_COMBINATION_ID
          AND AIA.INVOICE_ID = P_INVOICE_ID
-      --AND gcc.segment3 = cac.accounting_subject
-      --AND gcc.segment2 = cbc.business_subject
-       GROUP BY GCC.SEGMENT3,
-                GCC.SEGMENT2,
-                AIA.INVOICE_ID,
-                AIA.INVOICE_NUM,
-                AIA.INVOICE_AMOUNT
       UNION ALL
+      -- 1.2 非预付款应付发票分支：4类采购支付流程按应付发票接口行 CUX_REIMB_INVOICE_L 成本中心 SEGMENT2 更新
       SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-             GCC.SEGMENT2 BUSINESS_SUBJECT,
+             CASE
+               WHEN CRIH.ATTRIBUTE1 IN (
+                 '对公支付单-采购支付流程（开发采购部、ODM管理部、制造部）',
+                 '对公支付单-OEM采购流程(包括进口)',
+                 '对公支付单-模具采购流程(包括进口)',
+                 '对公支付单-推广物料采购流程'
+               ) THEN
+                 NVL(CRIL.SEGMENT2, GCC.SEGMENT2) -- 4类采购单据优先取接口行成本中心
+               ELSE
+                 GCC.SEGMENT2                     -- 其他常规单据保持原分配行部门
+             END BUSINESS_SUBJECT,
              AIA.INVOICE_NUM,
              AIA.INVOICE_AMOUNT,
              AIA.INVOICE_ID,
+             CRIL.ATTRIBUTE1 HEC_EXPENSE_CODE,
+             AIA.INVOICE_TYPE_LOOKUP_CODE,
              SUM(ZL.TAX_AMT) TAX_AMT,
              SUM(AIDA.AMOUNT) DIST_AMOUNT
         FROM AP_INVOICES_ALL              AIA,
              AP_INVOICE_LINES_ALL         AILA,
              AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
              GL_CODE_COMBINATIONS         GCC,
-             ZX_LINES                     ZL
-      --,cux_account_cash_relation    cac
-      --,cux_business_cash_relation   cbc
+             ZX_LINES                     ZL,
+             CUX_REIMB_INVOICE_H          CRIH,
+             CUX_REIMB_INVOICE_L          CRIL
        WHERE AIA.INVOICE_ID = AIDA.INVOICE_ID
          AND AIA.INVOICE_ID = AILA.INVOICE_ID
          AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX'
          AND GCC.SEGMENT3 <> '22210101'
-         AND AIA.INVOICE_TYPE_LOOKUP_CODE <> 'PREPAYMENT' --非预付款发票
-         AND AILA.AMOUNT <> 0 --add by sery 20170425
-         AND AILA.LINE_TYPE_LOOKUP_CODE <> 'PREPAY' --排除项目是预付款的
+         AND AIA.INVOICE_TYPE_LOOKUP_CODE <> 'PREPAYMENT' -- 非预付款发票
+         AND AILA.AMOUNT <> 0
+         AND AILA.LINE_TYPE_LOOKUP_CODE <> 'PREPAY'       -- 排除项目是预付款的
          AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
          AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
          AND AILA.INVOICE_ID = ZL.TRX_ID(+)
          AND AILA.LINE_NUMBER = ZL.TRX_LINE_ID(+)
+         AND NVL(ZL.CANCEL_FLAG(+), 'N') = 'N'
          AND AIA.INVOICE_ID = P_INVOICE_ID
-      --AND gcc.segment3 = cac.accounting_subject
-      --AND gcc.segment2 = cbc.business_subject
+         -- 关联应付发票接口行与头表
+         AND TO_CHAR(CRIL.INVOICE_INTERFACE_ID(+)) = AILA.ATTRIBUTE11
+         AND TO_CHAR(CRIL.INVOICE_LINE_ID(+)) = AILA.ATTRIBUTE12
+         AND CRIL.INVOICE_INTERFACE_ID = CRIH.INVOICE_INTERFACE_ID(+)
        GROUP BY GCC.SEGMENT3,
-                GCC.SEGMENT2,
+                CASE
+                  WHEN CRIH.ATTRIBUTE1 IN (
+                    '对公支付单-采购支付流程（开发采购部、ODM管理部、制造部）',
+                    '对公支付单-OEM采购流程(包括进口)',
+                    '对公支付单-模具采购流程(包括进口)',
+                    '对公支付单-推广物料采购流程'
+                  ) THEN
+                    NVL(CRIL.SEGMENT2, GCC.SEGMENT2)
+                  ELSE
+                    GCC.SEGMENT2
+                END,
                 AIA.INVOICE_ID,
                 AIA.INVOICE_NUM,
-                AIA.INVOICE_AMOUNT;
+                AIA.INVOICE_AMOUNT,
+                CRIL.ATTRIBUTE1,
+                AIA.INVOICE_TYPE_LOOKUP_CODE;
   BEGIN
     V_CASH_TBL := CUX_CASH_TBL();
 
+    -- 2. 循环各行进行现金流与事业部映射计算
     FOR REC_PLAN_ITEM IN CUR_PLAN_ITEM LOOP
-      --检验会计科目与现金流项目关系是否有维护
+      -- 2.1 检验会计科目/费用编码现金流项目关系是否有维护
       BEGIN
-        SELECT CAC.CASH_NUMBER
-          INTO V_CASH_NUMBER
-          FROM CUX_ACCOUNT_CASH_RELATION CAC
-         WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT;
+        IF REC_PLAN_ITEM.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND REC_PLAN_ITEM.HEC_EXPENSE_CODE IS NOT NULL THEN
+          -- 预付款发票按 科目 + 费用编码 精确匹配
+          SELECT CAC.CASH_NUMBER
+            INTO V_CASH_NUMBER
+            FROM CUX_ACCOUNT_CASH_RELATION CAC
+           WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT
+             AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_PLAN_ITEM.HEC_EXPENSE_CODE);
+        ELSIF REC_PLAN_ITEM.HEC_EXPENSE_CODE IS NOT NULL THEN
+          -- 应付发票优先按 科目 + 费用编码 匹配；未匹配到时回退到纯科目
+          BEGIN
+            SELECT CAC.CASH_NUMBER
+              INTO V_CASH_NUMBER
+              FROM CUX_ACCOUNT_CASH_RELATION CAC
+             WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT
+               AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_PLAN_ITEM.HEC_EXPENSE_CODE);
+          EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+              SELECT CAC.CASH_NUMBER
+                INTO V_CASH_NUMBER
+                FROM CUX_ACCOUNT_CASH_RELATION CAC
+               WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT
+                 AND CAC.ATTRIBUTE1 IS NULL;
+          END;
+        ELSE
+          -- 默认按会计科目匹配
+          SELECT CAC.CASH_NUMBER
+            INTO V_CASH_NUMBER
+            FROM CUX_ACCOUNT_CASH_RELATION CAC
+           WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT;
+        END IF;
       EXCEPTION
         WHEN OTHERS THEN
-          X_ERR_MSG     := X_ERR_MSG || '会计科目:' ||
-                           REC_PLAN_ITEM.ACCOUNTING_SUBJECT ||
-                           '没有维护对应的现金流项目';
+          X_ERR_MSG     := X_ERR_MSG || '会计科目:' || REC_PLAN_ITEM.ACCOUNTING_SUBJECT ||
+                           ',费用类型:' || NVL(REC_PLAN_ITEM.HEC_EXPENSE_CODE, '空') ||
+                           '没有维护对应的现金流项目; ';
           V_ERROR_COUNT := V_ERROR_COUNT + 1;
       END;
-      --检验COA事业部段与现金流项事业部关系是否有维护
+
+      -- 2.2 检验COA事业部与现金流项事业部关系是否有维护
       BEGIN
         SELECT CBC.BUSINESS_CASH
           INTO V_BUSINESS_CASH
@@ -288,17 +355,17 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
          WHERE CBC.BUSINESS_SUBJECT = REC_PLAN_ITEM.BUSINESS_SUBJECT;
       EXCEPTION
         WHEN OTHERS THEN
-          X_ERR_MSG     := X_ERR_MSG || 'COA事业部:' ||
-                           REC_PLAN_ITEM.BUSINESS_SUBJECT ||
-                           '没有维护对应的现金流项事业部';
+          X_ERR_MSG     := X_ERR_MSG || 'COA事业部:' || REC_PLAN_ITEM.BUSINESS_SUBJECT ||
+                           '没有维护对应的现金流项事业部; ';
           V_ERROR_COUNT := V_ERROR_COUNT + 1;
       END;
 
+      -- 2.3 计算发票中分配行税额科目 22210101 对应的税额
       BEGIN
-        --计算发票中分配行科目是22210101对应的税额
         SELECT NVL(SUM(AIDA.AMOUNT), 0)
           INTO V_TAX_AMOUNT
-          FROM AP_INVOICE_DISTRIBUTIONS_ALL AIDA, GL_CODE_COMBINATIONS GCC
+          FROM AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
+               GL_CODE_COMBINATIONS         GCC
          WHERE AIDA.LINE_TYPE_LOOKUP_CODE = 'ITEM'
            AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
            AND GCC.SEGMENT3 = '22210101'
@@ -308,54 +375,52 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
           V_TAX_AMOUNT := 0;
       END;
 
+      -- 2.4 按行分摊现金流金额
       V_COUNT := V_COUNT + 1;
       V_CASH_TBL.EXTEND;
       V_CASH_TBL(V_COUNT).BUSINESS_CASH := V_BUSINESS_CASH;
       V_CASH_TBL(V_COUNT).CASH_NUMBER := V_CASH_NUMBER;
-      --现金流金额S1
-      V_CASH_TBL(V_COUNT).AMOUNT := REC_PLAN_ITEM.DIST_AMOUNT +
-                                    NVL(REC_PLAN_ITEM.TAX_AMT, 0);
-      --加上分配行项目的税额V1,在按比例*付款金额
-      V_CASH_TBL(V_COUNT).AMOUNT := ROUND(((V_CASH_TBL(V_COUNT)
-                                          .AMOUNT +
-                                           (V_CASH_TBL(V_COUNT)
-                                           .AMOUNT / (REC_PLAN_ITEM.INVOICE_AMOUNT -
-                                            V_TAX_AMOUNT) * V_TAX_AMOUNT)) /
-                                          REC_PLAN_ITEM.INVOICE_AMOUNT) *
-                                          P_PAYMENT_AMOUNT,
-                                          2);
+      -- 现金流金额 S1 = 分配行金额 + 税行明细信息税额
+      V_CASH_TBL(V_COUNT).AMOUNT := REC_PLAN_ITEM.DIST_AMOUNT + NVL(REC_PLAN_ITEM.TAX_AMT, 0);
+      -- 加上分配行项目的税额 V1, 再按比例 * 付款金额
+      V_CASH_TBL(V_COUNT).AMOUNT := ROUND(((V_CASH_TBL(V_COUNT).AMOUNT +
+                                            (V_CASH_TBL(V_COUNT).AMOUNT / (REC_PLAN_ITEM.INVOICE_AMOUNT -
+                                             V_TAX_AMOUNT) * V_TAX_AMOUNT)) /
+                                           REC_PLAN_ITEM.INVOICE_AMOUNT) * P_PAYMENT_AMOUNT,
+                                           2);
       V_SUM_AMOUNT := V_SUM_AMOUNT + V_CASH_TBL(V_COUNT).AMOUNT;
     END LOOP;
 
-    --最后一个消除尾差
-    V_CASH_TBL(V_COUNT).AMOUNT := V_CASH_TBL(V_COUNT)
-                                  .AMOUNT +
-                                   (P_PAYMENT_AMOUNT - V_SUM_AMOUNT);
-    --有错误
+    -- 2.5 最后一条消除尾差
+    IF V_COUNT > 0 THEN
+      V_CASH_TBL(V_COUNT).AMOUNT := V_CASH_TBL(V_COUNT).AMOUNT + (P_PAYMENT_AMOUNT - V_SUM_AMOUNT);
+    END IF;
+
+    -- 2.6 有错误时抛出异常
     IF V_ERROR_COUNT > 0 THEN
       RAISE FND_API.G_EXC_UNEXPECTED_ERROR;
     END IF;
 
+    -- 3. 组装 JSON 计划占用串格式
     FOR I IN 1 .. V_CASH_TBL.COUNT LOOP
       IF I = 1 THEN
-        X_PLAN_ITEM_STR := '{' || 'U:' || V_CASH_TBL(I).BUSINESS_CASH ||
-                           ',Y:' || V_CASH_TBL(I).CASH_NUMBER || ',A:' || V_CASH_TBL(I)
-                          .AMOUNT || '}';
-      ELSE
-        X_PLAN_ITEM_STR := X_PLAN_ITEM_STR || ',{' || 'U:' || V_CASH_TBL(I)
-                          .BUSINESS_CASH || ',Y:' || V_CASH_TBL(I)
+        X_PLAN_ITEM_STR := '{' || 'U:' || V_CASH_TBL(I).BUSINESS_CASH || ',Y:' || V_CASH_TBL(I)
                           .CASH_NUMBER || ',A:' || V_CASH_TBL(I).AMOUNT || '}';
+      ELSE
+        X_PLAN_ITEM_STR := X_PLAN_ITEM_STR || ',{' || 'U:' || V_CASH_TBL(I).BUSINESS_CASH ||
+                           ',Y:' || V_CASH_TBL(I).CASH_NUMBER || ',A:' || V_CASH_TBL(I).AMOUNT || '}';
       END IF;
-
     END LOOP;
+
     IF X_PLAN_ITEM_STR IS NOT NULL THEN
       X_PLAN_ITEM_STR := '[' || X_PLAN_ITEM_STR || ']';
     END IF;
+
   EXCEPTION
     WHEN OTHERS THEN
       X_PLAN_ITEM_STR := NULL;
       X_ERR_MSG       := X_ERR_MSG || SQLERRM;
-  END;
+  END GET_PLAN_ITEM_STR;
 
   /*==================================================
   Procedure Name :
