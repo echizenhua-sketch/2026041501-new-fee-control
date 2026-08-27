@@ -119,25 +119,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_CASH_PKG" IS
              T.HEC_EXPENSE_CODE,
              T.INVOICE_TYPE_LOOKUP_CODE
         FROM (
-              -- 2.1 预付款发票分支：发票头为空时，从发票行/预付款接口行表提取真实业务部门与费用编码
+              -- 2.1 预付款发票分支：直接从发票行 AP_INVOICE_LINES_ALL 提取业务部门与费用编码（消除接口表关联笛卡尔积）
               SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-                     NVL(AILA.ATTRIBUTE2, NVL(CRL.ATTRIBUTE2, GCC.SEGMENT2)) BUSINESS_SUBJECT,
+                     NVL(AILA.ATTRIBUTE2, GCC.SEGMENT2) BUSINESS_SUBJECT,
                      AIP.AMOUNT PAYMENT_AMOUT,
                      AIA.INVOICE_ID,
                      AIA.INVOICE_NUM,
                      AIA.INVOICE_AMOUNT,
                      AIA.ATTRIBUTE13,
                      AIA.ATTRIBUTE14,
-                     NVL(AILA.ATTRIBUTE1, CRL.ATTRIBUTE1) HEC_EXPENSE_CODE,
+                     AILA.ATTRIBUTE1 HEC_EXPENSE_CODE,
                      0 TAX_AMT,
                      AILA.AMOUNT DIST_AMOUNT,
                      AIA.INVOICE_TYPE_LOOKUP_CODE
                 FROM AP_INVOICE_PAYMENTS_ALL AIP,
                      AP_INVOICES_ALL         AIA,
                      AP_INVOICE_LINES_ALL    AILA,
-                     GL_CODE_COMBINATIONS    GCC,
-                     CUX_CHECKS_REQUEST_H    CRH,
-                     CUX_CHECKS_REQUEST_L    CRL
+                     GL_CODE_COMBINATIONS    GCC
                WHERE AIP.CHECK_ID = L_CHECK_ID
                  AND AIA.INVOICE_ID = AIP.INVOICE_ID
                  AND AIA.INVOICE_ID = AILA.INVOICE_ID
@@ -146,11 +144,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_CASH_PKG" IS
                  AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
                  AND AILA.DEFAULT_DIST_CCID = GCC.CODE_COMBINATION_ID
                  AND AILA.AMOUNT <> 0
-                 -- 关联预付款接口头与明细行
-                 AND CRH.EMS_CHECK_NUM(+) = AIA.INVOICE_NUM
-                 AND CRH.CHECK_REQUEST_ID = CRL.CHECK_REQUEST_ID(+)
-                 AND CRL.AMOUNT(+) = AILA.AMOUNT
-                 AND NVL(TRIM(CRL.ATTRIBUTE1(+)), '#') = NVL(TRIM(AILA.ATTRIBUTE1), '#')
               UNION ALL
               -- 2.2 非预付款应付发票分支：4类采购支付流程按应付发票接口行 CUX_REIMB_INVOICE_L 成本中心 SEGMENT2 更新
               SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,

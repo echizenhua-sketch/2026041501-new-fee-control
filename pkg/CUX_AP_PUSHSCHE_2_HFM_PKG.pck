@@ -1101,21 +1101,19 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
 
       -- 1. 游标定义：获取发票分摊明细及现金流提取维度
       CURSOR CUR_PLAN_ITEM IS
-         -- 1.1 预付款发票分支：从发票行/预付款接口行表提取真实业务部门与费用编码
+         -- 1.1 预付款发票分支：直接从发票行 AP_INVOICE_LINES_ALL 提取业务部门与费用编码（消除接口表关联笛卡尔积）
          SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-                NVL(AILA.ATTRIBUTE2, NVL(CRL.ATTRIBUTE2, GCC.SEGMENT2)) BUSINESS_SUBJECT,
+                NVL(AILA.ATTRIBUTE2, GCC.SEGMENT2) BUSINESS_SUBJECT,
                 AIA.INVOICE_NUM,
                 AIA.INVOICE_AMOUNT,
                 AIA.INVOICE_ID,
-                NVL(AILA.ATTRIBUTE1, CRL.ATTRIBUTE1) HEC_EXPENSE_CODE,
+                AILA.ATTRIBUTE1 HEC_EXPENSE_CODE,
                 AIA.INVOICE_TYPE_LOOKUP_CODE,
                 0 TAX_AMT,
                 AILA.AMOUNT DIST_AMOUNT
            FROM AP_INVOICES_ALL      AIA,
                 AP_INVOICE_LINES_ALL AILA,
-                GL_CODE_COMBINATIONS GCC,
-                CUX_CHECKS_REQUEST_H CRH,
-                CUX_CHECKS_REQUEST_L CRL
+                GL_CODE_COMBINATIONS GCC
           WHERE AIA.INVOICE_ID = AILA.INVOICE_ID
             AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX'
             AND GCC.SEGMENT3 <> '22210101'
@@ -1123,11 +1121,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
             AND AILA.AMOUNT <> 0
             AND AILA.DEFAULT_DIST_CCID = GCC.CODE_COMBINATION_ID
             AND AIA.INVOICE_ID = P_INVOICE_ID
-            -- 关联预付款接口头与明细行
-            AND CRH.EMS_CHECK_NUM(+) = AIA.INVOICE_NUM
-            AND CRH.CHECK_REQUEST_ID = CRL.CHECK_REQUEST_ID(+)
-            AND CRL.AMOUNT(+) = AILA.AMOUNT
-            AND NVL(TRIM(CRL.ATTRIBUTE1(+)), '#') = NVL(TRIM(AILA.ATTRIBUTE1), '#')
          UNION ALL
          -- 1.2 非预付款应付发票分支：4类采购支付流程按应付发票接口行 CUX_REIMB_INVOICE_L 成本中心 SEGMENT2 更新
          SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
