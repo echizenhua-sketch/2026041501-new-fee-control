@@ -115,6 +115,7 @@
      V1.0      2026-05-26   vinsion           Creation
      V1.1      2026-08-14   codex             MAIN_P 参数顺序修正为 ERRBUF/RETCODE 标准位序;
                                              业务校验失败默认返回 RETCODE=1(警告)并打印错误日志
+     V1.2      2026-08-27   echizen_hua       日记账行说明修改为 REFERENCE10-DESCRIPTION 拼接并按 240 字节上限截断
    ===============================================================*/
    PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT VARCHAR2,
                                      ERRBUF                  OUT VARCHAR2,
@@ -134,6 +135,49 @@ END CUX_EMS_GL_IMPORT;
      FND_FILE.PUT_LINE(FND_FILE.OUTPUT, P_MSG);
 		 DBMS_OUTPUT.put_line(P_MSG);
 	 END;
+
+   /*===============================================================
+     Program Name:   NORMALIZE_VARCHAR2_FIELD
+     Author      :   echizen_hua
+     Created     :   2026-08-27
+     Purpose     :   清洗分行符并按字节上限安全截断字符串
+     Parameters  :
+                  in   P_VALUE       -- 原始字符串
+                  in   P_MAX_BYTES   -- 最大允许字节数
+     Return      :   VARCHAR2      -- 清洗并截断后的字符串
+     Description :
+                  先将回车/换行符清洗为空格或去除，再按字符回退截断，
+                  确保 UTF-8 多字节环境下不超过字段上限且不破坏中文字符。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-27   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION NORMALIZE_VARCHAR2_FIELD(P_VALUE     IN VARCHAR2,
+                                     P_MAX_BYTES IN PLS_INTEGER) RETURN VARCHAR2 IS
+      L_VALUE  VARCHAR2(32767);
+      L_RESULT VARCHAR2(32767);
+   BEGIN
+      IF P_VALUE IS NULL THEN
+         RETURN NULL;
+      END IF;
+
+      -- 1.1 清洗回车换行符
+      L_VALUE := REPLACE(REPLACE(P_VALUE, CHR(13), ''), CHR(10), '');
+
+      -- 1.2 未超长直接返回
+      IF P_MAX_BYTES IS NULL OR P_MAX_BYTES <= 0 OR NVL(LENGTHB(L_VALUE), 0) <= P_MAX_BYTES THEN
+         RETURN L_VALUE;
+      END IF;
+
+      -- 1.3 按字符逐步回退，确保字节数不超过上限且不截断半个中文字符
+      L_RESULT := SUBSTR(L_VALUE, 1, LEAST(LENGTH(L_VALUE), P_MAX_BYTES));
+      WHILE L_RESULT IS NOT NULL AND LENGTHB(L_RESULT) > P_MAX_BYTES LOOP
+         L_RESULT := SUBSTR(L_RESULT, 1, LENGTH(L_RESULT) - 1);
+      END LOOP;
+
+      RETURN L_RESULT;
+   END NORMALIZE_VARCHAR2_FIELD;
    --主程序
    --p_invoice_id
    --p_invoice_num：发票编号，为空时则批量导入，不为空时则选择导入
@@ -2350,6 +2394,7 @@ END CUX_EMS_GL_IMPORT;
      V1.0      2026-05-26   vinsion           Creation
      V1.1      2026-08-14   codex             MAIN_P 参数顺序修正为 ERRBUF/RETCODE 标准位序;
                                              业务校验失败默认返回 RETCODE=1(警告)并打印错误日志
+     V1.2      2026-08-27   echizen_hua       日记账行说明修改为 REFERENCE10-DESCRIPTION 拼接并按 240 字节上限截断
    ===============================================================*/
    PROCEDURE IMPORT_HEC_GL_INTERFACE(RETCODE                 OUT VARCHAR2,
                                      ERRBUF                  OUT VARCHAR2,
@@ -2594,7 +2639,12 @@ END CUX_EMS_GL_IMPORT;
             L_GL_INTERFACE.REFERENCE1                    := REC_DATA.REFERENCE1;
             L_GL_INTERFACE.REFERENCE2                    := REC_DATA.REFERENCE2;
             L_GL_INTERFACE.REFERENCE4                    := REC_DATA.REFERENCE4;
-            L_GL_INTERFACE.REFERENCE10                   := REC_DATA.REFERENCE10;
+            -- 6.0 2026-08-27 echizen_hua: 日记账行说明修改为 REFERENCE10-DESCRIPTION 拼接并按 240 字节上限截断
+            IF REC_DATA.REFERENCE10 IS NOT NULL AND REC_DATA.DESCRIPTION IS NOT NULL THEN
+               L_GL_INTERFACE.REFERENCE10 := NORMALIZE_VARCHAR2_FIELD(REC_DATA.REFERENCE10 || '-' || REC_DATA.DESCRIPTION, 240);
+            ELSE
+               L_GL_INTERFACE.REFERENCE10 := NORMALIZE_VARCHAR2_FIELD(NVL(REC_DATA.REFERENCE10, REC_DATA.DESCRIPTION), 240);
+            END IF;
 
             -- 6.1 汇率相关字段
             IF REC_DATA.CURRENCY_CODE = V_BASE_CURRENCY_CODE THEN
