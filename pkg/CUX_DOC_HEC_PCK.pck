@@ -164,6 +164,7 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-04-28   echizen_hua       Creation
      V1.1      2026-07-16   echizen_hua       预付款 REMARK 去分行并按字节截断
      V1.2      2026-07-17   echizen_hua       付款计划 DESCRIPTION 等字段去分行并按字节截断
+     V1.3      2026-08-27   echizen_hua       总账日记账 DESCRIPTION 等字段清洗换行并按字节截断，根治 ORA-06502
    ===============================================================*/
 
    G_PKG_NAME   CONSTANT VARCHAR2(30) := 'CUX_DOC_HEC_PCK';
@@ -185,6 +186,22 @@ END CUX_DOC_HEC_PCK;
    G_PS_PAYMENT_METHOD_MAX_BYTES CONSTANT PLS_INTEGER := 25;
    G_PS_ATTRIBUTE_MAX_BYTES      CONSTANT PLS_INTEGER := 150;
    G_PS_INT_MES_MAX_BYTES        CONSTANT PLS_INTEGER := 500;
+   -- 2026-08-27 echizen_hua: 总账日记账字符串字段按 CUX_HEC_GL_INTERFACE 列字节上限清洗截断，根治 ORA-06502。
+   G_GL_CURRENCY_CODE_MAX_BYTES   CONSTANT PLS_INTEGER := 15;
+   G_GL_JE_CAT_NAME_MAX_BYTES     CONSTANT PLS_INTEGER := 25;
+   G_GL_JE_SRC_NAME_MAX_BYTES     CONSTANT PLS_INTEGER := 25;
+   G_GL_PERIOD_NAME_MAX_BYTES     CONSTANT PLS_INTEGER := 15;
+   G_GL_CONCAT_SEGS_MAX_BYTES     CONSTANT PLS_INTEGER := 255;
+   G_GL_REFERENCE1_MAX_BYTES      CONSTANT PLS_INTEGER := 100;
+   G_GL_REFERENCE2_MAX_BYTES      CONSTANT PLS_INTEGER := 240;
+   G_GL_REFERENCE4_MAX_BYTES      CONSTANT PLS_INTEGER := 100;
+   G_GL_REFERENCE10_MAX_BYTES     CONSTANT PLS_INTEGER := 240;
+   G_GL_USER_CURR_CONV_MAX_BYTES  CONSTANT PLS_INTEGER := 30;
+   G_GL_DESCRIPTION_MAX_BYTES     CONSTANT PLS_INTEGER := 240;
+   G_GL_SOURCE_CODE_MAX_BYTES     CONSTANT PLS_INTEGER := 30;
+   G_GL_SOURCE_REF_MAX_BYTES      CONSTANT PLS_INTEGER := 100;
+   G_GL_ATTR_CAT_MAX_BYTES        CONSTANT PLS_INTEGER := 30;
+   G_GL_ATTRIBUTE_MAX_BYTES       CONSTANT PLS_INTEGER := 240;
    -- vinsion@2026-05-21 重构：日志记录改为调用 CUX_ERP_2_HEC_PUB.INSERT_UPDATE_LOG 存表，
    --     移除 G_LOG_ID，接口级别日志统一通过 CUX_ERP_2_HEC_LOG 表记录。
    G_REQUEST_ID CONSTANT NUMBER := FND_GLOBAL.CONC_REQUEST_ID;
@@ -5991,15 +6008,17 @@ END CUX_DOC_HEC_PCK;
 
      Return      :   无
      Description :
-                  字段直接按 CUX_HEC_GL_INTERFACE 表字段名读取；
-                  INTERFACE_ID 强制使用序列生成，不接收外部传入。
-                  日期格式兼容 YYYY/MM/DD 和 YYYY-MM-DD。
+                  字段按 CUX_HEC_GL_INTERFACE 表字段名读取；
+                  INTERFACE_ID 强制使用序列生成，不接收外部传入；
+                  日期格式兼容 YYYY/MM/DD 和 YYYY-MM-DD；
+                  字符串字段统一去分行并按 CUX_HEC_GL_INTERFACE 列字节上限截断，彻底避免 ORA-06502 异常。
 
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-05-22   vinsion           Creation
      V1.1      2026-05-22   vinsion           新增 ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段解析
+     V1.2      2026-08-27   echizen_hua       字符串字段统一接入 NORMALIZE_VARCHAR2_FIELD 清洗与截断，金额字段改用 GET_NUMBER_VALUE
    ===============================================================*/
    PROCEDURE PARSE_GL_INTERFACE(P_JSON_DATA IN JSON,
                                 X_GL_REC    IN OUT CUX_HEC_GL_INTERFACE%ROWTYPE) IS
@@ -6010,11 +6029,20 @@ END CUX_DOC_HEC_PCK;
       -- 1.1 使用序列生成接口表主键
       X_GL_REC.INTERFACE_ID := CUX.CUX_HEC_GL_INTERFACE_S.NEXTVAL;
 
-      -- 1.2 解析截图中的业务字段
+      -- 1.2 解析基础业务字段并对字符串字段做安全截断
       X_GL_REC.OU_CODE                  := GET_NUMBER_VALUE(P_JSON_DATA, 'OU_CODE');
-      X_GL_REC.CURRENCY_CODE            := JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE');
-      X_GL_REC.USER_JE_CATEGORY_NAME    := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_CATEGORY_NAME');
-      X_GL_REC.USER_JE_SOURCE_NAME      := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_SOURCE_NAME');
+      X_GL_REC.CURRENCY_CODE            := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'CURRENCY_CODE'),
+                                                                    G_GL_CURRENCY_CODE_MAX_BYTES,
+                                                                    'CURRENCY_CODE',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.USER_JE_CATEGORY_NAME    := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_CATEGORY_NAME'),
+                                                                    G_GL_JE_CAT_NAME_MAX_BYTES,
+                                                                    'USER_JE_CATEGORY_NAME',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.USER_JE_SOURCE_NAME      := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_JE_SOURCE_NAME'),
+                                                                    G_GL_JE_SRC_NAME_MAX_BYTES,
+                                                                    'USER_JE_SOURCE_NAME',
+                                                                    'PARSE_GL_INTERFACE');
 
       -- 1.3 日期兼容 YYYY/MM/DD 和 YYYY-MM-DD 两种格式
       L_DATE_TEXT := JSON_EXT.GET_STRING(P_JSON_DATA, 'ACCOUNTING_DATE');
@@ -6033,48 +6061,131 @@ END CUX_DOC_HEC_PCK;
          END;
       END IF;
 
-      X_GL_REC.PERIOD_NAME              := JSON_EXT.GET_STRING(P_JSON_DATA, 'PERIOD_NAME');
-      X_GL_REC.CONCATENATED_SEGMENTS    := JSON_EXT.GET_STRING(P_JSON_DATA, 'CONCATENATED_SEGMENTS');
+      -- 1.4 会计期间与账户组合字符串清洗截断
+      X_GL_REC.PERIOD_NAME              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'PERIOD_NAME'),
+                                                                    G_GL_PERIOD_NAME_MAX_BYTES,
+                                                                    'PERIOD_NAME',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.CONCATENATED_SEGMENTS    := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'CONCATENATED_SEGMENTS'),
+                                                                    G_GL_CONCAT_SEGS_MAX_BYTES,
+                                                                    'CONCATENATED_SEGMENTS',
+                                                                    'PARSE_GL_INTERFACE');
       X_GL_REC.TRANSACTION_QUANTITY     := GET_NUMBER_VALUE(P_JSON_DATA, 'TRANSACTION_QUANTITY');
 
-      -- vinsion@2026-05-27 拆分：AMOUNT 拆为 ENTERED_DR 和 ENTERED_CR，与 GL_INTERFACE 字段对齐
-      X_GL_REC.ENTERED_DR               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ENTERED_DR');
-      X_GL_REC.ENTERED_CR               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ENTERED_CR');
+      -- 1.5 金额统一按 GET_NUMBER_VALUE 解析，兼容数字与文本形式
+      X_GL_REC.ENTERED_DR               := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_DR');
+      X_GL_REC.ENTERED_CR               := GET_NUMBER_VALUE(P_JSON_DATA, 'ENTERED_CR');
 
-      X_GL_REC.REFERENCE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE1');
-      X_GL_REC.REFERENCE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE2');
-      X_GL_REC.REFERENCE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE4');
-      X_GL_REC.REFERENCE10              := JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE10');
-      X_GL_REC.USER_CURRENCY_CONVERSION := JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_CURRENCY_CONVERSION');
+      -- 1.6 批次、分录名称及说明字段清洗截断
+      X_GL_REC.REFERENCE1               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE1'),
+                                                                    G_GL_REFERENCE1_MAX_BYTES,
+                                                                    'REFERENCE1',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.REFERENCE2               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE2'),
+                                                                    G_GL_REFERENCE2_MAX_BYTES,
+                                                                    'REFERENCE2',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.REFERENCE4               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE4'),
+                                                                    G_GL_REFERENCE4_MAX_BYTES,
+                                                                    'REFERENCE4',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.REFERENCE10              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'REFERENCE10'),
+                                                                    G_GL_REFERENCE10_MAX_BYTES,
+                                                                    'REFERENCE10',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.USER_CURRENCY_CONVERSION := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'USER_CURRENCY_CONVERSION'),
+                                                                    G_GL_USER_CURR_CONV_MAX_BYTES,
+                                                                    'USER_CURRENCY_CONVERSION',
+                                                                    'PARSE_GL_INTERFACE');
       X_GL_REC.CURRENCY_CONVERSION_RATE := GET_NUMBER_VALUE(P_JSON_DATA, 'CURRENCY_CONVERSION_RATE');
-      X_GL_REC.DESCRIPTION              := JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION');
-      X_GL_REC.SOURCE_CODE              := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_CODE'), G_SOURCE);
+
+      -- 1.7 凭证行摘要说明去分行并按 240 字节上限截断，彻底根治 ORA-06502 错误
+      X_GL_REC.DESCRIPTION              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'DESCRIPTION'),
+                                                                    G_GL_DESCRIPTION_MAX_BYTES,
+                                                                    'DESCRIPTION',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.SOURCE_CODE              := NVL(NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_CODE'),
+                                                                        G_GL_SOURCE_CODE_MAX_BYTES,
+                                                                        'SOURCE_CODE',
+                                                                        'PARSE_GL_INTERFACE'),
+                                               G_SOURCE);
       X_GL_REC.SOURCE_LINE_ID           := GET_NUMBER_VALUE(P_JSON_DATA, 'SOURCE_LINE_ID');
-      X_GL_REC.SOURCE_REFERENCE         := JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_REFERENCE');
+      X_GL_REC.SOURCE_REFERENCE         := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'SOURCE_REFERENCE'),
+                                                                    G_GL_SOURCE_REF_MAX_BYTES,
+                                                                    'SOURCE_REFERENCE',
+                                                                    'PARSE_GL_INTERFACE');
 
-      -- vinsion@2026-05-22 新增：ATTRIBUTE_CATEGORY 和 ATTRIBUTE1-15 弹性域字段解析
-      X_GL_REC.ATTRIBUTE_CATEGORY       := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY');
-      X_GL_REC.ATTRIBUTE1               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1');
-      X_GL_REC.ATTRIBUTE2               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2');
-      X_GL_REC.ATTRIBUTE3               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3');
-      X_GL_REC.ATTRIBUTE4               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE4');
-      X_GL_REC.ATTRIBUTE5               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE5');
-      X_GL_REC.ATTRIBUTE6               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE6');
-      X_GL_REC.ATTRIBUTE7               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE7');
-      X_GL_REC.ATTRIBUTE8               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE8');
-      X_GL_REC.ATTRIBUTE9               := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9');
-      X_GL_REC.ATTRIBUTE10              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10');
-      X_GL_REC.ATTRIBUTE11              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11');
-      X_GL_REC.ATTRIBUTE12              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12');
-      X_GL_REC.ATTRIBUTE13              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13');
-      X_GL_REC.ATTRIBUTE14              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14');
-      X_GL_REC.ATTRIBUTE15              := JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15');
+      -- 1.8 ATTRIBUTE 弹性域字段解析与字节上限截断
+      X_GL_REC.ATTRIBUTE_CATEGORY       := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE_CATEGORY'),
+                                                                    G_GL_ATTR_CAT_MAX_BYTES,
+                                                                    'ATTRIBUTE_CATEGORY',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE1               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE1'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE1',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE2               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE2'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE2',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE3               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE3'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE3',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE4               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE4'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE4',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE5               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE5'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE5',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE6               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE6'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE6',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE7               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE7'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE7',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE8               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE8'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE8',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE9               := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE9'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE9',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE10              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE10'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE10',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE11              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE11'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE11',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE12              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE12'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE12',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE13              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE13'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE13',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE14              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE14'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE14',
+                                                                    'PARSE_GL_INTERFACE');
+      X_GL_REC.ATTRIBUTE15              := NORMALIZE_VARCHAR2_FIELD(JSON_EXT.GET_STRING(P_JSON_DATA, 'ATTRIBUTE15'),
+                                                                    G_GL_ATTRIBUTE_MAX_BYTES,
+                                                                    'ATTRIBUTE15',
+                                                                    'PARSE_GL_INTERFACE');
 
-      -- 1.4 接口处理控制字段
+      -- 1.9 接口处理控制字段
       X_GL_REC.PROCESS_STATUS := G_NEW_STATUS;
       X_GL_REC.OBJECT_VERSION_NUMBER := 1;
 
-      -- 1.5 审计字段
+      -- 1.10 审计字段
       X_GL_REC.CREATION_DATE     := SYSDATE;
       X_GL_REC.CREATED_BY        := GET_USER_ID;
       X_GL_REC.LAST_UPDATE_DATE  := SYSDATE;
