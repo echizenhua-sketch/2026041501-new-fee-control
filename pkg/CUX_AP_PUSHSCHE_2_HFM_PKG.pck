@@ -15,7 +15,6 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM -------  -----------  ---------------  ------------------------------------
    REM 1.0      2022-11-22   ECHIZEN              First Version
    REM 1.1      2026-07-24   LIGUANGHUA           资金接口 ATTRIBUTE14/15 改取发票创建人姓名与工号
-   REM 1.2      2026-08-12   echizen_hua           抵充货款(DEDPAY)计划付款行维度HFM排除
    REM
    REM **************************************************************************/
 
@@ -57,6 +56,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
+
    *     V1.0     2022-11-22   ECHIZEN            Creation
      ===============================================================*/
    PROCEDURE PUSH_SCHEDULE_2_HFM(X_RETURN_STATUS OUT VARCHAR2,
@@ -88,7 +88,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM -------  -----------  ---------------  ------------------------------------
    REM 1.0      2023-02-15   ECHIZEN              First Version
    REM 1.1      2026-07-24   LIGUANGHUA           资金接口 ATTRIBUTE14/15 改取发票创建人姓名与工号
-   REM 1.2      2026-08-12   echizen_hua           抵充货款(DEDPAY)计划付款行维度HFM排除
    REM
    REM **************************************************************************/
    G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_AP_PUSHSCHE_2_HFM_PKG';
@@ -143,6 +142,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
       L_MSG_LEVEL  NUMBER;
       L_MSG_MODULE VARCHAR2(256);
       --L_BEG_END_SUFFIX VARCHAR2(15);
+
       L_ORG_CNT NUMBER;
       L_LINE    VARCHAR2(32767);
    BEGIN
@@ -230,6 +230,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    
       P_CUX_NO_PUSH_DETAIL.CREATED_BY        := G_USER_ID;
       P_CUX_NO_PUSH_DETAIL.CREATION_DATE     := SYSDATE;
+
       P_CUX_NO_PUSH_DETAIL.LAST_UPDATE_DATE  := SYSDATE;
       P_CUX_NO_PUSH_DETAIL.LAST_UPDATE_LOGIN := G_LOGIN_ID;
       P_CUX_NO_PUSH_DETAIL.LAST_UPDATED_BY   := G_USER_ID;
@@ -297,6 +298,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
              FROM HR_OPERATING_UNITS     OOD,
                   GL_LEGAL_ENTITIES_BSVS XEP
             WHERE OOD.ORGANIZATION_ID = AIA.ORG_ID
+
               AND OOD.DEFAULT_LEGAL_CONTEXT_ID = XEP.LEGAL_ENTITY_ID
               AND ROWNUM = 1) COMPANY_CODE --机构代码
          ,
@@ -369,20 +371,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                --AND APS.AMOUNT_REMAINING > 0
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
-            AND NOT EXISTS --抵充货款(DEDPAY)计划付款行维度排除：APS 回链到 DEDPAY 接口计划行的不推资金（V1.2 2026-08-12）
-                  (SELECT 1
-                     FROM CUX_PAYMENT_SCHEDULES CPS,
-                          HR_OPERATING_UNITS    HOU
-                    WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
-                      AND HOU.ORGANIZATION_ID = APS.ORG_ID
-                      AND TRIM(HOU.SHORT_CODE) = TO_CHAR(CPS.ORG_ID) --V1.2.1 2026-08-13 加 TRIM 防空格导致排除失效
-                      AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
-                          APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
-                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
-                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
-                          APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
-               -- 以下为外层 WHERE 条件（不属于上面 NOT EXISTS 子查询），预览/汇总口径故意注释
                --AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
+
                --AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
             AND NOT EXISTS (SELECT 1
                    FROM AP_HOLDS_ALL AHA
@@ -441,6 +431,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                
             AND ((NVL(P_REFRESH_OLD, 'N') = 'N' AND NOT EXISTS
                  (SELECT 1
+
                      FROM CUX_NO_PUSH_DETAIL CND
                     WHERE 1 = 1
                       AND CND.ORG_ID = AIA.ORG_ID
@@ -506,6 +497,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
       FOR I IN 1 .. L_CUR_SCHEDULE.COUNT
       LOOP
          L_CUX_AP_2_HFM_DETAILS := NULL;
+
          L_CUX_NO_PUSH_DETAIL   := NULL;
          L_PUSH_STATUS          := NULL;
          L_TEMPLATE_ID          := NULL;
@@ -573,6 +565,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                L_CUX_NO_PUSH_DETAIL.PAYMENT_NUM      := L_CUR_SCHEDULE(I).PAYMENT_NUM;
                L_CUX_NO_PUSH_DETAIL.AMOUNT_REMAINING := L_CUR_SCHEDULE(I).AMOUNT_REMAINING;
             
+
                --INSERT_NO_PUSH_DETAIL(L_CUX_NO_PUSH_DETAIL);
             
                DELETE FROM CUX_AP_SCHEDULE_2_HFM_DETAILS CAD
@@ -630,6 +623,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
             
                --INSERT_NO_PUSH_DETAIL(L_CUX_NO_PUSH_DETAIL);
             
+
                DELETE FROM CUX_AP_SCHEDULE_2_HFM_DETAILS CAD
                 WHERE 1 = 1
                      --AND CAD.TEMPLATE_ID = L_TEMPLATE_ID;
@@ -699,6 +693,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                   WHERE CPS.INTERFACE_ID = T.ATTRIBUTE4
                     AND CPS.ATTRIBUTE3 LIKE 'X%');
       
+
          --当收款户名为空时，相关收款人银行信息取供应商银行
          IF L_FLAG = 0 THEN
             IF L_CUR_SCHEDULE(I).GATHER_ACCOUNT_NAME IS NULL THEN
@@ -753,6 +748,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                            AND IEP.PAYEE_PARTY_ID = ASP.PARTY_ID
                            AND IEP.PARTY_SITE_ID IS NULL
                            AND IEP.SUPPLIER_SITE_ID IS NULL
+
                            AND IEP.ORG_ID IS NULL
                            AND USES.START_DATE <= SYSDATE
                            AND NVL(USES.END_DATE, SYSDATE + 1) > SYSDATE
@@ -813,6 +809,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                      AND IEP.SUPPLIER_SITE_ID IS NULL
                      AND IEP.ORG_ID IS NULL
                      AND USES.START_DATE <= SYSDATE
+
                      AND NVL(USES.END_DATE, SYSDATE + 1) > SYSDATE
                      AND USES.INSTRUMENT_TYPE = 'BANKACCOUNT'
                      AND ASP.VENDOR_ID = L_CUR_SCHEDULE(I).VENDOR_ID;
@@ -880,6 +877,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                    NVL(FFV.END_DATE_ACTIVE, SYSDATE + 1))
                AND FFV.FLEX_VALUE = L_CUR_SCHEDULE(I).UNIT_CODE;
          EXCEPTION
+
             WHEN OTHERS THEN
                L_CUX_AP_2_HFM_DETAILS.COST_CENTER := NULL;
          END;
@@ -948,6 +946,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                                            FROM SYS_CODES@TO_HFM.AULDEY.COM       SC,
                                                 SYS_CODE_VALUES@TO_HFM.AULDEY.COM SCV
                                           WHERE SC.CODE_ID = SCV.CODE_ID
+
                                             AND SC.CODE = 'SUPPLY_CHAIN_FRONT_CENTER'
                                             AND SC.ENABLED_FLAG = 'Y'
                                             AND SCV.ENABLED_FLAG = 'Y')
@@ -1012,6 +1011,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
          BEGIN
             SELECT TO_NUMBER(NVL(CPI.ATTRIBUTE8, '0'))
               INTO L_CUX_AP_2_HFM_DETAILS.ATTRIBUTE7
+
               FROM CP_PAYMENT_IN_INTERFACE@TO_HFM.AULDEY.COM CPI,
                    HR_OPERATING_UNITS                        HOU
              WHERE 1 = 1
@@ -1072,143 +1072,95 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                                X_ERR_MSG        OUT VARCHAR2) IS
       V_CASH_TBL      CUX_CASH_TBL;
       V_COUNT         NUMBER := 0;
+
       V_SUM_AMOUNT    NUMBER := 0;
       V_CASH_NUMBER   VARCHAR2(100);
       V_BUSINESS_CASH VARCHAR2(100);
       V_ERROR_COUNT   NUMBER := 0;
       V_TAX_AMOUNT    NUMBER;
       CURSOR CUR_PLAN_ITEM IS
-         -- 1. 预付款发票分支：从发票行/预付款接口行表提取真实业务部门与费用编码
          SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-                NVL(AILA.ATTRIBUTE2, NVL(CRL.ATTRIBUTE2, GCC.SEGMENT2)) BUSINESS_SUBJECT,
+                GCC.SEGMENT2 BUSINESS_SUBJECT,
                 AIA.INVOICE_NUM,
                 AIA.INVOICE_AMOUNT,
                 AIA.INVOICE_ID,
-                NVL(AILA.ATTRIBUTE1, CRL.ATTRIBUTE1) HEC_EXPENSE_CODE,
-                AIA.INVOICE_TYPE_LOOKUP_CODE,
-                0 TAX_AMT,
-                AILA.AMOUNT DIST_AMOUNT
-           FROM AP_INVOICES_ALL              AIA,
-                AP_INVOICE_LINES_ALL         AILA,
-                GL_CODE_COMBINATIONS         GCC,
-                CUX_CHECKS_REQUEST_H         CRH,
-                CUX_CHECKS_REQUEST_L         CRL
-          WHERE AIA.INVOICE_ID = AILA.INVOICE_ID
-            AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX'
-            AND GCC.SEGMENT3 <> '22210101'
-            AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' --预付款发票
-            AND AILA.AMOUNT <> 0
-            AND AILA.DEFAULT_DIST_CCID = GCC.CODE_COMBINATION_ID
-            AND AIA.INVOICE_ID = P_INVOICE_ID
-            -- 关联预付款接口头与明细行
-            AND CRH.EMS_CHECK_NUM(+) = AIA.INVOICE_NUM
-            AND CRH.CHECK_REQUEST_ID = CRL.CHECK_REQUEST_ID(+)
-            AND CRL.AMOUNT(+) = AILA.AMOUNT
-            AND NVL(TRIM(CRL.ATTRIBUTE1(+)), '#') = NVL(TRIM(AILA.ATTRIBUTE1), '#')
-         UNION ALL
-         -- 2. 非预付款应付发票分支：4类采购支付流程按应付发票接口行 CUX_REIMB_INVOICE_L 成本中心 SEGMENT2 更新
-         SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
-                CASE
-                  WHEN CRIH.ATTRIBUTE1 IN (
-                    '对公支付单-采购支付流程（开发采购部、ODM管理部、制造部）',
-                    '对公支付单-OEM采购流程(包括进口)',
-                    '对公支付单-模具采购流程(包括进口)',
-                    '对公支付单-推广物料采购流程'
-                  ) THEN
-                    NVL(CRIL.SEGMENT2, GCC.SEGMENT2) -- 4类采购单据优先取接口行成本中心 SEGMENT2
-                  ELSE
-                    GCC.SEGMENT2                     -- 其他常规单据保持原分配行部门
-                END BUSINESS_SUBJECT,
-                AIA.INVOICE_NUM,
-                AIA.INVOICE_AMOUNT,
-                AIA.INVOICE_ID,
-                CRIL.ATTRIBUTE1 HEC_EXPENSE_CODE,
-                AIA.INVOICE_TYPE_LOOKUP_CODE,
                 SUM(ZL.TAX_AMT) TAX_AMT,
                 SUM(AIDA.AMOUNT) DIST_AMOUNT
            FROM AP_INVOICES_ALL              AIA,
                 AP_INVOICE_LINES_ALL         AILA,
                 AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
                 GL_CODE_COMBINATIONS         GCC,
-                ZX_LINES                     ZL,
-                CUX_REIMB_INVOICE_H          CRIH,
-                CUX_REIMB_INVOICE_L          CRIL
+                ZX_LINES                     ZL
+         --,cux_account_cash_relation    cac
+         --,cux_business_cash_relation   cbc
+          WHERE AIA.INVOICE_ID = AIDA.INVOICE_ID
+            AND AIA.INVOICE_ID = AILA.INVOICE_ID
+            AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX'
+            AND GCC.SEGMENT3 <> '22210101'
+            AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' --预付款发票
+            AND AILA.AMOUNT <> 0 --add by sery 20170425
+            AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
+            AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
+            AND AILA.INVOICE_ID = ZL.TRX_ID(+)
+            AND AILA.LINE_NUMBER = ZL.TRX_LINE_ID(+)
+            AND AIA.INVOICE_ID = P_INVOICE_ID
+         --AND gcc.segment3 = cac.accounting_subject
+         --AND gcc.segment2 = cbc.business_subject
+          GROUP BY GCC.SEGMENT3,
+                   GCC.SEGMENT2,
+                   AIA.INVOICE_ID,
+                   AIA.INVOICE_NUM,
+                   AIA.INVOICE_AMOUNT
+         UNION ALL
+         SELECT GCC.SEGMENT3 ACCOUNTING_SUBJECT,
+                GCC.SEGMENT2 BUSINESS_SUBJECT,
+                AIA.INVOICE_NUM,
+                AIA.INVOICE_AMOUNT,
+                AIA.INVOICE_ID,
+                SUM(ZL.TAX_AMT) TAX_AMT,
+                SUM(AIDA.AMOUNT) DIST_AMOUNT
+           FROM AP_INVOICES_ALL              AIA,
+                AP_INVOICE_LINES_ALL         AILA,
+                AP_INVOICE_DISTRIBUTIONS_ALL AIDA,
+                GL_CODE_COMBINATIONS         GCC,
+                ZX_LINES                     ZL
+         --,cux_account_cash_relation    cac
+         --,cux_business_cash_relation   cbc
           WHERE AIA.INVOICE_ID = AIDA.INVOICE_ID
             AND AIA.INVOICE_ID = AILA.INVOICE_ID
             AND AILA.LINE_TYPE_LOOKUP_CODE <> 'TAX'
             AND GCC.SEGMENT3 <> '22210101'
             AND AIA.INVOICE_TYPE_LOOKUP_CODE <> 'PREPAYMENT' --非预付款发票
-            AND AILA.AMOUNT <> 0
+            AND AILA.AMOUNT <> 0 --add by sery 20170425
             AND AILA.LINE_TYPE_LOOKUP_CODE <> 'PREPAY' --排除项目是预付款的
             AND AIDA.INVOICE_LINE_NUMBER = AILA.LINE_NUMBER
             AND AIDA.DIST_CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
             AND AILA.INVOICE_ID = ZL.TRX_ID(+)
             AND AILA.LINE_NUMBER = ZL.TRX_LINE_ID(+)
-            AND NVL(ZL.CANCEL_FLAG(+), 'N') = 'N'
             AND AIA.INVOICE_ID = P_INVOICE_ID
-            -- 关联应付发票接口行与头表
-            AND TO_CHAR(CRIL.INVOICE_INTERFACE_ID(+)) = AILA.ATTRIBUTE11
-            AND TO_CHAR(CRIL.INVOICE_LINE_ID(+)) = AILA.ATTRIBUTE12
-            AND CRIL.INVOICE_INTERFACE_ID = CRIH.INVOICE_INTERFACE_ID(+)
+         --AND gcc.segment3 = cac.accounting_subject
+         --AND gcc.segment2 = cbc.business_subject
           GROUP BY GCC.SEGMENT3,
-                   CASE
-                     WHEN CRIH.ATTRIBUTE1 IN (
-                       '对公支付单-采购支付流程（开发采购部、ODM管理部、制造部）',
-                       '对公支付单-OEM采购流程(包括进口)',
-                       '对公支付单-模具采购流程(包括进口)',
-                       '对公支付单-推广物料采购流程'
-                     ) THEN
-                       NVL(CRIL.SEGMENT2, GCC.SEGMENT2)
-                     ELSE
-                       GCC.SEGMENT2
-                   END,
+
+                   GCC.SEGMENT2,
                    AIA.INVOICE_ID,
                    AIA.INVOICE_NUM,
-                   AIA.INVOICE_AMOUNT,
-                   CRIL.ATTRIBUTE1,
-                   AIA.INVOICE_TYPE_LOOKUP_CODE;
+                   AIA.INVOICE_AMOUNT;
    BEGIN
       V_CASH_TBL := CUX_CASH_TBL();
    
       FOR REC_PLAN_ITEM IN CUR_PLAN_ITEM
       LOOP
-         -- 检验会计科目/费用类型与现金流项目关系是否有维护
+         --检验会计科目与现金流项目关系是否有维护
          BEGIN
-            IF REC_PLAN_ITEM.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND REC_PLAN_ITEM.HEC_EXPENSE_CODE IS NOT NULL THEN
-               -- 预付款发票按：科目 + 费用编码 精确匹配
-               SELECT CAC.CASH_NUMBER
-                 INTO V_CASH_NUMBER
-                 FROM CUX_ACCOUNT_CASH_RELATION CAC
-                WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT
-                  AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_PLAN_ITEM.HEC_EXPENSE_CODE);
-            ELSIF REC_PLAN_ITEM.HEC_EXPENSE_CODE IS NOT NULL THEN
-               -- 应付发票：优先按 科目 + 费用编码 匹配；未匹配时回退到纯科目
-               BEGIN
-                  SELECT CAC.CASH_NUMBER
-                    INTO V_CASH_NUMBER
-                    FROM CUX_ACCOUNT_CASH_RELATION CAC
-                   WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT
-                     AND TRIM(CAC.ATTRIBUTE1) = TRIM(REC_PLAN_ITEM.HEC_EXPENSE_CODE);
-               EXCEPTION
-                  WHEN NO_DATA_FOUND THEN
-                     SELECT CAC.CASH_NUMBER
-                       INTO V_CASH_NUMBER
-                       FROM CUX_ACCOUNT_CASH_RELATION CAC
-                      WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT
-                        AND CAC.ATTRIBUTE1 IS NULL;
-               END;
-            ELSE
-               -- 默认按会计科目匹配
-               SELECT CAC.CASH_NUMBER
-                 INTO V_CASH_NUMBER
-                 FROM CUX_ACCOUNT_CASH_RELATION CAC
-                WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT;
-            END IF;
+            SELECT CAC.CASH_NUMBER
+              INTO V_CASH_NUMBER
+              FROM CUX_ACCOUNT_CASH_RELATION CAC
+             WHERE CAC.ACCOUNTING_SUBJECT = REC_PLAN_ITEM.ACCOUNTING_SUBJECT;
          EXCEPTION
             WHEN OTHERS THEN
                X_ERR_MSG     := X_ERR_MSG || '会计科目:' || REC_PLAN_ITEM.ACCOUNTING_SUBJECT ||
-                                ',费用类型:' || NVL(REC_PLAN_ITEM.HEC_EXPENSE_CODE, '无') ||
-                                '没有维护对应的现金流项目; ';
+                                '没有维护对应的现金流项目';
                V_ERROR_COUNT := V_ERROR_COUNT + 1;
          END;
          --检验COA事业部段与现金流项事业部关系是否有维护
@@ -1262,6 +1214,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
          RAISE FND_API.G_EXC_UNEXPECTED_ERROR;
       END IF;
    
+
       FOR I IN 1 .. V_CASH_TBL.COUNT
       LOOP
          IF I = 1 THEN
@@ -1339,6 +1292,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                ,
                 AIA.ATTRIBUTE1 GATHER_ACCOUNT_NAME --收款户名
                ,
+
                 (SELECT EBA.BRANCH_NUMBER
                    FROM CE_BANK_BRANCHES_V EBA
                   WHERE EBA.BRANCH_PARTY_ID = AIA.ATTRIBUTE3
@@ -1393,18 +1347,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
             AND APS.AMOUNT_REMAINING > 0
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
-            AND NOT EXISTS --抵充货款(DEDPAY)计划付款行维度排除：APS 回链到 DEDPAY 接口计划行的不推资金（V1.2 2026-08-12）
-                  (SELECT 1
-                     FROM CUX_PAYMENT_SCHEDULES CPS,
-                          HR_OPERATING_UNITS    HOU
-                    WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
-                      AND HOU.ORGANIZATION_ID = APS.ORG_ID
-                      AND TRIM(HOU.SHORT_CODE) = TO_CHAR(CPS.ORG_ID) --V1.2.1 2026-08-13 加 TRIM 防空格导致排除失效
-                      AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID OR
-                          APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
-                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
-                          APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
-                          APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
             AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
             AND NOT EXISTS (SELECT 1
@@ -1415,6 +1357,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                                                     AIA.INVOICE_AMOUNT,
                                                     AIA.PAYMENT_STATUS_FLAG,
                                                     AIA.INVOICE_TYPE_LOOKUP_CODE) IN
+
                 ('APPROVED', 'UNPAID') --已验证、未付
                
                --AND AIA.INVOICE_ID = 947808
@@ -1492,6 +1435,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                   AND (SYSDATE BETWEEN NVL(FFV.START_DATE_ACTIVE, SYSDATE - 1) AND
                       NVL(FFV.END_DATE_ACTIVE, SYSDATE + 1))
                   AND TRIM(REC_SCHEDULE.UNIT_CODE) LIKE FFV.FLEX_VALUE || '%';
+
             EXCEPTION
                WHEN OTHERS THEN
                   X_RETURN_STATUS := 'E';
@@ -1556,6 +1500,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                      AND IEP.ORG_ID IS NULL
                      AND USES.START_DATE <= SYSDATE
                      AND NVL(USES.END_DATE, SYSDATE + 1) > SYSDATE
+
                      AND USES.INSTRUMENT_TYPE = 'BANKACCOUNT'
                      AND IEB.BRANCH_ID = CBB.BRANCH_PARTY_ID
                      AND IEB.BANK_ID = CB.BANK_PARTY_ID
@@ -1610,6 +1555,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                            X_RETURN_STATUS := 'E';
                            L_PUSH_FLAG     := '推送失败';
                            V_ERROR_MSG     := '付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
+
                                               REC_SCHEDULE.TRADE_CODE || '银行账户信息为空，推送失败';
                            V_ERRCOUNT      := V_ERRCOUNT + 1;
                            GOTO NEXT_LOOP;
@@ -1665,6 +1611,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                      AND IEP.PAYEE_PARTY_ID = ASP.PARTY_ID
                      AND IEP.PARTY_SITE_ID IS NULL
                      AND IEP.SUPPLIER_SITE_ID IS NULL
+
                      AND IEP.ORG_ID IS NULL
                      AND USES.START_DATE <= SYSDATE
                      AND NVL(USES.END_DATE, SYSDATE + 1) > SYSDATE
@@ -1733,6 +1680,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                GOTO NEXT_LOOP;
             END IF;
          
+
             --add by fengwenxiong@20210723 增加资金接收人
             --获取银行所属国家
             BEGIN
@@ -1793,6 +1741,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                         WHERE CSV.CODE = 'SUPPLY_CHAIN_BACKGROUND'
                           AND REC_SCHEDULE.UNIT_CODE IN
                               (SELECT SCV.CODE_VALUE
+
                                  FROM SYS_CODES@TO_HFM.AULDEY.COM       SC,
                                       SYS_CODE_VALUES@TO_HFM.AULDEY.COM SCV
                                 WHERE SC.CODE_ID = SCV.CODE_ID
@@ -1858,6 +1807,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                 GATHER_BANK_NUM,
                 GATHER_BANK_NAME,
                 PROP_FLAG,
+
                 GATHER_BOOK_CARD,
                 PAYED_FLAG,
                 AMOUNT,
@@ -1926,6 +1876,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                   WHERE PAPF.PERSON_ID = FU.EMPLOYEE_ID
                     AND SYSDATE BETWEEN NVL(PAPF.EFFECTIVE_START_DATE, SYSDATE - 1) AND
                         NVL(PAPF.EFFECTIVE_END_DATE, SYSDATE + 1)
+
                     AND FU.USER_ID = REC_SCHEDULE.CREATED_BY)
                 /*JIRA ERPPLAN-202 END*/);
             --付款计划已推送标记
@@ -2005,6 +1956,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
       --初始化处理方法返回状态
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
    
+
       --判断是否有请求在运行
       /* SELECT COUNT(1)
         INTO L_COUNT
