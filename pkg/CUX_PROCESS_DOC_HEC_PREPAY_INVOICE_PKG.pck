@@ -335,6 +335,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
       L_BUSINESS_CASH         VARCHAR2(100);
       L_HEADER_CASH_NUMBER    VARCHAR2(100);
       L_HEADER_BUSINESS_CASH  VARCHAR2(100);
+      L_MULTI_CASH_DIFF       BOOLEAN;         -- 多行现金流或事业部是否存在差异标记
       X_VENDOR_ID             NUMBER;
       X_VENDOR_SITE_ID        NUMBER;
       L_VENDOR_ID             NUMBER;
@@ -581,9 +582,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
 
       FOR R_PREPAY_H IN C_PREPAY_H LOOP
          -- 初始化本张预付款发票的供应商、地点和发票号变量。
-         V_AP_BATCH_ID    := NULL;
+         V_AP_BATCH_ID          := NULL;
          L_HEADER_CASH_NUMBER   := NULL;
          L_HEADER_BUSINESS_CASH := NULL;
+         L_MULTI_CASH_DIFF      := FALSE;
          -- HEC 预付款发票号使用 EMS_CHECK_NUM 进入 AP_INVOICES_INTERFACE.INVOICE_NUM。
          L_VENDOR_ID       := R_PREPAY_H.VENDOR_ID;
          L_VENDOR_SITE_ID  := R_PREPAY_H.VENDOR_SITE_ID;
@@ -896,7 +898,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                     '，ORG_ID=' || R_PREPAY_H.ORG_ID ||
                     '，DIST_CODE_COMBINATION_ID=' || V_CODE_COMBINATION_ID, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
-            -- 1.3 预付款行必须取得唯一现金流量和事业部；多行结果必须一致，才允许继续导入。
+            -- 1.3 预付款行必须取得唯一现金流量和事业部（逐行强校验映射存在性，未维护报错）。
             BEGIN
                SELECT GCC.SEGMENT3 INTO L_ACCOUNTING_SUBJECT
                  FROM GL_CODE_COMBINATIONS GCC
@@ -919,14 +921,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                   RAISE ERROR1_EXP;
             END;
             IF L_HEADER_CASH_NUMBER IS NULL THEN
-               L_HEADER_CASH_NUMBER := L_CASH_NUMBER;
+               L_HEADER_CASH_NUMBER   := L_CASH_NUMBER;
                L_HEADER_BUSINESS_CASH := L_BUSINESS_CASH;
             ELSIF L_HEADER_CASH_NUMBER <> L_CASH_NUMBER OR L_HEADER_BUSINESS_CASH <> L_BUSINESS_CASH THEN
-               V_RETCODE := G_STATUS_ERROR;
-               V_ERROR_CODE := '1040';
-               V_ERROR_MSG := '预付款多行事业部或现金流量不一致.';
-               SAVE_PREPAY_LINE_ERROR(P_LINE_ROWID => R_PREPAY_L.LINE_ROWID, P_PROCESS_MSG => V_ERROR_MSG);
-               RAISE ERROR1_EXP;
+               -- 多行现金流或事业部存在差异，允许正常生成发票，标记差异后发票头置空，由行分配行承载明细现金流
+               L_MULTI_CASH_DIFF := TRUE;
             END IF;
 
             -- PROCESS_ONE_PREPAY_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
@@ -1024,6 +1023,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                                                  P_PACKAGE_NAME => G_PKG_NAME);
          ELSE
             L_DEDPAY_CUSTOMER_CODE := NULL;
+         END IF;
+
+         -- 若多行现金流项目或事业部不一致，发票头现金流属性置空，由明细行及分配行承载
+         IF L_MULTI_CASH_DIFF THEN
+            L_HEADER_BUSINESS_CASH := NULL;
+            L_HEADER_CASH_NUMBER   := NULL;
          END IF;
 
          -- 写入 AP_INVOICES_INTERFACE 头记录。

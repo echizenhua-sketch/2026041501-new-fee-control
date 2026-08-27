@@ -301,6 +301,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
       V_VENDOR_CODE           VARCHAR2(30);
       V_VENDOR_NAME           VARCHAR2(240);
       V_VENDOR_SITE_CODE      VARCHAR2(15);
+      -- 2026-08-19 抵充货款(DEDPAY)预付发票：按供应商名称匹配的客户编码，写 ATTRIBUTE15
+      L_DEDPAY_CUSTOMER_CODE  VARCHAR2(30);
+      L_DEDPAY_MATCH_MSG      VARCHAR2(1000);
       V_VENDOR_TERMS_ID       NUMBER;
       V_PAYMENT_METHOD_CODE   VARCHAR2(30);
       V_BATCH_ERROR_FLAG      VARCHAR2(50);
@@ -332,6 +335,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
       L_BUSINESS_CASH         VARCHAR2(100);
       L_HEADER_CASH_NUMBER    VARCHAR2(100);
       L_HEADER_BUSINESS_CASH  VARCHAR2(100);
+      L_MULTI_CASH_DIFF       BOOLEAN;         -- 多行现金流或事业部是否存在差异标记
       X_VENDOR_ID             NUMBER;
       X_VENDOR_SITE_ID        NUMBER;
       L_VENDOR_ID             NUMBER;
@@ -578,9 +582,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
 
       FOR R_PREPAY_H IN C_PREPAY_H LOOP
          -- 初始化本张预付款发票的供应商、地点和发票号变量。
-         V_AP_BATCH_ID    := NULL;
+         V_AP_BATCH_ID          := NULL;
          L_HEADER_CASH_NUMBER   := NULL;
          L_HEADER_BUSINESS_CASH := NULL;
+         L_MULTI_CASH_DIFF      := FALSE;
          -- HEC 预付款发票号使用 EMS_CHECK_NUM 进入 AP_INVOICES_INTERFACE.INVOICE_NUM。
          L_VENDOR_ID       := R_PREPAY_H.VENDOR_ID;
          L_VENDOR_SITE_ID  := R_PREPAY_H.VENDOR_SITE_ID;
@@ -893,7 +898,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                     '，ORG_ID=' || R_PREPAY_H.ORG_ID ||
                     '，DIST_CODE_COMBINATION_ID=' || V_CODE_COMBINATION_ID, P_MODULE => 'PROCESS_ONE_PREPAY_INVOICE', P_PACKAGE_NAME => G_PKG_NAME);
 
-            -- 1.3 预付款行必须取得唯一现金流量和事业部；多行结果必须一致，才允许继续导入。
+            -- 1.3 预付款行必须取得唯一现金流量和事业部（逐行强校验映射存在性，未维护报错）。
             BEGIN
                SELECT GCC.SEGMENT3 INTO L_ACCOUNTING_SUBJECT
                  FROM GL_CODE_COMBINATIONS GCC
@@ -916,14 +921,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                   RAISE ERROR1_EXP;
             END;
             IF L_HEADER_CASH_NUMBER IS NULL THEN
-               L_HEADER_CASH_NUMBER := L_CASH_NUMBER;
+               L_HEADER_CASH_NUMBER   := L_CASH_NUMBER;
                L_HEADER_BUSINESS_CASH := L_BUSINESS_CASH;
             ELSIF L_HEADER_CASH_NUMBER <> L_CASH_NUMBER OR L_HEADER_BUSINESS_CASH <> L_BUSINESS_CASH THEN
-               V_RETCODE := G_STATUS_ERROR;
-               V_ERROR_CODE := '1040';
-               V_ERROR_MSG := '预付款多行事业部或现金流量不一致.';
-               SAVE_PREPAY_LINE_ERROR(P_LINE_ROWID => R_PREPAY_L.LINE_ROWID, P_PROCESS_MSG => V_ERROR_MSG);
-               RAISE ERROR1_EXP;
+               -- 多行现金流或事业部存在差异，允许正常生成发票，标记差异后发票头置空，由行分配行承载明细现金流
+               L_MULTI_CASH_DIFF := TRUE;
             END IF;
 
             -- PROCESS_ONE_PREPAY_INVOICE 主处理开始，先设置默认返回值并进入当前业务节点。
@@ -1006,6 +1008,28 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                                       P_PROCESS_MSG    => '预付款发票行已生成 AP 接口行，AP接口行号=' ||
                                                           V_LINE_NUMBER);
          END LOOP;
+
+         -- 2026-08-19 抵充货款(DEDPAY)预付发票：按供应商名称匹配客户编码写 ATTRIBUTE15，
+         --   与应付抵充同口径，供后续生成收款单与虚拟支付使用；
+         --   非 DEDPAY 单据保持原逻辑（ATTRIBUTE15 取 CRH.ATTRIBUTE14），行为不变。
+         --   匹配为非阻断步骤：多码/无码时返回空，由财务复核补录，不影响发票生成。
+         IF NVL(R_PREPAY_H.ATTRIBUTE10, '#') = 'DEDPAY' THEN
+            CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG.GET_DEDPAY_CUSTOMER_CODE(P_VENDOR_NAME          => V_VENDOR_NAME,
+                                                                          P_INVOICE_INTERFACE_ID => R_PREPAY_H.CHECK_REQUEST_ID,
+                                                                          X_CUSTOMER_CODE        => L_DEDPAY_CUSTOMER_CODE,
+                                                                          X_MATCH_MSG            => L_DEDPAY_MATCH_MSG);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG          => '预付抵充货款客户编码匹配：' ||
+                                                                   NVL(L_DEDPAY_MATCH_MSG, 'NULL'),
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+         ELSE
+            L_DEDPAY_CUSTOMER_CODE := NULL;
+         END IF;
+
+         -- 若多行现金流项目或事业部不一致，发票头现金流属性置空，由明细行及分配行承载
+         IF L_MULTI_CASH_DIFF THEN
+            L_HEADER_BUSINESS_CASH := NULL;
+            L_HEADER_CASH_NUMBER   := NULL;
+         END IF;
 
          -- 写入 AP_INVOICES_INTERFACE 头记录。
          -- GROUP_ID 使用本次接口发票 ID，后续调用 AP_IMPORT_INVOICES_PKG 时只拉取当前单据。
@@ -1109,7 +1133,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                 R_PREPAY_H.ATTRIBUTE12,
                 L_HEADER_BUSINESS_CASH,
                 L_HEADER_CASH_NUMBER,
-                R_PREPAY_H.ATTRIBUTE14);
+                -- 2026-08-19 DEDPAY 单据写匹配到的客户编码，其余保持原口径
+                NVL(L_DEDPAY_CUSTOMER_CODE, R_PREPAY_H.ATTRIBUTE14));
          -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
          EXCEPTION
             WHEN OTHERS THEN
