@@ -81,11 +81,13 @@
                                               PRIMARYCOMPANYCODE, COVERMODE, REMARK
      Description:
                    从档案库表 FND_FLEX_VALUES 查询成本中心信息，
-                   根据 LAST_UPDATE_DATE 过滤，分批组装 JSON 返回。
+                   根据 LAST_UPDATE_DATE 过滤，不过滤失效数据，
+                   按有效时间动态计算 enabled 状态，分批组装 JSON 返回。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    ECHIZEN          Creation
+     V1.1      2026-08-27    echizen_hua      不过滤失效数据，按有效时间(START_DATE_ACTIVE/END_DATE_ACTIVE)动态计算enabled
    ===============================================================*/
    FUNCTION GET_COST_CENTER(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -1010,10 +1012,12 @@ END CUX_DATABASE_HEC_PKG_V2;
      Description:
                    使用 ANSI JOIN 消除逐行子查询，按批次提取并分段拼接 JSON，
                    兼顾性能、稳定性和可维护性。
+                   不过滤失效数据，按有效时间(START_DATE_ACTIVE/END_DATE_ACTIVE)动态计算 enabled 状态。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    ECHIZEN          Creation
+     V1.1      2026-08-27    echizen_hua      不过滤失效数据，按有效时间(START_DATE_ACTIVE/END_DATE_ACTIVE)动态计算enabled
    ===============================================================*/
    FUNCTION GET_COST_CENTER(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME             VARCHAR2(30) := 'GET_COST_CENTER';
@@ -1053,16 +1057,10 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON FFV.FLEX_VALUE_SET_ID = 1018700
             AND FFV.FLEX_VALUE = B.ATTRIBUTE3
           WHERE FVS.FLEX_VALUE_SET_NAME = 'ALPHA_GL_DIV'
-            AND NVL(B.SUMMARY_FLAG,'N') = 'N'
-            AND NVL(B.ENABLED_FLAG, 'N') = 'Y'
-            AND NVL(B.START_DATE_ACTIVE, TRUNC(SYSDATE)) <= TRUNC(SYSDATE)
-            AND NVL(B.END_DATE_ACTIVE, TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE)
+            AND NVL(B.SUMMARY_FLAG, 'N') = 'N'
             AND T.LANGUAGE = 'ZHS'
-               --AND B.FLEX_VALUE IN ('100101', '570102', '200245')
-            --AND T.DESCRIPTION NOT LIKE '%失效%'
-            --AND T.DESCRIPTION IS NOT NULL
+            -- V1.1 不在此处按 ENABLED_FLAG 或有效日期过滤失效数据，全量/增量查出后统一在 JSON 序列化时按有效时间动态计算 enabled
             AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
-         --AND ROWNUM <= 10
           ORDER BY B.FLEX_VALUE;
 
       TYPE T_COST_CENTER_TAB IS TABLE OF CUR_COST_CENTER%ROWTYPE INDEX BY PLS_INTEGER;

@@ -81,11 +81,13 @@
                                               PRIMARYCOMPANYCODE, COVERMODE, REMARK
      Description:
                    从档案库表 FND_FLEX_VALUES 查询成本中心信息，
-                   根据 LAST_UPDATE_DATE 过滤，分批组装 JSON 返回。
+                   根据 LAST_UPDATE_DATE 过滤，不过滤失效数据，
+                   按有效时间动态计算 enabled 状态，分批组装 JSON 返回。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    ECHIZEN          Creation
+     V1.1      2026-08-27    echizen_hua      不过滤失效数据，按有效时间(START_DATE_ACTIVE/END_DATE_ACTIVE)动态计算enabled
    ===============================================================*/
    FUNCTION GET_COST_CENTER(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -422,6 +424,8 @@
        V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
        V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
        V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
+       V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+        V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -1008,10 +1012,12 @@ END CUX_DATABASE_HEC_PKG_V2;
      Description:
                    使用 ANSI JOIN 消除逐行子查询，按批次提取并分段拼接 JSON，
                    兼顾性能、稳定性和可维护性。
+                   不过滤失效数据，按有效时间(START_DATE_ACTIVE/END_DATE_ACTIVE)动态计算 enabled 状态。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-04-17    ECHIZEN          Creation
+     V1.1      2026-08-27    echizen_hua      不过滤失效数据，按有效时间(START_DATE_ACTIVE/END_DATE_ACTIVE)动态计算enabled
    ===============================================================*/
    FUNCTION GET_COST_CENTER(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME             VARCHAR2(30) := 'GET_COST_CENTER';
@@ -1051,16 +1057,10 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON FFV.FLEX_VALUE_SET_ID = 1018700
             AND FFV.FLEX_VALUE = B.ATTRIBUTE3
           WHERE FVS.FLEX_VALUE_SET_NAME = 'ALPHA_GL_DIV'
-            AND NVL(B.SUMMARY_FLAG,'N') = 'N'
-            AND NVL(B.ENABLED_FLAG, 'N') = 'Y'
-            AND NVL(B.START_DATE_ACTIVE, TRUNC(SYSDATE)) <= TRUNC(SYSDATE)
-            AND NVL(B.END_DATE_ACTIVE, TRUNC(SYSDATE) + 1) >= TRUNC(SYSDATE)
+            AND NVL(B.SUMMARY_FLAG, 'N') = 'N'
             AND T.LANGUAGE = 'ZHS'
-               --AND B.FLEX_VALUE IN ('100101', '570102', '200245')
-            --AND T.DESCRIPTION NOT LIKE '%失效%'
-            --AND T.DESCRIPTION IS NOT NULL
+            -- V1.1 不在此处按 ENABLED_FLAG 或有效日期过滤失效数据，全量/增量查出后统一在 JSON 序列化时按有效时间动态计算 enabled
             AND B.LAST_UPDATE_DATE >= I_OPERATE_DATE
-         --AND ROWNUM <= 10
           ORDER BY B.FLEX_VALUE;
 
       TYPE T_COST_CENTER_TAB IS TABLE OF CUR_COST_CENTER%ROWTYPE INDEX BY PLS_INTEGER;
@@ -4156,6 +4156,8 @@ END CUX_DATABASE_HEC_PKG_V2;
        V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
        V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
        V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
+       V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+        V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4193,12 +4195,30 @@ END CUX_DATABASE_HEC_PKG_V2;
                 L.STATUS_DESC,
                 L.STATUS,
                 L.JE_LINE_NUM,
-                L.CURRENCY_CODE,
+                -- V5.1 原币借贷都为0时取账套本位币
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    NVL(GL.CURRENCY_CODE, L.CURRENCY_CODE)
+                   ELSE
+                    L.CURRENCY_CODE
+                END AS CURRENCY_CODE,
                 L.VOUCHER_NUMBER,
                 L.USER_JE_CATEGORY_NAME,
                 L.LINE_DESC,
-                L.ENTERED_DR,
-                L.ENTERED_CR,
+                -- V5.1 原币借贷都为0时取本位币借方金额
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    L.ACCOUNTED_DR
+                   ELSE
+                    L.ENTERED_DR
+                END AS ENTERED_DR,
+                -- V5.1 原币借贷都为0时取本位币贷方金额
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    L.ACCOUNTED_CR
+                   ELSE
+                    L.ENTERED_CR
+                END AS ENTERED_CR,
                 L.ACCOUNTED_DR,
                 L.ACCOUNTED_CR,
                 L.JE_HEADER_ID,
@@ -4226,6 +4246,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                 L.XLAT.CREATED_BY_NAME AS XLAT_CREATED_BY_NAME,
                 L.XLAT.TXN_DESC AS XLAT_TXN_DESC
            FROM CUX_GL_BAL_JE_LINES_V    L,
+                GL_LEDGERS               GL,
                 GL_CODE_COMBINATIONS_KFV GCC,
                 FND_FLEX_VALUES_VL       S1,
                 FND_FLEX_VALUES_VL       S2,
@@ -4235,6 +4256,7 @@ END CUX_DATABASE_HEC_PKG_V2;
                 FND_FLEX_VALUES_VL       S6,
                 FND_FLEX_VALUES_VL       S7
           WHERE 1 = 1
+            AND L.LEDGER_ID = GL.LEDGER_ID(+)
             AND L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
             AND S1.FLEX_VALUE_SET_ID(+) = 1015871
             AND S1.FLEX_VALUE(+) = GCC.SEGMENT1
@@ -4276,7 +4298,10 @@ END CUX_DATABASE_HEC_PKG_V2;
                            AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7 排除费控GL直连日记账（来源名固定'费控导入'）
             AND (L.USER_JE_SOURCE_NAME IS NULL
-                 OR L.USER_JE_SOURCE_NAME <> '费控导入');
+                 OR L.USER_JE_SOURCE_NAME <> '费控导入')
+            -- V5.2 过滤金额全为0或NULL的无效分录行：原币与本位币借贷金额均无有效值（全为0/NULL）的行直接过滤
+            AND (NVL(L.ENTERED_DR, 0) <> 0 OR NVL(L.ENTERED_CR, 0) <> 0
+                 OR NVL(L.ACCOUNTED_DR, 0) <> 0 OR NVL(L.ACCOUNTED_CR, 0) <> 0);
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
