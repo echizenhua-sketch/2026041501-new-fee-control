@@ -22,6 +22,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.5.1   2026-08-13  echizen_hua      噪声值 '0' 归一与收款请求包 V1.3.3 口径对齐。
    *     V1.5.2   2026-08-13  echizen_hua      客户编码写入改为自治事务 WRITE_DEDPAY_CUSTOMER_CODE，解耦外层回滚。
    *     V1.6     2026-08-20  echizen_hua      新增 CPS.APS_PAYMENT_NUM 单票关联，覆盖 CREATE、普通 UPDATE、拆分和冻结转付款；UPDATE2 不维护单值。
+   *     V1.7     2026-08-31  echizen_hua      发票后置创建付款计划优化：增加并发锁重试与强制接管机制（TAKEOVER_PAY_SCHEDULE_LOCK），防止被定时任务并发锁定后静默跳过。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -76,6 +77,13 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                        P_USER          IN VARCHAR2,
                                        P_MAX_ROWS      IN NUMBER DEFAULT NULL,
                                        P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
+   PROCEDURE TAKEOVER_PAY_SCHEDULE_LOCK(X_RETURN_STATUS   OUT NOCOPY VARCHAR2,
+                                        X_MSG_DATA        OUT NOCOPY VARCHAR2,
+                                        X_LOCK_COUNT      OUT NOCOPY NUMBER,
+                                        P_COMPANY_CODE    IN NUMBER,
+                                        P_INVOICE_NUM     IN VARCHAR2,
+                                        P_USER            IN VARCHAR2,
+                                        P_LOCK_REQUEST_ID IN NUMBER);
    PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
                                        P_RELEASE_MSG  IN VARCHAR2,
                                        P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
@@ -1044,6 +1052,95 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                              END;
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'FREEZE_PAY_SCHEDULE_DATA', P_PACKAGE_NAME => G_PKG_NAME);
    END FREEZE_PAY_SCHEDULE_DATA;
+
+   /*===============================================================
+     Program Name:   TAKEOVER_PAY_SCHEDULE_LOCK
+     Author      :   echizen_hua
+     Created     :   2026-08-31
+     Purpose     :   发票导入后置创建付款计划时强制接管锁定（防并发冲突）
+     Parameters  :
+                  out    X_RETURN_STATUS   -- 返回状态
+                  out    X_MSG_DATA        -- 返回消息
+                  out    X_LOCK_COUNT      -- 锁定行数
+                  in     P_COMPANY_CODE    -- 公司编码
+                  in     P_INVOICE_NUM     -- 发票/单据编号
+                  in     P_USER            -- 用户
+                  in     P_LOCK_REQUEST_ID -- 目标锁请求号
+     Return      :   无
+     Description :   当发票后置创建付款计划检测到接口行被定时全量任务或其他请求锁定
+                     （OBJECT_VERSION_NUMBER=2）且重试后仍未获取到锁时，强制接管该发票
+                     的接口行锁定，确保发票后置付款计划不被静默跳过。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-08-31   echizen_hua       Creation
+   ===============================================================*/
+   PROCEDURE TAKEOVER_PAY_SCHEDULE_LOCK(X_RETURN_STATUS   OUT NOCOPY VARCHAR2,
+                                        X_MSG_DATA        OUT NOCOPY VARCHAR2,
+                                        X_LOCK_COUNT      OUT NOCOPY NUMBER,
+                                        P_COMPANY_CODE    IN NUMBER,
+                                        P_INVOICE_NUM     IN VARCHAR2,
+                                        P_USER            IN VARCHAR2,
+                                        P_LOCK_REQUEST_ID IN NUMBER) IS
+      TYPE T_INTERFACE_ID_TBL IS TABLE OF CUX_PAYMENT_SCHEDULES.INTERFACE_ID%TYPE INDEX BY PLS_INTEGER;
+      L_INTERFACE_IDS T_INTERFACE_ID_TBL;
+      PRAGMA AUTONOMOUS_TRANSACTION;
+   BEGIN
+      -- 1. 初始化返回值并记录开始日志
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_MSG_DATA      := NULL;
+      X_LOCK_COUNT    := 0;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始执行发票后置强制接管锁定，P_COMPANY_CODE=' || P_COMPANY_CODE ||
+                                                   '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+                                                   '，P_USER=' || P_USER ||
+                                                   '，LOCK_REQUEST_ID=' || P_LOCK_REQUEST_ID,
+                                           P_MODULE => 'TAKEOVER_PAY_SCHEDULE_LOCK',
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+      -- 2. 仅锁定当前发票且尚未处于最终成功状态的接口行（阻塞等待锁释放）
+      SELECT CPS.INTERFACE_ID
+        BULK COLLECT INTO L_INTERFACE_IDS
+        FROM CUX_PAYMENT_SCHEDULES CPS
+       WHERE (P_COMPANY_CODE IS NULL OR CPS.ORG_ID = P_COMPANY_CODE)
+         AND CPS.SOURCE_CODE = G_DOC_SOURCE
+         AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM
+         AND (CPS.ATTRIBUTE4 = P_USER OR P_USER IS NULL)
+         AND CPS.INT_STATUS NOT IN (G_PAY_STATUS_SUCCESS, G_PAY_STATUS_LEGACY_SUCCESS)
+         FOR UPDATE;
+
+      -- 3. 将接口行强行打上当前请求锁标记 OBJECT_VERSION_NUMBER=2 与 REQUEST_ID
+      IF L_INTERFACE_IDS.COUNT > 0 THEN
+         FORALL I IN L_INTERFACE_IDS.FIRST .. L_INTERFACE_IDS.LAST
+            UPDATE CUX_PAYMENT_SCHEDULES CPS
+               SET CPS.OBJECT_VERSION_NUMBER = 2,
+                   CPS.REQUEST_ID            = P_LOCK_REQUEST_ID,
+                   CPS.INT_MES               = SUBSTRB('发票后置接管锁定，请求ID=' || P_LOCK_REQUEST_ID,
+                                                       1,
+                                                       500),
+                   CPS.LAST_UPDATE_DATE      = SYSDATE
+             WHERE CPS.INTERFACE_ID = L_INTERFACE_IDS(I)
+               AND CPS.SOURCE_CODE = G_DOC_SOURCE;
+
+         X_LOCK_COUNT := SQL%ROWCOUNT;
+      END IF;
+
+      -- 4. 提交自治事务并输出接管结果日志
+      COMMIT;
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '发票后置强制接管锁定完成，锁定行数=' || X_LOCK_COUNT ||
+                                                   '，LOCK_REQUEST_ID=' || P_LOCK_REQUEST_ID,
+                                           P_MODULE => 'TAKEOVER_PAY_SCHEDULE_LOCK',
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 5. 异常回滚并记录错误信息
+         ROLLBACK;
+         X_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
+         X_MSG_DATA      := '强制接管付款计划锁异常：' || SQLERRM;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_MSG_DATA || '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                              P_MODULE => 'TAKEOVER_PAY_SCHEDULE_LOCK',
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+   END TAKEOVER_PAY_SCHEDULE_LOCK;
    PROCEDURE RELEASE_PAY_SCHEDULE_LOCK(P_INTERFACE_ID IN NUMBER,
                                        P_RELEASE_MSG  IN VARCHAR2,
                                        P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
@@ -3504,6 +3601,53 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          -- 执行当前业务步骤，后续根据返回结果继续处理。
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票后置付款计划锁定失败：' || X_RETURN_MSG, P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
          RETURN;
+      END IF;
+
+      -- 1.1 V1.7 2026-08-31 echizen_hua: 若锁定行数为 0，检查是否因并发定时请求导致被锁，进行重试与强制接管
+      IF NVL(L_LOCK_COUNT, 0) = 0 THEN
+         DECLARE
+            L_EXISTING_PENDING_CNT NUMBER := 0;
+         BEGIN
+            -- 检查当前发票是否存在待处理/被锁定的付款计划接口行
+            SELECT COUNT(1)
+              INTO L_EXISTING_PENDING_CNT
+              FROM CUX_PAYMENT_SCHEDULES CPS
+             WHERE CPS.EXPENSE_DOC_NUM = L_PAY_SCHEDULE_NUM
+               AND CPS.SOURCE_CODE = G_DOC_SOURCE
+               AND (P_COMPANY_CODE IS NULL OR CPS.ORG_ID = P_COMPANY_CODE)
+               AND CPS.INT_STATUS NOT IN (G_PAY_STATUS_SUCCESS, G_PAY_STATUS_LEGACY_SUCCESS);
+
+            IF L_EXISTING_PENDING_CNT > 0 THEN
+               -- 重试循环：最多等待重试 3 次（每次间隔 2 秒）
+               FOR I IN 1 .. 3 LOOP
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '检测到当前发票存在未完成付款计划数据(行数=' || L_EXISTING_PENDING_CNT || ')但处于锁定状态，等待重试第 ' || I || ' 次，发票号=' || P_INVOICE_NUM,
+                                                       P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+                  DBMS_LOCK.SLEEP(2);
+
+                  FREEZE_PAY_SCHEDULE_DATA(X_RETURN_STATUS => L_LOCK_STATUS,
+                                           X_MSG_DATA      => L_LOCK_MSG,
+                                           X_LOCK_COUNT    => L_LOCK_COUNT,
+                                           P_COMPANY_CODE  => P_COMPANY_CODE,
+                                           P_INVOICE_NUM   => L_PAY_SCHEDULE_NUM,
+                                           P_USER          => P_USER,
+                                           P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
+                  EXIT WHEN NVL(L_LOCK_COUNT, 0) > 0;
+               END LOOP;
+
+               -- 若重试后仍未获取到锁，执行单张发票强制接管
+               IF NVL(L_LOCK_COUNT, 0) = 0 THEN
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '等待重试后仍未获取到锁，执行单张发票强制接管锁定，发票号=' || P_INVOICE_NUM || '，目标REQUEST_ID=' || L_LOCK_REQUEST_ID,
+                                                       P_MODULE => 'PROCESS_REIMB_PAYMENT_SCHEDULE', P_PACKAGE_NAME => G_PKG_NAME);
+                  TAKEOVER_PAY_SCHEDULE_LOCK(X_RETURN_STATUS   => L_LOCK_STATUS,
+                                             X_MSG_DATA        => L_LOCK_MSG,
+                                             X_LOCK_COUNT      => L_LOCK_COUNT,
+                                             P_COMPANY_CODE    => P_COMPANY_CODE,
+                                             P_INVOICE_NUM     => L_PAY_SCHEDULE_NUM,
+                                             P_USER            => P_USER,
+                                             P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
+               END IF;
+            END IF;
+         END;
       END IF;
 
       IF NVL(L_LOCK_COUNT, 0) = 0 THEN

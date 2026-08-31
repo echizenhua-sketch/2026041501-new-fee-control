@@ -44,6 +44,7 @@
   *    --------  ----------  ---------------  --------------------
   *     V1.2     2018-02-28   YUZIJIA         MODIFIED  JIRA ERPPLAN-202 接口表数据添加创建人字段
   *     V1.3     2026-08-27   ECHIZEN_HUA     优化预付款与4类采购单据提取真实成本中心与费用编码
+  *     V1.4     2026-08-31   ECHIZEN_HUA     费控发票门禁：CPS 未全部 COMPLETED/SUCCESS 时禁止推资金，防止默认付款计划被过早支付
   ===============================================================*/
 
   PROCEDURE MAIN_PUSH_SCHEDULE(ERRBUF           OUT VARCHAR2,
@@ -547,6 +548,12 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
                        APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
                        APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
                        APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))
+         AND NOT EXISTS -- 费控发票门禁：若发票在费控付款计划接口表存在，但尚未全部重构成功(COMPLETED/SUCCESS)，则禁止推送到资金系统，防止默认付款计划被过早支付（V1.4 2026-08-31）
+               (SELECT 1
+                  FROM CUX_PAYMENT_SCHEDULES CPS
+                 WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
+                   AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
+                   AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
          AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
          AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
          AND (P_USER IS NULL OR EXISTS
