@@ -7164,6 +7164,13 @@ END CUX_DOC_HEC_PCK;
          RETURN;
       END IF;
 
+      -- 1.4 基础字段必填校验：员工工号
+      IF P_REC.EMPLOYEE_NUMBER IS NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '员工工号【EMPLOYEE_NUMBER】不能为空;';
+         RETURN;
+      END IF;
+
       -- 2.1 根据公司编码获取有效业务实体 ORG_ID
       SELECT COUNT(DISTINCT HOU.ORGANIZATION_ID),
              MAX(HOU.ORGANIZATION_ID)
@@ -7185,25 +7192,25 @@ END CUX_DOC_HEC_PCK;
          RETURN;
       END IF;
 
-      -- 3.1 解析员工工号对应 EBS USER_ID
-      IF P_REC.EMPLOYEE_NUMBER IS NOT NULL THEN
-         L_USER_ID := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_USER_ID(
-                         P_USER_CODE => P_REC.EMPLOYEE_NUMBER,
-                         X_ERROR_MSG => L_USER_ERR_MSG);
-         IF L_USER_ID IS NULL THEN
-            LOG_MSG('工号【' || P_REC.EMPLOYEE_NUMBER || '】无法匹配有效 EBS 用户：' || L_USER_ERR_MSG || '，将回退默认用户', L_API_NAME);
-         END IF;
-      END IF;
+      -- 3.1 解析员工工号对应当前有效 EBS USER_ID
+      L_USER_ID := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_USER_ID(
+                      P_USER_CODE => P_REC.EMPLOYEE_NUMBER,
+                      X_ERROR_MSG => L_USER_ERR_MSG);
 
-      -- 3.2 若未解析到用户，使用当前会话用户或 SYSADMIN 兜底
+      -- 3.2 未匹配到有效用户时直接报错拦截，禁止使用系统用户兜底
       IF L_USER_ID IS NULL THEN
-         L_USER_ID := NVL(FND_GLOBAL.USER_ID, 0);
-         IF L_USER_ID = -1 THEN
-            L_USER_ID := 0;
-         END IF;
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '员工工号【' || P_REC.EMPLOYEE_NUMBER || '】无法匹配当前有效 EBS 用户：' ||
+                            NVL(L_USER_ERR_MSG, '未找到对应人员或当前有效 FND_USER') || ';';
+         LOG_MSG(X_RETURN_MESG, L_API_NAME);
+         RETURN;
       END IF;
 
-      -- 3.3 初始化 AP 职责上下文
+      -- 3.3 预置当前用户上下文并初始化 AP 职责
+      FND_GLOBAL.APPS_INITIALIZE(USER_ID      => L_USER_ID,
+                                 RESP_ID      => -1,
+                                 RESP_APPL_ID => 200);
+
       CUX_PROCESS_DOC_HEC_UTIL_PKG.INIT_AP_RESP_CONTEXT(
          P_ORG_ID        => L_ORG_ID,
          X_RETURN_STATUS => L_INIT_STATUS,
