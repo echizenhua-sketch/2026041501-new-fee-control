@@ -25,6 +25,11 @@ BEGIN
    DBMS_OUTPUT.PUT_LINE('========================================================');
    DBMS_OUTPUT.PUT_LINE('2. 测试用例：必填字段缺失校验（缺失 COMPANY_CODE）');
    DBMS_OUTPUT.PUT_LINE('========================================================');
+   -- 清理历史测试数据
+   DELETE FROM CUX_CANCEL_INVOICE_INTERFACE
+    WHERE INVOICE_NUMBER = 'TEST_INV_NO_COMP_001';
+   COMMIT;
+
    V_REQ := '{
      "DATA": [
        {
@@ -38,19 +43,19 @@ BEGIN
    IF L_RES.COUNT = 0 OR L_RES(1).RETURN_STATUS <> 'E' THEN
       RAISE_APPLICATION_ERROR(-20002, '缺失 COMPANY_CODE 未被正确拦截！');
    ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 缺失 COMPANY_CODE 拦截成功，消息: ' || L_RES(1).RETURN_DATA);
+      DBMS_OUTPUT.PUT_LINE('PASS: 缺失 COMPANY_CODE 拦截成功，响应消息: ' || L_RES(1).RETURN_DATA);
    END IF;
 
-   -- 校验接口表是否成功记录该条 ERROR 数据
-   SELECT COUNT(*), MAX(INT_STATUS), MAX(INT_MES)
-     INTO L_LOG_COUNT, L_LAST_STATUS, L_LAST_MES
+   -- 校验接口表：基础校验失败的数据严禁插入接口表
+   SELECT COUNT(*)
+     INTO L_LOG_COUNT
      FROM CUX_CANCEL_INVOICE_INTERFACE
     WHERE INVOICE_NUMBER = 'TEST_INV_NO_COMP_001';
 
-   IF L_LOG_COUNT = 0 OR L_LAST_STATUS <> 'ERROR' THEN
-      RAISE_APPLICATION_ERROR(-20021, '接口表未正确记录缺失 COMPANY_CODE 的 ERROR 数据！');
+   IF L_LOG_COUNT > 0 THEN
+      RAISE_APPLICATION_ERROR(-20021, '基础校验失败的数据被错误插入了接口表！实际记录数=' || L_LOG_COUNT);
    ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 接口表成功记录校验失败数据，INT_STATUS=' || L_LAST_STATUS || '，INT_MES=' || L_LAST_MES);
+      DBMS_OUTPUT.PUT_LINE('PASS: 基础校验失败的数据未插入接口表 (记录数=0)，符合不落表规则');
    END IF;
 
    DBMS_OUTPUT.PUT_LINE('========================================================');

@@ -7202,7 +7202,6 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.COMPANY_CODE IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '公司编码【COMPANY_CODE】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7210,7 +7209,6 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.INVOICE_NUMBER IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '发票号【INVOICE_NUMBER】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7218,7 +7216,6 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.CANCEL_DATE IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '取消日期【CANCEL_DATE】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7226,7 +7223,6 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.EMPLOYEE_NUMBER IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '员工工号【EMPLOYEE_NUMBER】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7244,12 +7240,10 @@ END CUX_DOC_HEC_PCK;
       IF L_ORG_COUNT = 0 THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '公司编码【' || P_REC.COMPANY_CODE || '】不存在或已失效;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       ELSIF L_ORG_COUNT > 1 THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '公司编码【' || P_REC.COMPANY_CODE || '】匹配到多个有效业务实体(OU);';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7263,14 +7257,6 @@ END CUX_DOC_HEC_PCK;
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】接收异常：' || SQLERRM || ';';
          LOG_MSG('发票接收异常：INVOICE_NUM=' || P_REC.INVOICE_NUMBER || '，SQLERRM=' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
-
-         LOG_CANCEL_INVOICE_INTERFACE(
-            P_REC        => P_REC,
-            P_ORG_ID     => L_ORG_ID,
-            P_INVOICE_ID => NULL,
-            P_USER_ID    => NULL,
-            P_STATUS     => 'ERROR',
-            P_MESG       => X_RETURN_MESG);
    END VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW;
 
    /*===============================================================
@@ -7383,14 +7369,6 @@ END CUX_DOC_HEC_PCK;
                                REGEXP_REPLACE(REPLACE_LINE_FEED(SQLERRM), '^ORA-[0-9]+: ', '');
                APPEND_RETURN_MSG(L_ROW_MESG || ';', L_BATCH_MESG);
                LOG_MSG('取消发票第' || I || '行解析失败：' || SQLERRM, L_API_NAME);
-
-               LOG_CANCEL_INVOICE_INTERFACE(
-                  P_REC        => L_CANCEL_REC,
-                  P_ORG_ID     => NULL,
-                  P_INVOICE_ID => NULL,
-                  P_USER_ID    => NULL,
-                  P_STATUS     => 'E',
-                  P_MESG       => L_ROW_MESG);
          END;
 
          -- 2.4 若解析成功，调用单张发票校验并写入接口表
