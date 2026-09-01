@@ -36,7 +36,7 @@ BEGIN
    LOG('=== 开始注册发票取消并发程序与挂载请求组 ===');
 
    -- 1. 幂等性清理历史并发程序定义
-   IF FND_PROGRAM.PROGRAM_EXISTS(PROGRAM_SHORT_NAME => L_PROG_NAME, APPLICATION => L_APP_SHORT_NAME) THEN
+   IF FND_PROGRAM.PROGRAM_EXISTS(PROGRAM => L_PROG_NAME, APPLICATION => L_APP_SHORT_NAME) THEN
       LOG('检测到并发程序 ' || L_PROG_NAME || ' 已存在，先执行清理...');
       FND_PROGRAM.DELETE_PROGRAM(PROGRAM_SHORT_NAME => L_PROG_NAME, APPLICATION => L_APP_SHORT_NAME);
       LOG('历史并发程序 ' || L_PROG_NAME || ' 删除完成');
@@ -71,8 +71,8 @@ BEGIN
       DESCRIPTION            => L_PROG_DESC,
       EXECUTABLE_SHORT_NAME  => L_EXEC_NAME,
       EXECUTABLE_APPLICATION => L_APP_SHORT_NAME,
-      USE_SRS                => 'Y',
-      PRINT_STYLE            => 'LANDSCAPE',
+      USE_IN_SRS             => 'Y',
+      STYLE                  => 'LANDSCAPE',
       SAVE_OUTPUT            => 'Y'
    );
    LOG('并发程序注册成功');
@@ -80,33 +80,49 @@ BEGIN
    -- 5. 添加参数 10: 公司代码 (P_COMPANY_CODE)
    LOG('正在添加参数 10: 公司代码 (P_COMPANY_CODE)');
    FND_PROGRAM.PARAMETER(
-      PROGRAM_SHORT_NAME  => L_PROG_NAME,
-      APPLICATION         => L_APP_SHORT_NAME,
-      SEQUENCE            => 10,
-      PARAMETER           => '公司代码',
-      DESCRIPTION         => '公司代码(可选，默认全部)',
-      ENABLED             => 'Y',
-      VALUE_SET           => 'CUX_HEC_DOC_COMPANY',
-      DEFAULT_TYPE        => NULL,
-      DEFAULT_VALUE       => NULL,
-      REQUIRED            => 'N',
-      DISPLAY             => 'Y'
+      PROGRAM_SHORT_NAME            => L_PROG_NAME,
+      APPLICATION                   => L_APP_SHORT_NAME,
+      SEQUENCE                      => 10,
+      PARAMETER                     => 'P_COMPANY_CODE',
+      DESCRIPTION                   => '公司代码(可选，默认全部)',
+      ENABLED                       => 'Y',
+      VALUE_SET                     => 'CUX_HEC_DOC_COMPANY',
+      DEFAULT_TYPE                  => NULL,
+      DEFAULT_VALUE                 => NULL,
+      REQUIRED                      => 'N',
+      ENABLE_SECURITY               => 'N',
+      RANGE                         => NULL,
+      DISPLAY                       => 'Y',
+      DISPLAY_SIZE                  => 30,
+      DESCRIPTION_SIZE              => 50,
+      CONCATENATED_DESCRIPTION_SIZE => 50,
+      PROMPT                        => '公司代码',
+      TOKEN                         => NULL,
+      CD_PARAMETER                  => NULL
    );
 
    -- 6. 添加参数 20: 发票编号 (P_INVOICE_NUM)
    LOG('正在添加参数 20: 发票编号 (P_INVOICE_NUM)');
    FND_PROGRAM.PARAMETER(
-      PROGRAM_SHORT_NAME  => L_PROG_NAME,
-      APPLICATION         => L_APP_SHORT_NAME,
-      SEQUENCE            => 20,
-      PARAMETER           => '发票编号',
-      DESCRIPTION         => '发票编号(可选，默认全部)',
-      ENABLED             => 'Y',
-      VALUE_SET           => '240 Characters',
-      DEFAULT_TYPE        => NULL,
-      DEFAULT_VALUE       => NULL,
-      REQUIRED            => 'N',
-      DISPLAY             => 'Y'
+      PROGRAM_SHORT_NAME            => L_PROG_NAME,
+      APPLICATION                   => L_APP_SHORT_NAME,
+      SEQUENCE                      => 20,
+      PARAMETER                     => 'P_INVOICE_NUM',
+      DESCRIPTION                   => '发票编号(可选，默认全部)',
+      ENABLED                       => 'Y',
+      VALUE_SET                     => '240 Characters',
+      DEFAULT_TYPE                  => NULL,
+      DEFAULT_VALUE                 => NULL,
+      REQUIRED                      => 'N',
+      ENABLE_SECURITY               => 'N',
+      RANGE                         => NULL,
+      DISPLAY                       => 'Y',
+      DISPLAY_SIZE                  => 50,
+      DESCRIPTION_SIZE              => 50,
+      CONCATENATED_DESCRIPTION_SIZE => 50,
+      PROMPT                        => '发票编号',
+      TOKEN                         => NULL,
+      CD_PARAMETER                  => NULL
    );
    LOG('并发程序参数添加完成');
 
@@ -130,13 +146,13 @@ BEGIN
          AND FA.APPLICATION_SHORT_NAME = REC_GRP.GRP_APP;
 
       IF L_CNT > 0 THEN
-         IF NOT FND_SET.PROGRAM_IN_GROUP(
+         IF NOT FND_PROGRAM.PROGRAM_IN_GROUP(
                    PROGRAM_SHORT_NAME  => L_PROG_NAME,
                    PROGRAM_APPLICATION => L_APP_SHORT_NAME,
                    REQUEST_GROUP       => REC_GRP.GRP_NAME,
                    GROUP_APPLICATION   => REC_GRP.GRP_APP) THEN
             LOG('正在挂载到请求组: ' || REC_GRP.GRP_NAME || ' (' || REC_GRP.GRP_APP || ')');
-            FND_SET.ADD_PROGRAM(
+            FND_PROGRAM.ADD_TO_GROUP(
                PROGRAM_SHORT_NAME  => L_PROG_NAME,
                PROGRAM_APPLICATION => L_APP_SHORT_NAME,
                REQUEST_GROUP       => REC_GRP.GRP_NAME,
