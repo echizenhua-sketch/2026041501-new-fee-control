@@ -26,6 +26,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
       V1.4      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
        V1.5      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
+       V1.6      2026-09-01    echizen_hua      明细表增量防重改造：取消全量删除明细，增量写入并设置初始状态 ATTRIBUTE1='NEW'。
      ===============================================================*/
 
    /*===============================================================
@@ -520,10 +521,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 8.1 预生成缓存ID（原步骤28前移：明细表分批落库时需引用 CACHE_ID）
       SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_CACHE_ID FROM DUAL;
 
-      -- 8.2 删除同键旧明细行（与缓存行同事务，失败 ROLLBACK 自动恢复；明细表无唯一键可先删）
-      DELETE FROM CUX_BAL_JE_LINES_DTL
-       WHERE PERIOD_NAME = P_PERIOD_NAME
-         AND COMPANY_CODE = L_COMPANY_KEY;
+      -- 8.2 V1.6 明细表改为持久化增量队列，取消物理全量删除（保留历史分录与推送状态）
+      NULL;
 
        -- 9 创建返回数据临时 CLOB
       DBMS_LOB.CREATETEMPORARY(L_RETURN_DATA, TRUE);
@@ -744,7 +743,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                  JE_SOURCE, JE_CATEGORY, SOURCE_ID, ENTITY_CODE,
                  DFF_ATTRIBUTE4, DFF_CONTEXT, DFF_ATTRIBUTE11, DFF_ATTRIBUTE12,
                  XLAT_XX_NUMBER, XLAT_ACCOUNT_NUMBER, XLAT_PARTY_NAME, XLAT_CREATED_BY_NAME, XLAT_TXN_DESC,
-                 CREATION_DATE, CREATED_BY, LAST_UPDATED_BY, LAST_UPDATE_DATE)
+                 CREATION_DATE, CREATED_BY, LAST_UPDATED_BY, LAST_UPDATE_DATE,
+                 ATTRIBUTE1, ATTRIBUTE2)
              VALUES
                 (L_DTL_TAB(I).CACHE_ID, L_DTL_TAB(I).PERIOD_NAME, L_DTL_TAB(I).COMPANY_CODE, L_DTL_TAB(I).DTL_LINE_NO,
                  L_DTL_TAB(I).CONCATENATED_SEGMENTS, L_DTL_TAB(I).CONCATENATED_SEGMENTS_DESC, L_DTL_TAB(I).OU, L_DTL_TAB(I).ACCOUNT_SEGMENT,
@@ -757,7 +757,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                  L_DTL_TAB(I).JE_SOURCE, L_DTL_TAB(I).JE_CATEGORY, L_DTL_TAB(I).SOURCE_ID, L_DTL_TAB(I).ENTITY_CODE,
                  L_DTL_TAB(I).DFF_ATTRIBUTE4, L_DTL_TAB(I).DFF_CONTEXT, L_DTL_TAB(I).DFF_ATTRIBUTE11, L_DTL_TAB(I).DFF_ATTRIBUTE12,
                  L_DTL_TAB(I).XLAT_XX_NUMBER, L_DTL_TAB(I).XLAT_ACCOUNT_NUMBER, L_DTL_TAB(I).XLAT_PARTY_NAME, L_DTL_TAB(I).XLAT_CREATED_BY_NAME, L_DTL_TAB(I).XLAT_TXN_DESC,
-                 L_DTL_TAB(I).CREATION_DATE, L_DTL_TAB(I).CREATED_BY, L_DTL_TAB(I).LAST_UPDATED_BY, L_DTL_TAB(I).LAST_UPDATE_DATE);
+                 L_DTL_TAB(I).CREATION_DATE, L_DTL_TAB(I).CREATED_BY, L_DTL_TAB(I).LAST_UPDATED_BY, L_DTL_TAB(I).LAST_UPDATE_DATE,
+                 'NEW', NULL);
 
           -- 24.2 清空当前批明细集合（行号计数器 L_DTL_NO 保留全局递增）
           L_DTL_TAB.DELETE;
@@ -944,12 +945,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 2 记录处理节点日志
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.PURGE_EXPIRED_CACHE 开始清理, 保留天数=' || P_KEEP_DAYS);
 
-      -- 2.1 先删待清理缓存行对应的明细行（必须先于缓存行删除，否则 CACHE_ID 关联丢失）
-      DELETE FROM CUX_BAL_JE_LINES_DTL
-       WHERE CACHE_ID IN (SELECT CACHE_ID
-                            FROM CUX_BAL_JE_LINES_CACHE
-                           WHERE STATUS = 'O'
-                              OR LAST_UPDATE_DATE < SYSDATE - NVL(P_KEEP_DAYS, 7));
+      -- 2.1 V1.6 明细表为持久化增量推送队列，不再随缓存清理删除
+      NULL;
 
       -- 3 删除 O 状态残留行与超期行
       DELETE FROM CUX_BAL_JE_LINES_CACHE

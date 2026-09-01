@@ -394,20 +394,24 @@
      Program Name:   GET_BAL_JE_LINES
      Author      :   vinsion
      Created     :   2026-05-19
-     Purpose     :   获取日记账分录明细行
+     Purpose     :   获取日记账分录明细行（增量推送模式）
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据
                                                -- P_PERIOD_NAME: 会计期间（精确匹配）
-                                              -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
+                                               -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含日记账分录明细数据
      Description:
-                   实时查询 CUX_GL_BAL_JE_LINES_V 视图并返回 JSON 数组；
-                   支持按指定会计期（精确匹配）或公司+期间过滤；仅返回已过账（STATUS = 'P'）的日记账行；
-                   科目范围限制：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目分录
-                   （SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'）。
-                   排除费控AP发票凭证、费控AP付款凭证与费控GL直连日记账。
-                   返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
-                   返回前同步调用 CUX_PROC_BAL_JE_LINES_CACHE_PKG.REFRESH_CACHE 刷新缓存主表和明细表；刷新失败按接口异常返回。
+                   1. 增量同步：从 CUX_GL_BAL_JE_LINES_V 视图查询符合条件的已过账日记账行，
+                      按 (JE_HEADER_ID, JE_LINE_NUM) 与 CUX_BAL_JE_LINES_DTL 比对，
+                      不存在则增量插入，初始状态 ATTRIBUTE1='NEW'，已存在则不处理；
+                   2. 增量抽取：查询 CUX_BAL_JE_LINES_DTL 中指定期间/公司且 ATTRIBUTE1='NEW' 的分录行，
+                      组装为标准 JSON 数组返回；
+                   3. 状态回写：将本次成功抽取的行状态批量回写为 ATTRIBUTE1='SUCCESS'，
+                      记录推送时间 ATTRIBUTE2=TO_CHAR(SYSDATE, 'YYYY-MM-DD HH24:MI:SS')；
+                   4. 手工重置支持：若人工将历史行重置为 ATTRIBUTE1='NEW'，本方法亦能重新抽取并推送；
+                   5. 业务过滤规则：仅取已过账（STATUS='P'）、科目值集第一字段为 Y（SUBSTR(COMPILED_VALUE_ATTRIBUTES,1,1)='Y'）、
+                      排除费控AP发票凭证与付款凭证（SOURCE='CUX_EMS_INVOICE'）、排除费控GL直连凭证（USER_JE_SOURCE_NAME='费控导入'）、
+                      过滤金额全为0/NULL的无效分录行。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -419,13 +423,14 @@
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
      V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
-      V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
-       V2.0      2026-08-10    echizen_hua      缓存改造：命中 CUX_BAL_JE_LINES_CACHE 直接返回缓存报文。
-       V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
-       V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
-       V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
-       V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
-        V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
+     V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
+     V2.0      2026-08-10    echizen_hua      缓存改造：命中 CUX_BAL_JE_LINES_CACHE 直接返回缓存报文。
+     V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
+     V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
+     V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
+     V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+     V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
+     V6.0      2026-09-01    echizen_hua      明细表增量状态流转改造：每次调用先增量刷新入表(不存在则插入，状态NEW)，仅抽取状态为NEW的分录并回写为SUCCESS，支持手工置为NEW后重新抽取。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4124,22 +4129,24 @@ END CUX_DATABASE_HEC_PKG_V2;
      Program Name:   GET_BAL_JE_LINES
      Author      :   vinsion
      Created     :   2026-05-19
-     Purpose     :   获取日记账分录明细行
+     Purpose     :   获取日记账分录明细行（增量推送模式）
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据
                                                -- P_PERIOD_NAME: 会计期间（精确匹配）
-                                              -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
-     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+                                               -- P_COMPANY_CODE: 公司编码（科目段1，可选，未传或为空则不限公司）
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含日记账分录明细数据
      Description:
-                   实时查询 CUX_GL_BAL_JE_LINES_V 视图，
-                   关联 GL_CODE_COMBINATIONS_KFV 及 FND_FLEX_VALUES_VL 获取各段描述，
-                   支持按指定会计期（精确匹配）或公司+期间过滤；仅返回已过账（STATUS = 'P'）的日记账行；
-                   科目范围限制：仅取 ALPHA_GL_ACC 值集第一字段为 Y 的科目分录
-                   （SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'）。
-                   排除费控AP发票凭证：ENTITY_CODE='AP_INVOICES' 且发票 SOURCE='CUX_EMS_INVOICE' 的子账凭证行不返回。
-                   排除费控AP付款凭证与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
-                   返回 JSON 含账套OU（ou，SEGMENT1）与科目段（accountSegment，SEGMENT3）。
-                   返回前同步调用 CUX_PROC_BAL_JE_LINES_CACHE_PKG.REFRESH_CACHE 刷新缓存主表和明细表；刷新失败按接口异常返回。
+                   1. 增量同步：从 CUX_GL_BAL_JE_LINES_V 视图查询符合条件的已过账日记账行，
+                      按 (JE_HEADER_ID, JE_LINE_NUM) 与 CUX_BAL_JE_LINES_DTL 比对，
+                      不存在则增量插入，初始状态 ATTRIBUTE1='NEW'，已存在则不处理；
+                   2. 增量抽取：查询 CUX_BAL_JE_LINES_DTL 中指定期间/公司且 ATTRIBUTE1='NEW' 的分录行，
+                      组装为标准 JSON 数组返回；
+                   3. 状态回写：将本次成功抽取的行状态批量回写为 ATTRIBUTE1='SUCCESS'，
+                      记录推送时间 ATTRIBUTE2=TO_CHAR(SYSDATE, 'YYYY-MM-DD HH24:MI:SS')；
+                   4. 手工重置支持：若人工将历史行重置为 ATTRIBUTE1='NEW'，本方法亦能重新抽取并推送；
+                   5. 业务过滤规则：仅取已过账（STATUS='P'）、科目值集第一字段为 Y（SUBSTR(COMPILED_VALUE_ATTRIBUTES,1,1)='Y'）、
+                      排除费控AP发票凭证与付款凭证（SOURCE='CUX_EMS_INVOICE'）、排除费控GL直连凭证（USER_JE_SOURCE_NAME='费控导入'）、
+                      过滤金额全为0/NULL的无效分录行。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -4151,13 +4158,14 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.5      2026-08-08    echizen_hua      科目范围过滤：仅取ALPHA_GL_ACC值集属性DETAIL_BUDGETING_ALLOWED=Y的科目分录。
      V1.6      2026-08-08    echizen_hua      排除费控AP发票凭证：排除ENTITY_CODE='AP_INVOICES'且发票SOURCE='CUX_EMS_INVOICE'的凭证行；先限定ENTITY_CODE防SOURCE_ID跨实体撞号误删。
      V1.7      2026-08-08    echizen_hua      排除费控全触点凭证：费控发票的AP付款凭证（AP_PAYMENTS经AP_INVOICE_PAYMENTS_ALL追溯发票）与费控GL直连日记账（USER_JE_SOURCE_NAME='费控导入'）。
-      V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
-       V2.0      2026-08-10    echizen_hua      缓存改造：命中 CUX_BAL_JE_LINES_CACHE 直接返回缓存报文。
-       V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
-       V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
-       V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
-       V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
-        V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
+     V1.8      2026-08-10    echizen_hua      金额字段JSON序列化修复：enteredDr/enteredCr/accountedDr/accountedCr 改经 JSON_NUMBER_OR_NULL 补前导零（网关 fastjson 无法解析 .xx 非法数字）；V1.7 AP_PAYMENTS 排除谓词改写为 NULL-safe 正向写法（ENTITY_CODE 为空行不再参与 AP_PAYMENTS 排除判定）。
+     V2.0      2026-08-10    echizen_hua      缓存改造：命中 CUX_BAL_JE_LINES_CACHE 直接返回缓存报文。
+     V3.0      2026-08-10    echizen_hua      只读缓存：未命中返回空数组并自动提交刷新并发请求。
+     V4.0      2026-08-20    echizen_hua      取消缓存：每次实时查询返回；科目过滤改为 SUBSTR(S3.COMPILED_VALUE_ATTRIBUTES,1,1)='Y'。
+     V5.0      2026-08-20    echizen_hua      实时返回并同步刷新缓存主表和明细表；刷新失败按接口异常返回。
+     V5.1      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+     V5.2      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
+     V6.0      2026-09-01    echizen_hua      明细表增量状态流转改造：每次调用先增量刷新入表(不存在则插入，状态NEW)，仅抽取状态为NEW的分录并回写为SUCCESS，支持手工置为NEW后重新抽取。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_BAL_JE_LINES';
@@ -4169,16 +4177,20 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_JSON_BUFFER         VARCHAR2(32767);
       L_LINE_JSON           VARCHAR2(32767);
       L_TOTAL_COUNT         PLS_INTEGER := 0;
+      L_SYNC_COUNT          PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
       L_JSON_DATA           JSON;
       L_PERIOD_NAME         VARCHAR2(100);
-      -- V1.1 公司编码（科目段1），为空表示不限公司，仅按期间过滤
       L_COMPANY_CODE        VARCHAR2(100);
-      CURSOR CUR_BAL_JE_LINES(I_PERIOD_NAME  VARCHAR2,
-                              I_COMPANY_CODE VARCHAR2) IS
+      L_BATCH_CACHE_ID      NUMBER;
+      L_DTL_LINE_NO         NUMBER := 0;
+
+      -- 游标1：从总账视图增量扫描待同步的分录行（防重规则：DTL表中不存在 JE_HEADER_ID + JE_LINE_NUM）
+      CURSOR CUR_SYNC_GL_LINES(I_PERIOD_NAME  VARCHAR2,
+                               I_COMPANY_CODE VARCHAR2) IS
          SELECT GCC.CONCATENATED_SEGMENTS,
-                GCC.SEGMENT1, -- V1.2 账套OU（科目段1）
-                GCC.SEGMENT3, -- V1.2 科目段（科目段3）
+                GCC.SEGMENT1, -- 账套OU（科目段1）
+                GCC.SEGMENT3, -- 科目段（科目段3）
                 S1.DESCRIPTION || '.' ||
                 S2.DESCRIPTION || '.' ||
                 S3.DESCRIPTION || '.' ||
@@ -4284,26 +4296,94 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND (L.ENTITY_CODE IS NULL
                  OR L.ENTITY_CODE <> 'AP_INVOICES'
                  OR NOT EXISTS (SELECT 1
-                                      FROM AP_INVOICES_ALL AI
-                                     WHERE AI.INVOICE_ID = L.SOURCE_ID
-                                       AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+                                       FROM AP_INVOICES_ALL AI
+                                      WHERE AI.INVOICE_ID = L.SOURCE_ID
+                                        AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7/V1.8 排除费控发票产生的AP付款凭证（NULL-safe 正向写法）
             AND (L.ENTITY_CODE IS NULL
                  OR L.ENTITY_CODE <> 'AP_PAYMENTS'
                  OR NOT EXISTS (SELECT 1
-                            FROM AP_INVOICE_PAYMENTS_ALL AIP,
-                               AP_INVOICES_ALL         AI
-                           WHERE AIP.CHECK_ID  = L.SOURCE_ID
-                           AND AI.INVOICE_ID = AIP.INVOICE_ID
-                           AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
+                             FROM AP_INVOICE_PAYMENTS_ALL AIP,
+                                AP_INVOICES_ALL         AI
+                            WHERE AIP.CHECK_ID  = L.SOURCE_ID
+                            AND AI.INVOICE_ID = AIP.INVOICE_ID
+                            AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7 排除费控GL直连日记账（来源名固定'费控导入'）
             AND (L.USER_JE_SOURCE_NAME IS NULL
                  OR L.USER_JE_SOURCE_NAME <> '费控导入')
             -- V5.2 过滤金额全为0或NULL的无效分录行：原币与本位币借贷金额均无有效值（全为0/NULL）的行直接过滤
             AND (NVL(L.ENTERED_DR, 0) <> 0 OR NVL(L.ENTERED_CR, 0) <> 0
-                 OR NVL(L.ACCOUNTED_DR, 0) <> 0 OR NVL(L.ACCOUNTED_CR, 0) <> 0);
-      TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
-      L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
+                 OR NVL(L.ACCOUNTED_DR, 0) <> 0 OR NVL(L.ACCOUNTED_CR, 0) <> 0)
+            -- V6.0 增量防重关键条件：DTL 表中不存在对应日记账头+日记账行
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM CUX_BAL_JE_LINES_DTL DTL
+                 WHERE DTL.JE_HEADER_ID = L.JE_HEADER_ID
+                   AND DTL.JE_LINE_NUM  = L.JE_LINE_NUM
+            );
+      TYPE T_SYNC_GL_LINES_TAB IS TABLE OF CUR_SYNC_GL_LINES%ROWTYPE INDEX BY PLS_INTEGER;
+      L_SYNC_GL_LINES_TAB T_SYNC_GL_LINES_TAB;
+
+      -- 游标2：从明细表抽取待推送分录行（状态 ATTRIBUTE1 = 'NEW'）
+      CURSOR CUR_PUSH_DTL_LINES(I_PERIOD_NAME  VARCHAR2,
+                                I_COMPANY_CODE VARCHAR2) IS
+         SELECT DTL.ROWID AS ROW_ID,
+                DTL.CONCATENATED_SEGMENTS,
+                DTL.CONCATENATED_SEGMENTS_DESC,
+                DTL.OU,
+                DTL.ACCOUNT_SEGMENT,
+                DTL.CREATED_BY_NAME,
+                DTL.DEFAULT_EFFECTIVE_DATE,
+                DTL.BATCH_NAME,
+                DTL.HEADER_NAME,
+                DTL.HEADER_DESC,
+                DTL.USER_JE_SOURCE_NAME,
+                DTL.STATUS_DESC,
+                DTL.STATUS,
+                DTL.JE_LINE_NUM,
+                DTL.CURRENCY_CODE,
+                DTL.VOUCHER_NUMBER,
+                DTL.USER_JE_CATEGORY_NAME,
+                DTL.LINE_DESC,
+                DTL.ENTERED_DR,
+                DTL.ENTERED_CR,
+                DTL.ACCOUNTED_DR,
+                DTL.ACCOUNTED_CR,
+                DTL.JE_HEADER_ID,
+                DTL.JE_BATCH_ID,
+                DTL.AE_HEADER_ID,
+                DTL.CODE_COMBINATION_ID,
+                DTL.CHART_OF_ACCOUNTS_ID,
+                DTL.PERIOD_START_DATE,
+                DTL.PERIOD_YEAR,
+                DTL.PERIOD_NUM,
+                DTL.LEDGER_ID,
+                DTL.SUBLEGER_FLAG,
+                DTL.PERIOD_NAME,
+                DTL.JE_SOURCE,
+                DTL.JE_CATEGORY,
+                DTL.SOURCE_ID,
+                DTL.ENTITY_CODE,
+                DTL.DFF_ATTRIBUTE4,
+                DTL.DFF_CONTEXT,
+                DTL.DFF_ATTRIBUTE11,
+                DTL.DFF_ATTRIBUTE12,
+                DTL.XLAT_XX_NUMBER,
+                DTL.XLAT_ACCOUNT_NUMBER,
+                DTL.XLAT_PARTY_NAME,
+                DTL.XLAT_CREATED_BY_NAME,
+                DTL.XLAT_TXN_DESC
+           FROM CUX_BAL_JE_LINES_DTL DTL
+          WHERE DTL.PERIOD_NAME = I_PERIOD_NAME
+            AND (I_COMPANY_CODE IS NULL OR DTL.OU = I_COMPANY_CODE OR DTL.COMPANY_CODE = I_COMPANY_CODE)
+            AND DTL.ATTRIBUTE1 = 'NEW'
+          ORDER BY DTL.JE_HEADER_ID, DTL.JE_LINE_NUM;
+      TYPE T_PUSH_DTL_LINES_TAB IS TABLE OF CUR_PUSH_DTL_LINES%ROWTYPE INDEX BY PLS_INTEGER;
+      L_PUSH_DTL_LINES_TAB T_PUSH_DTL_LINES_TAB;
+
+      -- 记录待回写成功状态的 ROWID 集合
+      TYPE T_ROWID_TAB IS TABLE OF ROWID INDEX BY PLS_INTEGER;
+      L_SUCCESS_ROWIDS T_ROWID_TAB;
 
    -- 1 开始主流程
    BEGIN
@@ -4346,223 +4426,266 @@ END CUX_DATABASE_HEC_PKG_V2;
                                 NVL(L_PERIOD_NAME, 'NULL') || ', 公司编码=' ||
                                 NVL(L_COMPANY_CODE, '未指定'));
 
-      -- 10 创建返回数据临时 CLOB
-      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+      -- 10 步骤一：增量同步总账新分录至 CUX_BAL_JE_LINES_DTL
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始执行增量数据同步');
+      SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_BATCH_CACHE_ID FROM DUAL;
 
-      -- 11 写入 JSON 数组开始标记
+      OPEN CUR_SYNC_GL_LINES(L_PERIOD_NAME, L_COMPANY_CODE);
+      LOOP
+         FETCH CUR_SYNC_GL_LINES BULK COLLECT
+            INTO L_SYNC_GL_LINES_TAB LIMIT G_FETCH_LIMIT;
+         EXIT WHEN L_SYNC_GL_LINES_TAB.COUNT = 0;
+
+         -- 10.1 批量插入不存在的新分录行，初始推送状态 ATTRIBUTE1='NEW'
+         FOR I IN 1 .. L_SYNC_GL_LINES_TAB.COUNT LOOP
+            L_DTL_LINE_NO := L_DTL_LINE_NO + 1;
+            L_SYNC_COUNT  := L_SYNC_COUNT + 1;
+
+            INSERT INTO CUX_BAL_JE_LINES_DTL
+               (CACHE_ID, PERIOD_NAME, COMPANY_CODE, DTL_LINE_NO,
+                CONCATENATED_SEGMENTS, CONCATENATED_SEGMENTS_DESC, OU, ACCOUNT_SEGMENT,
+                CREATED_BY_NAME, DEFAULT_EFFECTIVE_DATE, BATCH_NAME, HEADER_NAME, HEADER_DESC,
+                USER_JE_SOURCE_NAME, STATUS_DESC, STATUS, JE_LINE_NUM, CURRENCY_CODE,
+                VOUCHER_NUMBER, USER_JE_CATEGORY_NAME, LINE_DESC,
+                ENTERED_DR, ENTERED_CR, ACCOUNTED_DR, ACCOUNTED_CR,
+                JE_HEADER_ID, JE_BATCH_ID, AE_HEADER_ID, CODE_COMBINATION_ID, CHART_OF_ACCOUNTS_ID,
+                PERIOD_START_DATE, PERIOD_YEAR, PERIOD_NUM, LEDGER_ID, SUBLEGER_FLAG,
+                JE_SOURCE, JE_CATEGORY, SOURCE_ID, ENTITY_CODE,
+                DFF_ATTRIBUTE4, DFF_CONTEXT, DFF_ATTRIBUTE11, DFF_ATTRIBUTE12,
+                XLAT_XX_NUMBER, XLAT_ACCOUNT_NUMBER, XLAT_PARTY_NAME, XLAT_CREATED_BY_NAME, XLAT_TXN_DESC,
+                CREATION_DATE, CREATED_BY, LAST_UPDATED_BY, LAST_UPDATE_DATE,
+                ATTRIBUTE1, ATTRIBUTE2)
+            VALUES
+               (L_BATCH_CACHE_ID, L_PERIOD_NAME, NVL(L_SYNC_GL_LINES_TAB(I).SEGMENT1, 'ALL'), L_DTL_LINE_NO,
+                L_SYNC_GL_LINES_TAB(I).CONCATENATED_SEGMENTS, L_SYNC_GL_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC, L_SYNC_GL_LINES_TAB(I).SEGMENT1, L_SYNC_GL_LINES_TAB(I).SEGMENT3,
+                L_SYNC_GL_LINES_TAB(I).CREATED_BY_NAME, L_SYNC_GL_LINES_TAB(I).DEFAULT_EFFECTIVE_DATE, L_SYNC_GL_LINES_TAB(I).BATCH_NAME, L_SYNC_GL_LINES_TAB(I).HEADER_NAME, L_SYNC_GL_LINES_TAB(I).HEADER_DESC,
+                L_SYNC_GL_LINES_TAB(I).USER_JE_SOURCE_NAME, L_SYNC_GL_LINES_TAB(I).STATUS_DESC, L_SYNC_GL_LINES_TAB(I).STATUS, L_SYNC_GL_LINES_TAB(I).JE_LINE_NUM, L_SYNC_GL_LINES_TAB(I).CURRENCY_CODE,
+                L_SYNC_GL_LINES_TAB(I).VOUCHER_NUMBER, L_SYNC_GL_LINES_TAB(I).USER_JE_CATEGORY_NAME, L_SYNC_GL_LINES_TAB(I).LINE_DESC,
+                L_SYNC_GL_LINES_TAB(I).ENTERED_DR, L_SYNC_GL_LINES_TAB(I).ENTERED_CR, L_SYNC_GL_LINES_TAB(I).ACCOUNTED_DR, L_SYNC_GL_LINES_TAB(I).ACCOUNTED_CR,
+                L_SYNC_GL_LINES_TAB(I).JE_HEADER_ID, L_SYNC_GL_LINES_TAB(I).JE_BATCH_ID, L_SYNC_GL_LINES_TAB(I).AE_HEADER_ID, L_SYNC_GL_LINES_TAB(I).CODE_COMBINATION_ID, L_SYNC_GL_LINES_TAB(I).CHART_OF_ACCOUNTS_ID,
+                L_SYNC_GL_LINES_TAB(I).PERIOD_START_DATE, L_SYNC_GL_LINES_TAB(I).PERIOD_YEAR, L_SYNC_GL_LINES_TAB(I).PERIOD_NUM, L_SYNC_GL_LINES_TAB(I).LEDGER_ID, L_SYNC_GL_LINES_TAB(I).SUBLEGER_FLAG,
+                L_SYNC_GL_LINES_TAB(I).JE_SOURCE, L_SYNC_GL_LINES_TAB(I).JE_CATEGORY, L_SYNC_GL_LINES_TAB(I).SOURCE_ID, L_SYNC_GL_LINES_TAB(I).ENTITY_CODE,
+                L_SYNC_GL_LINES_TAB(I).ATTRIBUTE4, L_SYNC_GL_LINES_TAB(I).CONTEXT, L_SYNC_GL_LINES_TAB(I).ATTRIBUTE11, L_SYNC_GL_LINES_TAB(I).ATTRIBUTE12,
+                L_SYNC_GL_LINES_TAB(I).XLAT_XX_NUMBER, L_SYNC_GL_LINES_TAB(I).XLAT_ACCOUNT_NUMBER, L_SYNC_GL_LINES_TAB(I).XLAT_PARTY_NAME, L_SYNC_GL_LINES_TAB(I).XLAT_CREATED_BY_NAME, L_SYNC_GL_LINES_TAB(I).XLAT_TXN_DESC,
+                SYSDATE, NVL(FND_GLOBAL.USER_ID, -1), NVL(FND_GLOBAL.USER_ID, -1), SYSDATE,
+                'NEW', NULL);
+         END LOOP;
+      END LOOP;
+      CLOSE CUR_SYNC_GL_LINES;
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 增量同步完成，本次新入库记录数=' || L_SYNC_COUNT);
+
+      -- 11 步骤二：从 CUX_BAL_JE_LINES_DTL 仅抽取待推送数据（ATTRIBUTE1='NEW'）
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
 
-      -- 12 按期间+公司编码打开游标（公司编码可为空，表示不限公司）
-      OPEN CUR_BAL_JE_LINES(L_PERIOD_NAME, L_COMPANY_CODE);
-
-      -- 13 循环处理业务数据
+      OPEN CUR_PUSH_DTL_LINES(L_PERIOD_NAME, L_COMPANY_CODE);
       LOOP
+         FETCH CUR_PUSH_DTL_LINES BULK COLLECT
+            INTO L_PUSH_DTL_LINES_TAB LIMIT G_FETCH_LIMIT;
+         EXIT WHEN L_PUSH_DTL_LINES_TAB.COUNT = 0;
 
-         -- 14 批量读取游标数据
-         FETCH CUR_BAL_JE_LINES BULK COLLECT
-            INTO L_BAL_JE_LINES_TAB LIMIT G_FETCH_LIMIT;
-
-         -- 15 无数据时退出循环
-         EXIT WHEN L_BAL_JE_LINES_TAB.COUNT = 0;
-
-         -- 16 逐条处理当前批次记录
-         FOR I IN 1 .. L_BAL_JE_LINES_TAB.COUNT
+         -- 11.1 循环序列化当前批次记录并收集 ROWID
+         FOR I IN 1 .. L_PUSH_DTL_LINES_TAB.COUNT
          LOOP
-
-            -- 17 清空当前 JSON 缓冲
             L_JSON_BUFFER := NULL;
 
-            -- 18 控制 JSON 数组分隔符
             IF L_IS_FIRST_RECORD THEN
                L_IS_FIRST_RECORD := FALSE;
             ELSE
-
-               -- 19 设置 JSON 输出缓冲
                L_JSON_BUFFER := ',';
             END IF;
 
-            -- 20 拼装当前记录 JSON 对象
+            -- 11.2 组装 JSON 对象（与各对外字段完全对齐）
             L_LINE_JSON := '{' || '"concatenatedSegments":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).CONCATENATED_SEGMENTS) ||
                            ',"concatenatedSegmentsDesc":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).CONCATENATED_SEGMENTS_DESC) ||
                            ',"ou":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SEGMENT1) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).OU) ||
                            ',"accountSegment":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SEGMENT3) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).ACCOUNT_SEGMENT) ||
                            ',"createdByName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CREATED_BY_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).CREATED_BY_NAME) ||
                            ',"defaultEffectiveDate":' ||
-                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).DEFAULT_EFFECTIVE_DATE, 'YYYY-MM-DD')) ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).DEFAULT_EFFECTIVE_DATE, 'YYYY-MM-DD')) ||
                            ',"batchName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).BATCH_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).BATCH_NAME) ||
                            ',"headerName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).HEADER_NAME) ||
                            ',"headerDesc":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).HEADER_DESC) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).HEADER_DESC) ||
                            ',"userJeSourceName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_SOURCE_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).USER_JE_SOURCE_NAME) ||
                            ',"statusDesc":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS_DESC) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).STATUS_DESC) ||
                            ',"status":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).STATUS) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).STATUS) ||
                            ',"jeLineNum":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_LINE_NUM), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).JE_LINE_NUM), 'null') ||
                            ',"currencyCode":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CURRENCY_CODE) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).CURRENCY_CODE) ||
                            ',"voucherNumber":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).VOUCHER_NUMBER) ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).VOUCHER_NUMBER)) ||
                            ',"userJeCategoryName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).USER_JE_CATEGORY_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).USER_JE_CATEGORY_NAME) ||
                            ',"lineDesc":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).LINE_DESC) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).LINE_DESC) ||
                            ',"enteredDr":' ||
-                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTERED_DR) ||
+                             JSON_NUMBER_OR_NULL(L_PUSH_DTL_LINES_TAB(I).ENTERED_DR) ||
                            ',"enteredCr":' ||
-                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTERED_CR) ||
+                             JSON_NUMBER_OR_NULL(L_PUSH_DTL_LINES_TAB(I).ENTERED_CR) ||
                            ',"accountedDr":' ||
-                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ACCOUNTED_DR) ||
+                             JSON_NUMBER_OR_NULL(L_PUSH_DTL_LINES_TAB(I).ACCOUNTED_DR) ||
                            ',"accountedCr":' ||
-                             JSON_NUMBER_OR_NULL(L_BAL_JE_LINES_TAB(I).ACCOUNTED_CR) ||
+                             JSON_NUMBER_OR_NULL(L_PUSH_DTL_LINES_TAB(I).ACCOUNTED_CR) ||
                            ',"jeHeaderId":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_HEADER_ID), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).JE_HEADER_ID), 'null') ||
                            ',"jeBatchId":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).JE_BATCH_ID), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).JE_BATCH_ID), 'null') ||
                            ',"aeHeaderId":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).AE_HEADER_ID), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).AE_HEADER_ID), 'null') ||
                            ',"codeCombinationId":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CODE_COMBINATION_ID), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).CODE_COMBINATION_ID), 'null') ||
                            ',"chartOfAccountsId":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).CHART_OF_ACCOUNTS_ID), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).CHART_OF_ACCOUNTS_ID), 'null') ||
                            ',"periodStartDate":' ||
-                           JSON_STRING_OR_NULL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_START_DATE, 'YYYY-MM-DD')) ||
+                           JSON_STRING_OR_NULL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).PERIOD_START_DATE, 'YYYY-MM-DD')) ||
                            ',"periodYear":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_YEAR), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).PERIOD_YEAR), 'null') ||
                            ',"periodNum":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).PERIOD_NUM), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).PERIOD_NUM), 'null') ||
                            ',"ledgerId":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).LEDGER_ID), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).LEDGER_ID), 'null') ||
                            ',"sublegerFlag":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).SUBLEGER_FLAG) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).SUBLEGER_FLAG) ||
                            ',"periodName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).PERIOD_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).PERIOD_NAME) ||
                            ',"jeSource":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_SOURCE) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).JE_SOURCE) ||
                            ',"jeCategory":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).JE_CATEGORY) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).JE_CATEGORY) ||
                            ',"sourceId":' ||
-                           NVL(TO_CHAR(L_BAL_JE_LINES_TAB(I).SOURCE_ID), 'null') ||
+                           NVL(TO_CHAR(L_PUSH_DTL_LINES_TAB(I).SOURCE_ID), 'null') ||
                            ',"entityCode":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ENTITY_CODE) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).ENTITY_CODE) ||
                            ',"attribute4":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE4) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).DFF_ATTRIBUTE4) ||
                            ',"context":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).CONTEXT) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).DFF_CONTEXT) ||
                            ',"attribute11":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE11) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).DFF_ATTRIBUTE11) ||
                            ',"attribute12":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).ATTRIBUTE12) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).DFF_ATTRIBUTE12) ||
                            ',"xlatXxNumber":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_XX_NUMBER) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).XLAT_XX_NUMBER) ||
                            ',"xlatAccountNumber":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_ACCOUNT_NUMBER) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).XLAT_ACCOUNT_NUMBER) ||
                            ',"xlatPartyName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_PARTY_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).XLAT_PARTY_NAME) ||
                            ',"xlatCreatedByName":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_CREATED_BY_NAME) ||
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).XLAT_CREATED_BY_NAME) ||
                            ',"xlatTxnDesc":' ||
-                           JSON_STRING_OR_NULL(L_BAL_JE_LINES_TAB(I).XLAT_TXN_DESC) || '}';
+                           JSON_STRING_OR_NULL(L_PUSH_DTL_LINES_TAB(I).XLAT_TXN_DESC) || '}';
 
-            -- 21 设置 JSON 输出缓冲
             L_JSON_BUFFER := L_JSON_BUFFER || L_LINE_JSON;
-
-            -- 22 累计处理记录数量
             L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
 
-            -- 23 写入 JSON 缓冲内容
+            -- 11.3 记录当前记录 ROWID 用于后续状态回写
+            L_SUCCESS_ROWIDS(L_TOTAL_COUNT) := L_PUSH_DTL_LINES_TAB(I).ROW_ID;
+
+            -- 11.4 追加至返回数据 CLOB
             APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
 
-            -- 24 按间隔输出处理进度
+            -- 11.5 按间隔输出处理进度
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
-
-               -- 25 记录处理节点日志
-               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已抽取 ' ||
                                          L_TOTAL_COUNT || ' 条分录明细记录');
             END IF;
          END LOOP;
       END LOOP;
+      CLOSE CUR_PUSH_DTL_LINES;
 
-      -- 26 关闭业务数据游标
-      CLOSE CUR_BAL_JE_LINES;
-
-      -- 27 写入 JSON 数组结束标记
+      -- 12 写入 JSON 数组结束标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
 
-      -- 27.1 同步刷新缓存主表和明细表；刷新异常直接进入统一异常处理，避免返回假成功
-      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME ||
-                                ' 开始同步刷新 CUX_BAL_JE_LINES_CACHE 和 CUX_BAL_JE_LINES_DTL');
-      CUX_PROC_BAL_JE_LINES_CACHE_PKG.REFRESH_CACHE(P_PERIOD_NAME  => L_PERIOD_NAME,
-                                                    P_COMPANY_CODE => L_COMPANY_CODE,
-                                                    P_MODE         => 'ONLINE');
-      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME ||
-                                ' 同步刷新缓存主表和明细表完成，总记录数=' || L_TOTAL_COUNT);
+      -- 13 步骤三：批量回写已抽取的记录状态为 SUCCESS
+      IF L_SUCCESS_ROWIDS.COUNT > 0 THEN
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME ||
+                                   ' 开始回写抽取记录状态为 SUCCESS，条数=' || L_SUCCESS_ROWIDS.COUNT);
+         FORALL I IN INDICES OF L_SUCCESS_ROWIDS
+            UPDATE CUX_BAL_JE_LINES_DTL
+               SET ATTRIBUTE1       = 'SUCCESS',
+                   ATTRIBUTE2       = TO_CHAR(SYSDATE, 'YYYY-MM-DD HH24:MI:SS'),
+                   LAST_UPDATED_BY  = NVL(FND_GLOBAL.USER_ID, -1),
+                   LAST_UPDATE_DATE = SYSDATE
+             WHERE ROWID = L_SUCCESS_ROWIDS(I);
+      END IF;
 
-      -- 28 统一回写成功结果
+      -- 14 提交事务，固化数据变更与状态
+      COMMIT;
+
+      -- 15 统一回写成功结果
       HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
                      P_RETURN_DATA => L_RETURN_INFO_CLOB,
                      P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
 
-      -- 29 记录处理节点日志
-      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+      -- 16 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总抽取并推送记录数=' || L_TOTAL_COUNT);
 
-      -- 30 返回处理结果
+      -- 17 返回处理结果
       RETURN L_CUX_REQUEST_RES_TBL;
 
-   -- 31 进入异常处理流程
+   -- 18 进入异常处理流程
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
+         -- 19 异常时回滚未提交的变更
+         ROLLBACK;
 
-         -- 32 异常时检查游标状态
-         IF CUR_BAL_JE_LINES%ISOPEN THEN
-
-            -- 33 关闭业务数据游标
-            CLOSE CUR_BAL_JE_LINES;
+         -- 20 异常时检查游标状态
+         IF CUR_SYNC_GL_LINES%ISOPEN THEN
+            CLOSE CUR_SYNC_GL_LINES;
+         END IF;
+         IF CUR_PUSH_DTL_LINES%ISOPEN THEN
+            CLOSE CUR_PUSH_DTL_LINES;
          END IF;
 
-         -- 34 统一回写异常结果
+         -- 21 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
 
-         -- 35 返回处理结果
+         -- 22 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
       WHEN OTHERS THEN
+         -- 23 异常时回滚未提交的变更
+         ROLLBACK;
 
-         -- 36 异常时检查游标状态
-         IF CUR_BAL_JE_LINES%ISOPEN THEN
-
-            -- 37 关闭业务数据游标
-            CLOSE CUR_BAL_JE_LINES;
+         -- 24 异常时检查游标状态
+         IF CUR_SYNC_GL_LINES%ISOPEN THEN
+            CLOSE CUR_SYNC_GL_LINES;
+         END IF;
+         IF CUR_PUSH_DTL_LINES%ISOPEN THEN
+            CLOSE CUR_PUSH_DTL_LINES;
          END IF;
 
-         -- 38 设置返回状态
+         -- 25 设置返回状态
          L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
 
-         -- 39 设置返回消息
+         -- 26 设置返回消息
          L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
 
-         -- 40 记录处理节点日志
+         -- 27 记录处理节点日志
          CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
                                    REPLACE_LINE_FEED(L_RETURN_MESG));
 
-         -- 41 统一回写异常结果
+         -- 28 统一回写异常结果
          HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
                           P_RETURN_STATUS => L_RETURN_STATUS,
                           P_RETURN_MESG   => L_RETURN_MESG,
                           P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
 
-         -- 42 返回处理结果
+         -- 29 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_BAL_JE_LINES;
 
