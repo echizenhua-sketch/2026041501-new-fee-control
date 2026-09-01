@@ -7348,21 +7348,23 @@ END CUX_DOC_HEC_PCK;
 
       -- 6.3 检查标准取消 API 返回结果
       IF L_CANCEL_RESULT THEN
-         -- 7.1 取消成功：同步更新应付发票头中间表状态（如存在）
+         -- 7.1 取消成功：同步更新应付发票头中间表状态为 CANCELLED，防止后续并发重跑重新生成发票
          UPDATE EMSTOERP.CUX_REIMB_INVOICE_H CRH
             SET CRH.INT_STATUS       = 'CANCELLED',
                 CRH.INT_MES          = '发票已实时取消',
                 CRH.LAST_UPDATE_DATE = SYSDATE
           WHERE CRH.ORG_ID = TO_CHAR(P_REC.COMPANY_CODE)
-            AND CRH.INVOICE_NUM = L_INVOICE_NUM;
+            AND (CRH.INVOICE_NUM = L_INVOICE_NUM OR CRH.EMS_INVOICE_NUM = L_INVOICE_NUM);
 
-         -- 7.2 取消成功：同步更新预付款发票头中间表状态（如存在）
+         -- 7.2 取消成功：同步更新预付款发票头中间表状态为 CANCELLED，防止后续并发重跑重新生成发票
          UPDATE EMSTOERP.CUX_CHECKS_REQUEST_H CCH
             SET CCH.INT_STATUS       = 'CANCELLED',
                 CCH.INT_MES          = '发票已实时取消',
                 CCH.LAST_UPDATE_DATE = SYSDATE
           WHERE CCH.ORG_ID = TO_CHAR(P_REC.COMPANY_CODE)
-            AND CCH.INVOICE_NUM = L_INVOICE_NUM;
+            AND (CCH.INVOICE_NUM = L_INVOICE_NUM
+                 OR CCH.EMS_CHECK_NUM = L_INVOICE_NUM
+                 OR CCH.CHECK_REQUEST_NUMBER = L_INVOICE_NUM);
 
          -- 7.3 记录取消成功日志与返回消息
          LOG_MSG('发票取消成功：INVOICE_ID=' || L_INVOICE_ID || '，INVOICE_NUM=' || L_INVOICE_NUM, L_API_NAME);
