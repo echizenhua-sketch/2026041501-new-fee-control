@@ -144,7 +144,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *    Purpose     :   查询ERP已实际付款但HEC未确认的数据，封装JSON后调用中台付款确认接口
    *    PARAMETER   :   ITEM                           DESC
                         ERRBUF                         并发程序错误信息
-                        RETCODE                        并发程序返回状态，0成功，2错误
+                        RETCODE                        并发程序返回状态，0成功，1警告，2错误(ORA)
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
@@ -193,10 +193,27 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      V1.0      2026-06-29   echizen_hua       Creation
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
    ===============================================================*/
-   PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
-                                         RETCODE        OUT NOCOPY VARCHAR2,
-                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
+   /*===============================================================
+     Program Name:   PROCESS_CANCEL_INVOICE
+     Author      :   liguanghua
+     Created     :   2026-09-01
+     Purpose     :   处理 HEC 发票取消接口表数据，异步调用 EBS 标准 API 取消发票
+     Parameters  :
+                  out    ERRBUF          -- 并发程序错误信息
+                  out    RETCODE         -- 并发程序返回状态，0成功，1警告，2错误
+                  in     P_COMPANY_CODE  -- 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_INVOICE_NUM   -- 发票号码，传入时只处理单张发票取消
+     Return      :   无
+     Description :   入口方法，转发调用 CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-09-01   liguanghua        Creation
+   ===============================================================*/
+   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
+                                    RETCODE        OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /
@@ -430,6 +447,24 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
                                                                       P_COMPANY_CODE => P_COMPANY_CODE,
                                                                       P_INVOICE_NUM  => P_INVOICE_NUM);
    END PROCESS_CREDIT_ZERO_PAYMENT;
+
+   /*===============================================================
+     Program Name:   PROCESS_CANCEL_INVOICE
+     Author      :   liguanghua
+     Created     :   2026-09-01
+     Purpose     :   并发程序入口包装，转发到 CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG
+   ===============================================================*/
+   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
+                                    RETCODE        OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL) IS
+   BEGIN
+      CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE(
+         ERRBUF         => ERRBUF,
+         RETCODE        => RETCODE,
+         P_COMPANY_CODE => P_COMPANY_CODE,
+         P_INVOICE_NUM  => P_INVOICE_NUM);
+   END PROCESS_CANCEL_INVOICE;
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /

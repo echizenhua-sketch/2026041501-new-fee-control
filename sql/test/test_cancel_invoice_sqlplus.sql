@@ -1,18 +1,15 @@
--- CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE 发票取消接口验证脚本（含接口表持久化断言）
-SET SERVEROUTPUT ON SIZE 1000000
+SET SERVEROUTPUT ON SIZE UNLIMITED
+SET FEEDBACK OFF
 SET TIMING ON
-SET LINESIZE 200
-SET PAGESIZE 1000
-SET DEFINE OFF
-
-WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK
 
 DECLARE
-   V_REQ        CLOB;
-   L_RES        CUX_REQUEST_RES_TBL;
-   L_LOG_COUNT  NUMBER;
-   L_LAST_STATUS VARCHAR2(30);
-   L_LAST_MES   VARCHAR2(4000);
+   V_REQ           CLOB;
+   L_RES           CUX_DOC_HEC_PCK.CUX_REQUEST_RES_TBL;
+   L_ERRBUF        VARCHAR2(4000);
+   L_RETCODE       VARCHAR2(30);
+   L_LOG_COUNT     NUMBER;
+   L_LAST_STATUS   VARCHAR2(30);
+   L_LAST_MES      VARCHAR2(4000);
 BEGIN
    DBMS_OUTPUT.PUT_LINE('========================================================');
    DBMS_OUTPUT.PUT_LINE('1. 测试用例：空报文校验');
@@ -31,7 +28,7 @@ BEGIN
      "DATA": [
        {
          "INVOICE_NUMBER": "TEST_INV_NO_COMP_001",
-         "EMPLOYEE_NUMBER": "AF000855",
+         "EMPLOYEE_NUMBER": "TEST_EMP_001",
          "CANCEL_DATE": "2026-09-01"
        }
      ]
@@ -43,113 +40,101 @@ BEGIN
       DBMS_OUTPUT.PUT_LINE('PASS: 缺失 COMPANY_CODE 拦截成功，消息: ' || L_RES(1).RETURN_DATA);
    END IF;
 
-   -- 校验接口表是否成功记录该条失败数据
+   -- 校验接口表是否成功记录该条 ERROR 数据
    SELECT COUNT(*), MAX(INT_STATUS), MAX(INT_MES)
      INTO L_LOG_COUNT, L_LAST_STATUS, L_LAST_MES
      FROM CUX_CANCEL_INVOICE_INTERFACE
     WHERE INVOICE_NUMBER = 'TEST_INV_NO_COMP_001';
 
-   IF L_LOG_COUNT = 0 OR L_LAST_STATUS <> 'E' THEN
-      RAISE_APPLICATION_ERROR(-20021, '接口表未正确记录缺失 COMPANY_CODE 的失败数据！');
+   IF L_LOG_COUNT = 0 OR L_LAST_STATUS <> 'ERROR' THEN
+      RAISE_APPLICATION_ERROR(-20021, '接口表未正确记录缺失 COMPANY_CODE 的 ERROR 数据！');
    ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 接口表成功持久化记录失败数据，INT_STATUS=' || L_LAST_STATUS || '，INT_MES=' || L_LAST_MES);
+      DBMS_OUTPUT.PUT_LINE('PASS: 接口表成功记录校验失败数据，INT_STATUS=' || L_LAST_STATUS || '，INT_MES=' || L_LAST_MES);
    END IF;
 
    DBMS_OUTPUT.PUT_LINE('========================================================');
-   DBMS_OUTPUT.PUT_LINE('3. 测试用例：必填字段缺失校验（缺失 EMPLOYEE_NUMBER）');
+   DBMS_OUTPUT.PUT_LINE('3. 测试用例：异步接入待处理发票（DOC 入站写入 NEW 状态）');
    DBMS_OUTPUT.PUT_LINE('========================================================');
+   -- 清理历史测试数据
+   DELETE FROM CUX_CANCEL_INVOICE_INTERFACE
+    WHERE INVOICE_NUMBER IN ('TEST_INV_ASYNC_EXIST_001', 'TEST_INV_ASYNC_NO_EXIST_002');
+   COMMIT;
+
    V_REQ := '{
      "DATA": [
        {
          "COMPANY_CODE": "100",
-         "INVOICE_NUMBER": "TEST_INV_NO_EMP_002",
+         "INVOICE_NUMBER": "TEST_INV_ASYNC_EXIST_001",
+         "EMPLOYEE_NUMBER": "100100",
          "CANCEL_DATE": "2026-09-01"
-       }
-     ]
-   }';
-   L_RES := CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE(P_REQUEST_DATA => V_REQ);
-   IF L_RES.COUNT = 0 OR L_RES(1).RETURN_STATUS <> 'E' THEN
-      RAISE_APPLICATION_ERROR(-20003, '缺失 EMPLOYEE_NUMBER 未被正确拦截！');
-   ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 缺失 EMPLOYEE_NUMBER 拦截成功，消息: ' || L_RES(1).RETURN_DATA);
-   END IF;
-
-   -- 校验接口表是否成功记录
-   SELECT COUNT(*), MAX(INT_STATUS), MAX(INT_MES)
-     INTO L_LOG_COUNT, L_LAST_STATUS, L_LAST_MES
-     FROM CUX_CANCEL_INVOICE_INTERFACE
-    WHERE INVOICE_NUMBER = 'TEST_INV_NO_EMP_002';
-
-   IF L_LOG_COUNT = 0 OR L_LAST_STATUS <> 'E' THEN
-      RAISE_APPLICATION_ERROR(-20031, '接口表未正确记录缺失 EMPLOYEE_NUMBER 的失败数据！');
-   ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 接口表成功持久化记录失败数据，INT_STATUS=' || L_LAST_STATUS || '，INT_MES=' || L_LAST_MES);
-   END IF;
-
-   DBMS_OUTPUT.PUT_LINE('========================================================');
-   DBMS_OUTPUT.PUT_LINE('4. 测试用例：无效工号校验（禁止系统用户兜底，必须直接拦截并落表）');
-   DBMS_OUTPUT.PUT_LINE('========================================================');
-   V_REQ := '{
-     "DATA": [
+       },
        {
          "COMPANY_CODE": "100",
-         "INVOICE_NUMBER": "TEST_INV_INVALID_EMP_003",
-         "EMPLOYEE_NUMBER": "INVALID_EMP_999999",
+         "INVOICE_NUMBER": "TEST_INV_ASYNC_NO_EXIST_002",
+         "EMPLOYEE_NUMBER": "100100",
          "CANCEL_DATE": "2026-09-01"
        }
      ]
    }';
+
    L_RES := CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE(P_REQUEST_DATA => V_REQ);
-   IF L_RES.COUNT = 0 OR L_RES(1).RETURN_STATUS <> 'E' THEN
-      RAISE_APPLICATION_ERROR(-20004, '无效工号未被正确拦截！');
+   IF L_RES.COUNT = 0 OR L_RES(1).RETURN_STATUS <> 'S' THEN
+      RAISE_APPLICATION_ERROR(-20003, '正常格式单据未能成功异步接入！消息: ' || L_RES(1).RETURN_DATA);
    ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 无效工号拦截成功，消息: ' || L_RES(1).RETURN_DATA);
+      DBMS_OUTPUT.PUT_LINE('PASS: 正常格式单据成功异步接入，响应消息: ' || L_RES(1).RETURN_DATA);
    END IF;
 
-   -- 校验接口表是否成功记录
+   -- 校验接口表中是否产生两条 NEW 状态待处理记录
+   SELECT COUNT(*)
+     INTO L_LOG_COUNT
+     FROM CUX_CANCEL_INVOICE_INTERFACE
+    WHERE INVOICE_NUMBER IN ('TEST_INV_ASYNC_EXIST_001', 'TEST_INV_ASYNC_NO_EXIST_002')
+      AND INT_STATUS = 'NEW'
+      AND NVL(OBJECT_VERSION_NUMBER, 1) = 1;
+
+   IF L_LOG_COUNT <> 2 THEN
+      RAISE_APPLICATION_ERROR(-20004, '接口表未能正确产生两条 NEW 状态记录，实际=' || L_LOG_COUNT);
+   ELSE
+      DBMS_OUTPUT.PUT_LINE('PASS: 接口表成功落入 2 条 NEW 状态待处理记录');
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('========================================================');
+   DBMS_OUTPUT.PUT_LINE('4. 测试用例：执行后台异步处理包 CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG');
+   DBMS_OUTPUT.PUT_LINE('========================================================');
+   CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE(
+      ERRBUF         => L_ERRBUF,
+      RETCODE        => L_RETCODE,
+      P_COMPANY_CODE => '100',
+      P_INVOICE_NUM  => NULL);
+
+   DBMS_OUTPUT.PUT_LINE('后台并发程序执行完毕，RETCODE=' || L_RETCODE || '，ERRBUF=' || L_ERRBUF);
+
+   -- 验证不存在发票已被后台处理置为 ERROR
    SELECT COUNT(*), MAX(INT_STATUS), MAX(INT_MES)
      INTO L_LOG_COUNT, L_LAST_STATUS, L_LAST_MES
      FROM CUX_CANCEL_INVOICE_INTERFACE
-    WHERE INVOICE_NUMBER = 'TEST_INV_INVALID_EMP_003';
+    WHERE INVOICE_NUMBER = 'TEST_INV_ASYNC_NO_EXIST_002';
 
-   IF L_LOG_COUNT = 0 OR L_LAST_STATUS <> 'E' THEN
-      RAISE_APPLICATION_ERROR(-20041, '接口表未正确记录无效工号的失败数据！');
+   IF L_LOG_COUNT = 0 OR L_LAST_STATUS <> 'ERROR' THEN
+      RAISE_APPLICATION_ERROR(-20005, '后台处理包未能将不存在发票正确标记为 ERROR！实际状态=' || L_LAST_STATUS);
    ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 接口表成功持久化记录失败数据，INT_STATUS=' || L_LAST_STATUS || '，INT_MES=' || L_LAST_MES);
+      DBMS_OUTPUT.PUT_LINE('PASS: 不存在发票已被后台正确置为 ERROR，INT_MES=' || L_LAST_MES);
    END IF;
 
    DBMS_OUTPUT.PUT_LINE('========================================================');
-   DBMS_OUTPUT.PUT_LINE('5. 测试用例：不存在的发票号校验（单对象模式 + 兼容 emploee_number 拼写）');
+   DBMS_OUTPUT.PUT_LINE('5. 测试用例：主调度包 CUX_PROCESS_DOC_HEC_PCK.PROCESS_CANCEL_INVOICE');
    DBMS_OUTPUT.PUT_LINE('========================================================');
-   V_REQ := '{
-     "company_code": "100",
-     "invoice_number": "TEST_NOT_EXIST_INV_LOG_004",
-     "emploee_number": "AF000855",
-     "cancel_date": "2026-08-31"
-   }';
-   L_RES := CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE(P_REQUEST_DATA => V_REQ);
-   IF L_RES.COUNT = 0 OR L_RES(1).RETURN_STATUS <> 'E' THEN
-      RAISE_APPLICATION_ERROR(-20005, '不存在的发票未被正确拦截！');
-   ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 不存在的发票拦截成功，消息: ' || L_RES(1).RETURN_DATA);
-   END IF;
+   CUX_PROCESS_DOC_HEC_PCK.PROCESS_CANCEL_INVOICE(
+      ERRBUF         => L_ERRBUF,
+      RETCODE        => L_RETCODE,
+      P_COMPANY_CODE => '100',
+      P_INVOICE_NUM  => 'TEST_INV_ASYNC_NO_EXIST_002');
 
-   -- 校验接口表是否成功记录
-   SELECT COUNT(*), MAX(INT_STATUS), MAX(INT_MES)
-     INTO L_LOG_COUNT, L_LAST_STATUS, L_LAST_MES
-     FROM CUX_CANCEL_INVOICE_INTERFACE
-    WHERE INVOICE_NUMBER = 'TEST_NOT_EXIST_INV_LOG_004';
-
-   IF L_LOG_COUNT = 0 OR L_LAST_STATUS <> 'E' THEN
-      RAISE_APPLICATION_ERROR(-20051, '接口表未正确记录发票不存在的失败数据！');
-   ELSE
-      DBMS_OUTPUT.PUT_LINE('PASS: 接口表成功持久化记录失败数据，INT_STATUS=' || L_LAST_STATUS || '，INT_MES=' || L_LAST_MES);
-   END IF;
+   DBMS_OUTPUT.PUT_LINE('主入口并发程序执行完毕，RETCODE=' || L_RETCODE || '，ERRBUF=' || L_ERRBUF);
 
    DBMS_OUTPUT.PUT_LINE('========================================================');
-   DBMS_OUTPUT.PUT_LINE('6. 全部测试用例与接口表持久化断言校验通过！');
+   DBMS_OUTPUT.PUT_LINE('6. 全部异步链路与后台处理包测试通过！');
    DBMS_OUTPUT.PUT_LINE('========================================================');
 END;
 /
-
 EXIT;

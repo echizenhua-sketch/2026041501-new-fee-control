@@ -581,29 +581,36 @@ END;
 /
 
 /*===============================================================
-  10. RECEIVE_CANCEL_INVOICE 返回结果说明
+  10. RECEIVE_CANCEL_INVOICE 返回结果说明与后台并发处理
 ===============================================================*/
 /*
-成功时：
-RETURN_STATUS = S
-RETURN_DATA   返回批量处理汇总消息，例如：
-              接收完成，成功=2，失败=0；明细：第1行:发票【HEC-RINV-DEMO-202604300001】取消成功;第2行:发票【HEC-RINV-DEMO-202604300002】取消成功;
+异步架构设计说明：
+1. 接口模式（DOC 层）：
+   - CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE 负责接收请求并完成基础字段校验（公司编码、发票号、工号、取消日期非空及组织存在性）；
+   - 校验通过的数据写入 CUX_CANCEL_INVOICE_INTERFACE 接口表（初始状态 INT_STATUS = 'NEW'）；
+   - 基础校验未通过的数据直接以 INT_STATUS = 'ERROR' 记入接口表；
+   - 接口毫秒级快速返回接收结果，告知费控数据已排队接收，避免前台超时。
 
-失败/部分失败时：
-RETURN_STATUS = E
-RETURN_DATA   返回详细错误明细，例如：
-              - 缺失参数：第1行:公司编码【COMPANY_CODE】不能为空;
-              - 组织失效：第1行:公司编码【999】不存在或已失效;
-              - 工号无效：第1行:员工工号【AF999999】无法匹配当前有效 EBS 用户：费控用户编码未匹配当前有效人员;
-              - 会计期间未开：第1行:取消日期【2026-09-01】所属会计期间在 AP 账套中未打开或已关闭，无法执行取消;
-              - 发票已付款：第1行:发票【INV001】已付款，禁止直接取消，请先在系统作废付款;
-              - 预付款核销未撤销：第1行:发票【INV001】存在预付款核销，请先在费控取消预付款核销;
-              - 发票不存在：第1行:发票【INV001】在公司【100】下不存在;
+2. 后台并发处理（PROCESS 层）：
+   - 后台并发程序或定时作业调用：
+     CUX_PROCESS_DOC_HEC_PCK.PROCESS_CANCEL_INVOICE (或 CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE)；
+   - 自动锁定 NEW/ERROR 状态数据（OBJECT_VERSION_NUMBER=2, 记录 REQUEST_ID），逐行进行严格业务校验（工号解析、期间开放、付款状态、预付款核销行）；
+   - 调用 Oracle EBS 标准 API AP_CANCEL_PKG.AP_CANCEL_SINGLE_INVOICE 执行真正发票取消；
+   - 处理成功后：接口表回写 INT_STATUS = 'COMPLETE'，并同步更新中间表 CUX_REIMB_INVOICE_H / CUX_CHECKS_REQUEST_H 为 CANCELLED；
+   - 处理失败后：接口表回写 INT_STATUS = 'ERROR'，INT_MES 记录具体业务失败原因。
 
-业务逻辑与规则说明：
-1. 事务控制：采用 PRAGMA AUTONOMOUS_TRANSACTION 自治事务，行级独立 SAVEPOINT，单张发票失败回滚单张，不影响其他正常发票。
-2. 权限与职责：根据 COMPANY_CODE 自动映射 ORG_ID，并动态初始化 OU 对应的 AP 应付超级用户职责与多组织策略环境（MOAC）。
-3. 严格审计与用户拦截：取消人严格按照传入的 EMPLOYEE_NUMBER 匹配有效 EBS 用户，若未匹配到有效人员禁止使用默认系统用户兜底，直接返回报错。
-4. 幂等性：对于已处于取消状态（CANCELLED）的发票再次调用，将直接返回成功提示，避免重复调用报错。
-5. 状态双向同步：调用 Oracle EBS 标准 API AP_CANCEL_PKG.AP_CANCEL_SINGLE_INVOICE 取消成功后，自动将中间表 CUX_REIMB_INVOICE_H / CUX_CHECKS_REQUEST_H 对应单据状态更新为 CANCELLED，生成发票的所有游标均已隔离该状态，杜绝重新生成发票。
+3. 并发程序手工执行示例：
+   DECLARE
+      L_ERRBUF  VARCHAR2(4000);
+      L_RETCODE VARCHAR2(30);
+   BEGIN
+      CUX_PROCESS_DOC_HEC_PCK.PROCESS_CANCEL_INVOICE(
+         ERRBUF         => L_ERRBUF,
+         RETCODE        => L_RETCODE,
+         P_COMPANY_CODE => '100',          -- 公司编码，可传 NULL 处理全部公司
+         P_INVOICE_NUM  => NULL            -- 发票号码，可传 NULL 处理批次全部发票
+      );
+      DBMS_OUTPUT.PUT_LINE('RETCODE=' || L_RETCODE || '，ERRBUF=' || L_ERRBUF);
+   END;
+   /
 */

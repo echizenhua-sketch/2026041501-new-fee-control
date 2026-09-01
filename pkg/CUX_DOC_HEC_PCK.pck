@@ -7169,59 +7169,31 @@ END CUX_DOC_HEC_PCK;
    END LOG_CANCEL_INVOICE_INTERFACE;
 
    /*===============================================================
-     Program Name:   VALIDATE_AND_CANCEL_SINGLE_INVOICE
+     Program Name:   VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW
      Author      :   liguanghua
      Created     :   2026-09-01
-     Purpose     :   校验并执行单张发票实时取消
+     Purpose     :   校验并保存单张发票取消请求到接口表（异步模式）
      Parameters  :
                   in     P_REC             -- 单张发票请求信息
                   out    X_RETURN_STATUS   -- 返回状态
                   out    X_RETURN_MESG     -- 返回消息
      Return      :   无
      Description :
-                  校验公司编码、工号、发票状态、付款状态、预付款核销及会计期间，
-                  初始化 EBS AP 职责上下文，行级锁定发票并调用标准
-                  AP_CANCEL_PKG.AP_CANCEL_SINGLE_INVOICE 取消发票，并
-                  持久化记录结果到接口表。
+                  校验公司编码、工号、发票号与取消日期基础字段，
+                  解析业务实体 ORG_ID；校验通过将状态置为 NEW 存入接口表，
+                  校验失败则将状态置为 ERROR 存入接口表，供后台并发程序异步处理。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-09-01   liguanghua        Creation
-     V1.1      2026-09-01   liguanghua        增加 CUX_CANCEL_INVOICE_INTERFACE 接口表持久化记录
+     V2.0      2026-09-01   liguanghua        从实时取消改为异步接收存表
    ===============================================================*/
-   PROCEDURE VALIDATE_AND_CANCEL_SINGLE_INVOICE(P_REC           IN T_CANCEL_INVOICE_REC,
-                                                X_RETURN_STATUS OUT VARCHAR2,
-                                                X_RETURN_MESG   OUT VARCHAR2) IS
-      L_API_NAME                   VARCHAR2(50) := 'VALIDATE_AND_CANCEL_SINGLE_INVOICE';
+   PROCEDURE VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW(P_REC           IN T_CANCEL_INVOICE_REC,
+                                                  X_RETURN_STATUS OUT VARCHAR2,
+                                                  X_RETURN_MESG   OUT VARCHAR2) IS
+      L_API_NAME                   VARCHAR2(50) := 'VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW';
       L_ORG_COUNT                  PLS_INTEGER := 0;
       L_ORG_ID                     HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
-      L_USER_ID                    NUMBER;
-      L_USER_ERR_MSG               VARCHAR2(4000);
-      L_INIT_STATUS                VARCHAR2(30);
-      L_INIT_MSG                   VARCHAR2(4000);
-      L_INVOICE_ID                 AP_INVOICES_ALL.INVOICE_ID%TYPE;
-      L_INVOICE_NUM                AP_INVOICES_ALL.INVOICE_NUM%TYPE;
-      L_SOB_ID                     AP_INVOICES_ALL.SET_OF_BOOKS_ID%TYPE;
-      L_CANCELLED_DATE             AP_INVOICES_ALL.CANCELLED_DATE%TYPE;
-      L_AMOUNT_PAID                NUMBER;
-      L_PAY_STATUS_FLAG            AP_INVOICES_ALL.PAYMENT_STATUS_FLAG%TYPE;
-      L_PREPAY_APPLY_COUNT         PLS_INTEGER := 0;
-      L_PAID_COUNT                 PLS_INTEGER := 0;
-      L_PERIOD_OPEN_COUNT          PLS_INTEGER := 0;
-      L_LOCKED_ID                  NUMBER;
-      -- 标准 API 返回变量
-      L_CANCEL_RESULT              BOOLEAN;
-      L_MESSAGE_NAME               VARCHAR2(240);
-      L_INVOICE_AMOUNT             NUMBER;
-      L_BASE_AMOUNT                NUMBER;
-      L_TEMP_CANCELLED_AMOUNT      NUMBER;
-      L_CANCELLED_BY               NUMBER;
-      L_CANCELLED_AMOUNT           NUMBER;
-      L_LAST_UPDATE_DATE           DATE;
-      L_ORIGINAL_PREPAYMENT_AMOUNT NUMBER;
-      L_PAY_CURR_INVOICE_AMOUNT    NUMBER;
-      L_TOKEN                      VARCHAR2(240);
-      L_ERR_DETAIL                 VARCHAR2(4000);
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MESG   := NULL;
@@ -7230,7 +7202,7 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.COMPANY_CODE IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '公司编码【COMPANY_CODE】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
+         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7238,7 +7210,7 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.INVOICE_NUMBER IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '发票号【INVOICE_NUMBER】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
+         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7246,7 +7218,7 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.CANCEL_DATE IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '取消日期【CANCEL_DATE】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
+         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7254,7 +7226,7 @@ END CUX_DOC_HEC_PCK;
       IF P_REC.EMPLOYEE_NUMBER IS NULL THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '员工工号【EMPLOYEE_NUMBER】不能为空;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
+         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
@@ -7272,232 +7244,34 @@ END CUX_DOC_HEC_PCK;
       IF L_ORG_COUNT = 0 THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '公司编码【' || P_REC.COMPANY_CODE || '】不存在或已失效;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
+         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       ELSIF L_ORG_COUNT > 1 THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
          X_RETURN_MESG   := '公司编码【' || P_REC.COMPANY_CODE || '】匹配到多个有效业务实体(OU);';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
+         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'ERROR', X_RETURN_MESG);
          RETURN;
       END IF;
 
-      -- 3.1 解析员工工号对应当前有效 EBS USER_ID
-      L_USER_ID := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_USER_ID(
-                      P_USER_CODE => P_REC.EMPLOYEE_NUMBER,
-                      X_ERROR_MSG => L_USER_ERR_MSG);
+      -- 3.1 基础校验通过：以 NEW 初始状态写入接口表，等待后台并发程序异步处理
+      X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
+      X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】已成功接入，待后台异步取消处理;';
+      LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'NEW', X_RETURN_MESG);
 
-      -- 3.2 未匹配到有效用户时直接报错拦截，禁止使用系统用户兜底
-      IF L_USER_ID IS NULL THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '员工工号【' || P_REC.EMPLOYEE_NUMBER || '】无法匹配当前有效 EBS 用户：' ||
-                            NVL(L_USER_ERR_MSG, '未找到对应人员或当前有效 FND_USER') || ';';
-         LOG_MSG(X_RETURN_MESG, L_API_NAME);
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 3.3 预置当前用户上下文并初始化 AP 职责
-      FND_GLOBAL.APPS_INITIALIZE(USER_ID      => L_USER_ID,
-                                 RESP_ID      => -1,
-                                 RESP_APPL_ID => 200);
-
-      CUX_PROCESS_DOC_HEC_UTIL_PKG.INIT_AP_RESP_CONTEXT(
-         P_ORG_ID        => L_ORG_ID,
-         X_RETURN_STATUS => L_INIT_STATUS,
-         X_MSG_DATA      => L_INIT_MSG);
-
-      -- 3.4 检查 AP 职责初始化结果
-      IF L_INIT_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '初始化 AP 职责上下文失败：' || L_INIT_MSG || ';';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 3.5 显式设置 SQLAP 单 OU 策略上下文
-      MO_GLOBAL.INIT('SQLAP');
-      MO_GLOBAL.SET_POLICY_CONTEXT('S', L_ORG_ID);
-
-      -- 4.1 查询 AP 发票头信息
-      BEGIN
-         SELECT AI.INVOICE_ID,
-                AI.INVOICE_NUM,
-                AI.SET_OF_BOOKS_ID,
-                AI.CANCELLED_DATE,
-                NVL(AI.AMOUNT_PAID, 0),
-                AI.PAYMENT_STATUS_FLAG
-           INTO L_INVOICE_ID,
-                L_INVOICE_NUM,
-                L_SOB_ID,
-                L_CANCELLED_DATE,
-                L_AMOUNT_PAID,
-                L_PAY_STATUS_FLAG
-           FROM AP_INVOICES_ALL AI
-          WHERE AI.ORG_ID = L_ORG_ID
-            AND AI.INVOICE_NUM = P_REC.INVOICE_NUMBER;
-      EXCEPTION
-         WHEN NO_DATA_FOUND THEN
-            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下不存在;';
-            LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-            RETURN;
-         WHEN TOO_MANY_ROWS THEN
-            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下匹配到多张发票;';
-            LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-            RETURN;
-      END;
-
-      -- 5.1 幂等校验：检查发票是否已被取消
-      IF L_CANCELLED_DATE IS NOT NULL THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】已处于取消状态，无需重复取消;';
-         LOG_MSG(X_RETURN_MESG, L_API_NAME);
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'S', X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 5.2 状态校验：检查发票付款状态
-      IF L_AMOUNT_PAID <> 0 OR L_PAY_STATUS_FLAG IN ('Y', 'P') THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】已付款(已付金额=' || L_AMOUNT_PAID || ')，禁止直接取消，请先作废付款;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 5.3 深度付款校验：检查 AP_INVOICE_PAYMENTS_ALL 表中是否存在付款记录
-      SELECT COUNT(*)
-        INTO L_PAID_COUNT
-        FROM AP_INVOICE_PAYMENTS_ALL AIP
-       WHERE AIP.INVOICE_ID = L_INVOICE_ID
-         AND NVL(AIP.REVERSAL_FLAG, 'N') <> 'Y';
-
-      IF L_PAID_COUNT > 0 THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在未冲销的付款记录，禁止直接取消;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 5.4 状态校验：检查发票是否存在未解除的预付款核销行
-      SELECT COUNT(*)
-        INTO L_PREPAY_APPLY_COUNT
-        FROM AP_INVOICE_LINES_ALL AIL
-       WHERE AIL.INVOICE_ID = L_INVOICE_ID
-         AND AIL.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
-         AND NVL(AIL.AMOUNT, 0) <> 0
-         AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y';
-
-      IF L_PREPAY_APPLY_COUNT > 0 THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在预付款核销记录，禁止直接取消，请先在费控取消预付款核销;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 5.5 会计期间状态校验：检查取消日期所属期间是否处于 OPEN 状态
-      SELECT COUNT(*)
-        INTO L_PERIOD_OPEN_COUNT
-        FROM GL_PERIOD_STATUSES GPS
-       WHERE GPS.APPLICATION_ID = 200
-         AND GPS.SET_OF_BOOKS_ID = L_SOB_ID
-         AND GPS.CLOSING_STATUS IN ('O', 'F')
-         AND TRUNC(P_REC.CANCEL_DATE) BETWEEN GPS.START_DATE AND GPS.END_DATE
-         AND GPS.ADJUSTMENT_PERIOD_FLAG = 'N';
-
-      IF L_PERIOD_OPEN_COUNT = 0 THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '取消日期【' || TO_CHAR(P_REC.CANCEL_DATE, 'YYYY-MM-DD') || '】所属会计期间在 AP 账套中未打开或已关闭，无法执行取消;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-         RETURN;
-      END IF;
-
-      -- 5.6 获取发票排他行锁，防止并发冲突
-      BEGIN
-         SELECT AI.INVOICE_ID
-           INTO L_LOCKED_ID
-           FROM AP_INVOICES_ALL AI
-          WHERE AI.INVOICE_ID = L_INVOICE_ID
-            FOR UPDATE NOWAIT;
-      EXCEPTION
-         WHEN OTHERS THEN
-            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】正被其他会话处理中，无法获取行锁，请稍后重试;';
-            LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-            RETURN;
-      END;
-
-      -- 6.1 记录调用标准取消 API 前的日志
-      LOG_MSG('开始调用 AP_CANCEL_PKG.AP_CANCEL_SINGLE_INVOICE 取消发票，INVOICE_ID=' ||
-              L_INVOICE_ID || '，INVOICE_NUM=' || L_INVOICE_NUM || '，CANCEL_DATE=' ||
-              TO_CHAR(P_REC.CANCEL_DATE, 'YYYY-MM-DD') || '，USER_ID=' || L_USER_ID,
-              L_API_NAME);
-
-      -- 6.2 调用 Oracle EBS 标准发票取消 API
-      L_CANCEL_RESULT := AP_CANCEL_PKG.AP_CANCEL_SINGLE_INVOICE(
-                            P_INVOICE_ID                 => L_INVOICE_ID,
-                            P_LAST_UPDATED_BY            => L_USER_ID,
-                            P_LAST_UPDATE_LOGIN          => NVL(FND_GLOBAL.LOGIN_ID, -1),
-                            P_ACCOUNTING_DATE            => P_REC.CANCEL_DATE,
-                            P_MESSAGE_NAME               => L_MESSAGE_NAME,
-                            P_INVOICE_AMOUNT             => L_INVOICE_AMOUNT,
-                            P_BASE_AMOUNT                => L_BASE_AMOUNT,
-                            P_TEMP_CANCELLED_AMOUNT      => L_TEMP_CANCELLED_AMOUNT,
-                            P_CANCELLED_BY               => L_CANCELLED_BY,
-                            P_CANCELLED_AMOUNT           => L_CANCELLED_AMOUNT,
-                            P_CANCELLED_DATE             => L_CANCELLED_DATE,
-                            P_LAST_UPDATE_DATE           => L_LAST_UPDATE_DATE,
-                            P_ORIGINAL_PREPAYMENT_AMOUNT => L_ORIGINAL_PREPAYMENT_AMOUNT,
-                            P_PAY_CURR_INVOICE_AMOUNT    => L_PAY_CURR_INVOICE_AMOUNT,
-                            P_TOKEN                      => L_TOKEN,
-                            P_CALLING_SEQUENCE           => G_PKG_NAME || '.' || L_API_NAME);
-
-      -- 6.3 检查标准取消 API 返回结果
-      IF L_CANCEL_RESULT THEN
-         -- 7.1 取消成功：同步更新应付发票头中间表状态为 CANCELLED，防止后续并发重跑重新生成发票
-         UPDATE EMSTOERP.CUX_REIMB_INVOICE_H CRH
-            SET CRH.INT_STATUS       = 'CANCELLED',
-                CRH.INT_MES          = '发票已实时取消',
-                CRH.LAST_UPDATE_DATE = SYSDATE
-          WHERE CRH.ORG_ID = TO_CHAR(P_REC.COMPANY_CODE)
-            AND (CRH.INVOICE_NUM = L_INVOICE_NUM OR CRH.EMS_INVOICE_NUM = L_INVOICE_NUM);
-
-         -- 7.2 取消成功：同步更新预付款发票头中间表状态为 CANCELLED，防止后续并发重跑重新生成发票
-         UPDATE EMSTOERP.CUX_CHECKS_REQUEST_H CCH
-            SET CCH.INT_STATUS       = 'CANCELLED',
-                CCH.INT_MES          = '发票已实时取消',
-                CCH.LAST_UPDATE_DATE = SYSDATE
-          WHERE CCH.ORG_ID = TO_CHAR(P_REC.COMPANY_CODE)
-            AND (CCH.INVOICE_NUM = L_INVOICE_NUM
-                 OR CCH.EMS_CHECK_NUM = L_INVOICE_NUM
-                 OR CCH.CHECK_REQUEST_NUMBER = L_INVOICE_NUM);
-
-         -- 7.3 记录取消成功日志与返回消息
-         LOG_MSG('发票取消成功：INVOICE_ID=' || L_INVOICE_ID || '，INVOICE_NUM=' || L_INVOICE_NUM, L_API_NAME);
-         X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】取消成功;';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'S', X_RETURN_MESG);
-      ELSE
-         -- 8.1 取消失败：解析标准错误消息
-         IF L_MESSAGE_NAME IS NOT NULL THEN
-            L_ERR_DETAIL := FND_MESSAGE.GET_STRING('SQLAP', L_MESSAGE_NAME);
-            IF L_ERR_DETAIL IS NULL THEN
-               L_ERR_DETAIL := L_MESSAGE_NAME;
-            END IF;
-         ELSE
-            L_ERR_DETAIL := '未知原因取消失败';
-         END IF;
-
-         -- 8.2 记录取消失败日志与返回消息
-         LOG_MSG('发票取消失败：INVOICE_ID=' || L_INVOICE_ID || '，MESSAGE_NAME=' || L_MESSAGE_NAME || '，DETAIL=' || L_ERR_DETAIL, L_API_NAME);
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】调用标准取消失败：' || L_ERR_DETAIL || ';';
-         LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, L_INVOICE_ID, L_USER_ID, 'E', X_RETURN_MESG);
-      END IF;
    EXCEPTION
       WHEN OTHERS THEN
          X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】处理异常：' || SQLERRM || ';';
+         X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】接收异常：' || SQLERRM || ';';
+         LOG_MSG('发票接收异常：INVOICE_NUM=' || P_REC.INVOICE_NUMBER || '，SQLERRM=' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
+
+         LOG_CANCEL_INVOICE_INTERFACE(
+            P_REC        => P_REC,
+            P_ORG_ID     => L_ORG_ID,
+            P_INVOICE_ID => NULL,
+            P_USER_ID    => NULL,
+            P_STATUS     => 'ERROR',
+            P_MESG       => X_RETURN_MESG);
+   END VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW;
          LOG_MSG('发票取消异常：INVOICE_NUM=' || P_REC.INVOICE_NUMBER || '，SQLERRM=' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
 
          LOG_CANCEL_INVOICE_INTERFACE(
@@ -7629,9 +7403,9 @@ END CUX_DOC_HEC_PCK;
                   P_MESG       => L_ROW_MESG);
          END;
 
-         -- 2.4 若解析成功，调用单张发票取消与校验
+         -- 2.4 若解析成功，调用单张发票校验并写入接口表
          IF L_ROW_STATUS = FND_API.G_RET_STS_SUCCESS THEN
-            VALIDATE_AND_CANCEL_SINGLE_INVOICE(
+            VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW(
                P_REC           => L_CANCEL_REC,
                X_RETURN_STATUS => L_ROW_STATUS,
                X_RETURN_MESG   => L_ROW_MESG);
@@ -7658,7 +7432,7 @@ END CUX_DOC_HEC_PCK;
       END IF;
 
       -- 3.2 拼接最终返回消息
-      X_RETURN_MESG := '处理完成，成功=' || L_SUCCESS_COUNT || '，失败=' || L_FAIL_COUNT || '；明细：' || L_BATCH_MESG;
+      X_RETURN_MESG := '接收完成，成功接入=' || L_SUCCESS_COUNT || '，校验失败=' || L_FAIL_COUNT || '；明细：' || L_BATCH_MESG;
       LOG_MSG('批量取消发票完成，总数=' || L_RECORD_COUNT || '，成功=' || L_SUCCESS_COUNT || '，失败=' || L_FAIL_COUNT, L_API_NAME);
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
