@@ -1,0 +1,135 @@
+/*===============================================================
+  Table Name  : CUX_CANCEL_INVOICE_INTERFACE
+  Author      : liguanghua
+  Created     : 2026-09-01
+  Purpose     : 费控系统发票实时取消接口记录表
+  Description :
+                记录费控系统（HEC）调用 RECEIVE_CANCEL_INVOICE 接口实时
+                取消 EBS 应付发票/预付款发票的全部请求明细、解析参数与实时处理结果。
+                支持按公司、发票号、工号、状态和日期等维度查询审计。
+
+  Update History
+  Version    Date         Name             Description
+  --------  ----------   ---------------   --------------------
+  V1.0      2026-09-01   liguanghua        Creation
+===============================================================*/
+
+-- ==============================
+-- 1. 创建序列
+-- ==============================
+DECLARE
+   L_COUNT NUMBER;
+BEGIN
+   SELECT COUNT(1)
+     INTO L_COUNT
+     FROM ALL_SEQUENCES
+    WHERE SEQUENCE_OWNER = 'APPS'
+      AND SEQUENCE_NAME = 'CUX_CANCEL_INVOICE_INTERFACE_S';
+
+   IF L_COUNT = 0 THEN
+      EXECUTE IMMEDIATE 'CREATE SEQUENCE APPS.CUX_CANCEL_INVOICE_INTERFACE_S START WITH 1 INCREMENT BY 1 NOCACHE NOCYCLE';
+   END IF;
+END;
+/
+
+-- ==============================
+-- 2. 创建表
+-- ==============================
+CREATE TABLE APPS.CUX_CANCEL_INVOICE_INTERFACE
+(
+   INTERFACE_ID          NUMBER              NOT NULL, -- 接口记录主键序列号
+   COMPANY_CODE          VARCHAR2(60)        NOT NULL, -- 费控传入公司编码（对应 SHORT_CODE）
+   ORG_ID                NUMBER,                       -- EBS 业务实体 ID (OU)
+   INVOICE_NUMBER        VARCHAR2(100)       NOT NULL, -- 待取消的发票编号
+   INVOICE_ID            NUMBER,                       -- EBS AP 发票 ID
+   EMPLOYEE_NUMBER       VARCHAR2(60)        NOT NULL, -- 费控传入经办员工工号
+   ERP_USER_ID           NUMBER,                       -- 反查解析出的 EBS 用户 ID (FND_USER.USER_ID)
+   CANCEL_DATE           DATE                NOT NULL, -- 取消日期 / 会计日期
+   INT_STATUS            VARCHAR2(30)        NOT NULL, -- 处理状态：S(成功), E(失败)
+   INT_MES               VARCHAR2(4000),               -- 处理结果详情 / 失败原因明细
+   SOURCE                VARCHAR2(30)        DEFAULT 'HEC', -- 来源系统标识，默认 HEC
+   REQUEST_DATA          VARCHAR2(4000),               -- 原始单条请求报文字符串
+   CREATION_DATE         DATE                DEFAULT SYSDATE NOT NULL, -- 创建时间
+   CREATED_BY            NUMBER(15)          DEFAULT -1 NOT NULL,      -- 创建人
+   LAST_UPDATE_DATE      DATE                DEFAULT SYSDATE NOT NULL, -- 最后更新时间
+   LAST_UPDATED_BY       NUMBER(15)          DEFAULT -1 NOT NULL,      -- 最后更新人
+   LAST_UPDATE_LOGIN     NUMBER(15),                   -- 最后更新登录 ID
+   ATTRIBUTE_CATEGORY    VARCHAR2(30),                 -- 弹性域分类
+   ATTRIBUTE1            VARCHAR2(240),                -- 备用弹性域字段1
+   ATTRIBUTE2            VARCHAR2(240),                -- 备用弹性域字段2
+   ATTRIBUTE3            VARCHAR2(240),                -- 备用弹性域字段3
+   ATTRIBUTE4            VARCHAR2(240),                -- 备用弹性域字段4
+   ATTRIBUTE5            VARCHAR2(240),                -- 备用弹性域字段5
+   ATTRIBUTE6            VARCHAR2(240),                -- 备用弹性域字段6
+   ATTRIBUTE7            VARCHAR2(240),                -- 备用弹性域字段7
+   ATTRIBUTE8            VARCHAR2(240),                -- 备用弹性域字段8
+   ATTRIBUTE9            VARCHAR2(240),                -- 备用弹性域字段9
+   ATTRIBUTE10           VARCHAR2(240),                -- 备用弹性域字段10
+   ATTRIBUTE11           VARCHAR2(240),                -- 备用弹性域字段11
+   ATTRIBUTE12           VARCHAR2(240),                -- 备用弹性域字段12
+   ATTRIBUTE13           VARCHAR2(240),                -- 备用弹性域字段13
+   ATTRIBUTE14           VARCHAR2(240),                -- 备用弹性域字段14
+   ATTRIBUTE15           VARCHAR2(240)                 -- 备用弹性域字段15
+);
+/
+
+-- ==============================
+-- 3. 表注释
+-- ==============================
+COMMENT ON TABLE APPS.CUX_CANCEL_INVOICE_INTERFACE IS '费控系统发票实时取消接口记录表';
+
+-- ==============================
+-- 4. 列注释
+-- ==============================
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.INTERFACE_ID IS '接口记录主键序列号';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.COMPANY_CODE IS '费控传入公司编码（对应 SHORT_CODE）';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ORG_ID IS 'EBS 业务实体 ID (OU)';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.INVOICE_NUMBER IS '待取消的发票编号';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.INVOICE_ID IS 'EBS AP 发票 ID';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.EMPLOYEE_NUMBER IS '费控传入经办员工工号';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ERP_USER_ID IS '反查解析出的 EBS 用户 ID (FND_USER.USER_ID)';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.CANCEL_DATE IS '取消日期 / 会计日期';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.INT_STATUS IS '处理状态：S(成功), E(失败)';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.INT_MES IS '处理结果详情 / 失败原因明细';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.SOURCE IS '来源系统标识，默认 HEC';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.REQUEST_DATA IS '原始单条请求报文字符串';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.CREATION_DATE IS '创建时间';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.CREATED_BY IS '创建人';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.LAST_UPDATE_DATE IS '最后更新时间';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.LAST_UPDATED_BY IS '最后更新人';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.LAST_UPDATE_LOGIN IS '最后更新登录 ID';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE_CATEGORY IS '弹性域分类';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE1 IS '备用弹性域字段1';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE2 IS '备用弹性域字段2';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE3 IS '备用弹性域字段3';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE4 IS '备用弹性域字段4';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE5 IS '备用弹性域字段5';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE6 IS '备用弹性域字段6';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE7 IS '备用弹性域字段7';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE8 IS '备用弹性域字段8';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE9 IS '备用弹性域字段9';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE10 IS '备用弹性域字段10';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE11 IS '备用弹性域字段11';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE12 IS '备用弹性域字段12';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE13 IS '备用弹性域字段13';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE14 IS '备用弹性域字段14';
+COMMENT ON COLUMN APPS.CUX_CANCEL_INVOICE_INTERFACE.ATTRIBUTE15 IS '备用弹性域字段15';
+
+-- ==============================
+-- 5. 创建索引
+-- ==============================
+-- 唯一索引：INTERFACE_ID
+CREATE UNIQUE INDEX APPS.CUX_CANCEL_INVOICE_INTERFACE_U1
+   ON APPS.CUX_CANCEL_INVOICE_INTERFACE(INTERFACE_ID);
+
+-- 业务查询索引：ORG_ID + INVOICE_NUMBER
+CREATE INDEX APPS.CUX_CANCEL_INVOICE_INTERFACE_N1
+   ON APPS.CUX_CANCEL_INVOICE_INTERFACE(ORG_ID, INVOICE_NUMBER);
+
+-- 状态与取消日期索引：INT_STATUS + CANCEL_DATE
+CREATE INDEX APPS.CUX_CANCEL_INVOICE_INTERFACE_N2
+   ON APPS.CUX_CANCEL_INVOICE_INTERFACE(INT_STATUS, CANCEL_DATE);
+
+-- 员工工号索引：EMPLOYEE_NUMBER
+CREATE INDEX APPS.CUX_CANCEL_INVOICE_INTERFACE_N3
+   ON APPS.CUX_CANCEL_INVOICE_INTERFACE(EMPLOYEE_NUMBER);
