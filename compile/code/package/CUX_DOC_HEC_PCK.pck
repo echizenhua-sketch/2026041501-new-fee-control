@@ -7194,6 +7194,8 @@ END CUX_DOC_HEC_PCK;
       L_API_NAME                   VARCHAR2(50) := 'VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW';
       L_ORG_COUNT                  PLS_INTEGER := 0;
       L_ORG_ID                     HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_USER_ID                    NUMBER;
+      L_USER_ERR_MSG               VARCHAR2(4000);
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MESG   := NULL;
@@ -7247,10 +7249,22 @@ END CUX_DOC_HEC_PCK;
          RETURN;
       END IF;
 
-      -- 3.1 基础校验通过：以 NEW 初始状态写入接口表，等待后台并发程序异步处理
+      -- 3.1 员工工号有效性前置校验：解析对应当前有效 EBS USER_ID（未匹配直接拦截报错，禁止系统用户兜底，禁止落表）
+      L_USER_ID := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_USER_ID(
+                      P_USER_CODE => P_REC.EMPLOYEE_NUMBER,
+                      X_ERROR_MSG => L_USER_ERR_MSG);
+
+      IF L_USER_ID IS NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '员工工号【' || P_REC.EMPLOYEE_NUMBER || '】无法匹配当前有效 EBS 用户：' ||
+                            NVL(L_USER_ERR_MSG, '未找到对应人员或当前有效 FND_USER') || ';';
+         RETURN;
+      END IF;
+
+      -- 4.1 全部前置校验通过：以 NEW 初始状态写入接口表，并带入解析出的 ERP_USER_ID
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】已成功接入，待后台异步取消处理;';
-      LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, NULL, 'NEW', X_RETURN_MESG);
+      LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, L_USER_ID, 'NEW', X_RETURN_MESG);
 
    EXCEPTION
       WHEN OTHERS THEN
