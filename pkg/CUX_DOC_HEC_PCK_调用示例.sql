@@ -5,10 +5,11 @@ SET SERVEROUTPUT ON SIZE UNLIMITED;
 
   注意：
   1. RECEIVE_REIMB_INVOICE、RECEIVE_PREPAY_INVOICE、RECEIVE_PREPAY_NUM_APPLY、
-     RECEIVE_PAYMENT_SCHEDULES
-     成功时会写入中间表并 COMMIT。
-  2. 请只在联调/测试环境执行；生产执行前必须替换示例单号、来源 ID、组织、供应商等业务字段。
-  3. 示例字段按当前对外业务请求口径列出；系统内部主键和审计字段由程序自动生成，不作为请求参数。
+     RECEIVE_PAYMENT_SCHEDULES 成功时会写入中间表并 COMMIT。
+  2. RECEIVE_CANCEL_INVOICE 接口实时调用 EBS 标准 AP_CANCEL_PKG 取消发票，
+     并同步更新中间表状态为 CANCELLED。
+  3. 请只在联调/测试环境执行；生产执行前必须替换示例单号、来源 ID、组织、供应商等业务字段。
+  4. 示例字段按当前对外业务请求口径列出；系统内部主键和审计字段由程序自动生成，不作为请求参数。
 ===============================================================*/
 
 /*===============================================================
@@ -512,4 +513,97 @@ RETURN_DATA   返回字段缺失、日期格式错误、SOURCE_ID 重复等错�
 2. 系统内部主键 INTERFACE_ID 使用 EMSTOERP.CUX_PAYMENT_SCHEDULES_S.NEXTVAL 自动生成，不需要外部传入。
 3. 每条记录的 SOURCE_ID 必须全局唯一，重复传入会返回错误。
 4. CREATION_DATE、LAST_UPDATE_DATE 由程序自动写入，不作为请求参数。
+*/
+
+/*===============================================================
+  9. RECEIVE_CANCEL_INVOICE 发票取消接口使用例子
+===============================================================*/
+-- 示例 A：推荐使用 DATA 数组批量传递发票取消列表
+DECLARE
+   RESULT         CUX_REQUEST_RES_TBL;
+   P_REQUEST_DATA CLOB;
+BEGIN
+   P_REQUEST_DATA := TO_CLOB(q'~
+{
+  "DATA": [
+    {
+      "COMPANY_CODE": "100",                          -- 公司编码，对应 HR_OPERATING_UNITS.SHORT_CODE（必填）
+      "INVOICE_NUMBER": "HEC-RINV-DEMO-202604300001",  -- 发票编号（必填）
+      "EMPLOYEE_NUMBER": "AF000855",                  -- 员工工号，用于匹配有效 EBS 用户作为取消人（必填，禁止默认用户兜底）
+      "CANCEL_DATE": "2026-08-31"                     -- 取消日期/会计日期，格式 YYYY-MM-DD，所属期间必须在 AP 账套中处于 OPEN 状态（必填）
+    },
+    {
+      "COMPANY_CODE": "100",
+      "INVOICE_NUMBER": "HEC-RINV-DEMO-202604300002",
+      "EMPLOYEE_NUMBER": "AF000855",
+      "CANCEL_DATE": "2026-08-31"
+    }
+  ]
+}
+~');
+
+   RESULT := CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE(P_REQUEST_DATA => P_REQUEST_DATA);
+
+   IF RESULT IS NOT NULL AND RESULT.COUNT > 0 THEN
+      FOR I IN 1 .. RESULT.COUNT LOOP
+         DBMS_OUTPUT.PUT_LINE('RECEIVE_CANCEL_INVOICE(' || I || ').RETURN_STATUS=' || RESULT(I).RETURN_STATUS);
+         DBMS_OUTPUT.PUT_LINE('RECEIVE_CANCEL_INVOICE(' || I || ').RETURN_DATA=' || RESULT(I).RETURN_DATA);
+      END LOOP;
+   ELSE
+      DBMS_OUTPUT.PUT_LINE('RECEIVE_CANCEL_INVOICE 无返回结果');
+   END IF;
+END;
+/
+
+-- 示例 B：单对象格式调用示例（兼容格式，工号兼容 emploee_number 拼写）
+DECLARE
+   RESULT         CUX_REQUEST_RES_TBL;
+   P_REQUEST_DATA CLOB;
+BEGIN
+   P_REQUEST_DATA := TO_CLOB(q'~
+{
+  "company_code": "100",                              -- 公司编码（必填，大小写不敏感）
+  "invoice_number": "HEC-RINV-DEMO-202604300001",    -- 发票编号（必填，大小写不敏感）
+  "emploee_number": "AF000855",                      -- 员工工号（必填，兼容 employee_number 与 emploee_number）
+  "cancel_date": "2026-08-31"                         -- 取消日期（必填，格式 YYYY-MM-DD）
+}
+~');
+
+   RESULT := CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE(P_REQUEST_DATA => P_REQUEST_DATA);
+
+   IF RESULT IS NOT NULL AND RESULT.COUNT > 0 THEN
+      DBMS_OUTPUT.PUT_LINE('RECEIVE_CANCEL_INVOICE.RETURN_STATUS=' || RESULT(1).RETURN_STATUS);
+      DBMS_OUTPUT.PUT_LINE('RECEIVE_CANCEL_INVOICE.RETURN_DATA=' || RESULT(1).RETURN_DATA);
+   ELSE
+      DBMS_OUTPUT.PUT_LINE('RECEIVE_CANCEL_INVOICE 无返回结果');
+   END IF;
+END;
+/
+
+/*===============================================================
+  10. RECEIVE_CANCEL_INVOICE 返回结果说明
+===============================================================*/
+/*
+成功时：
+RETURN_STATUS = S
+RETURN_DATA   返回批量处理汇总消息，例如：
+              接收完成，成功=2，失败=0；明细：第1行:发票【HEC-RINV-DEMO-202604300001】取消成功;第2行:发票【HEC-RINV-DEMO-202604300002】取消成功;
+
+失败/部分失败时：
+RETURN_STATUS = E
+RETURN_DATA   返回详细错误明细，例如：
+              - 缺失参数：第1行:公司编码【COMPANY_CODE】不能为空;
+              - 组织失效：第1行:公司编码【999】不存在或已失效;
+              - 工号无效：第1行:员工工号【AF999999】无法匹配当前有效 EBS 用户：费控用户编码未匹配当前有效人员;
+              - 会计期间未开：第1行:取消日期【2026-09-01】所属会计期间在 AP 账套中未打开或已关闭，无法执行取消;
+              - 发票已付款：第1行:发票【INV001】已付款，禁止直接取消，请先在系统作废付款;
+              - 预付款核销未撤销：第1行:发票【INV001】存在预付款核销，请先在费控取消预付款核销;
+              - 发票不存在：第1行:发票【INV001】在公司【100】下不存在;
+
+业务逻辑与规则说明：
+1. 事务控制：采用 PRAGMA AUTONOMOUS_TRANSACTION 自治事务，行级独立 SAVEPOINT，单张发票失败回滚单张，不影响其他正常发票。
+2. 权限与职责：根据 COMPANY_CODE 自动映射 ORG_ID，并动态初始化 OU 对应的 AP 应付超级用户职责与多组织策略环境（MOAC）。
+3. 严格审计与用户拦截：取消人严格按照传入的 EMPLOYEE_NUMBER 匹配有效 EBS 用户，若未匹配到有效人员禁止使用默认系统用户兜底，直接返回报错。
+4. 幂等性：对于已处于取消状态（CANCELLED）的发票再次调用，将直接返回成功提示，避免重复调用报错。
+5. 状态双向同步：调用 Oracle EBS 标准 API AP_CANCEL_PKG.AP_CANCEL_SINGLE_INVOICE 取消成功后，自动将中间表 CUX_REIMB_INVOICE_H / CUX_CHECKS_REQUEST_H 对应单据状态更新为 CANCELLED，生成发票的所有游标均已隔离该状态，杜绝重新生成发票。
 */
