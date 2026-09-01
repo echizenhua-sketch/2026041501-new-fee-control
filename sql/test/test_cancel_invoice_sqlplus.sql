@@ -111,19 +111,19 @@ BEGIN
     WHERE INVOICE_NUMBER IN ('TEST_INV_ASYNC_EXIST_001', 'TEST_INV_ASYNC_NO_EXIST_002');
    COMMIT;
 
-   -- 传入真实有效工号 1775 (AM_HUANGSHAOHUA)
+   -- 传入真实有效费控工号 AF000965 (对应 AM_HUANGSHAOHUA, USER_ID=1300)
    V_REQ := '{
      "DATA": [
        {
          "COMPANY_CODE": "100",
          "INVOICE_NUMBER": "TEST_INV_ASYNC_EXIST_001",
-         "EMPLOYEE_NUMBER": "1775",
+         "EMPLOYEE_NUMBER": "AF000965",
          "CANCEL_DATE": "2026-09-01"
        },
        {
          "COMPANY_CODE": "100",
          "INVOICE_NUMBER": "TEST_INV_ASYNC_NO_EXIST_002",
-         "EMPLOYEE_NUMBER": "1775",
+         "EMPLOYEE_NUMBER": "AF000965",
          "CANCEL_DATE": "2026-09-01"
        }
      ]
