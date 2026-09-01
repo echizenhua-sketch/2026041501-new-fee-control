@@ -77,7 +77,27 @@ BEGIN
    END IF;
 
    DBMS_OUTPUT.PUT_LINE('========================================================');
-   DBMS_OUTPUT.PUT_LINE('5. 全部基础用例校验通过！');
+   DBMS_OUTPUT.PUT_LINE('5. 测试用例：会计期间未打开拦截校验（2026-09-01 期间为 Never Opened）');
+   DBMS_OUTPUT.PUT_LINE('========================================================');
+   V_REQ := '{
+     "DATA": [
+       {
+         "COMPANY_CODE": "100",
+         "INVOICE_NUMBER": "BFT1_20260720214046",
+         "EMPLOYEE_NUMBER": "AF000855",
+         "CANCEL_DATE": "2026-09-01"
+       }
+     ]
+   }';
+   L_RES := CUX_DOC_HEC_PCK.RECEIVE_CANCEL_INVOICE(P_REQUEST_DATA => V_REQ);
+   IF L_RES.COUNT = 0 OR L_RES(1).RETURN_STATUS <> 'E' THEN
+      RAISE_APPLICATION_ERROR(-20005, '未打开期间未被正确拦截！');
+   ELSE
+      DBMS_OUTPUT.PUT_LINE('PASS: 会计期间未打开拦截成功，消息: ' || L_RES(1).RETURN_DATA);
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('========================================================');
+   DBMS_OUTPUT.PUT_LINE('6. 全部测试用例校验通过！');
    DBMS_OUTPUT.PUT_LINE('========================================================');
 END;
 /
