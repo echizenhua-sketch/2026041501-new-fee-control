@@ -1,16 +1,17 @@
-SET SERVEROUTPUT ON SIZE UNLIMITED
+SET SERVEROUTPUT ON
 SET FEEDBACK OFF
 SET TIMING ON
 
 DECLARE
    V_REQ           CLOB;
-   L_RES           CUX_DOC_HEC_PCK.CUX_REQUEST_RES_TBL;
+   L_RES           CUX_REQUEST_RES_TBL;
    L_ERRBUF        VARCHAR2(4000);
    L_RETCODE       VARCHAR2(30);
    L_LOG_COUNT     NUMBER;
    L_LAST_STATUS   VARCHAR2(30);
    L_LAST_MES      VARCHAR2(4000);
 BEGIN
+   DBMS_OUTPUT.ENABLE(1000000);
    DBMS_OUTPUT.PUT_LINE('========================================================');
    DBMS_OUTPUT.PUT_LINE('1. 测试用例：空报文校验');
    DBMS_OUTPUT.PUT_LINE('========================================================');
