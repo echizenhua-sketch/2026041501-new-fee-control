@@ -26,7 +26,6 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
       V1.4      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
        V1.5      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
-       V1.6      2026-09-01    echizen_hua      明细表增量防重改造：取消全量删除明细，增量写入并设置初始状态 ATTRIBUTE1='NEW'。
      ===============================================================*/
 
    /*===============================================================
@@ -521,7 +520,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 8.1 预生成缓存ID（原步骤28前移：明细表分批落库时需引用 CACHE_ID）
       SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_CACHE_ID FROM DUAL;
 
-      -- 8.2 V1.6 明细表改为持久化增量队列，取消物理全量删除（保留历史分录与推送状态）
+      -- 8.2 V1.6 明细表为持久化增量推送队列，不再全量删除
       NULL;
 
        -- 9 创建返回数据临时 CLOB

@@ -24,6 +24,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 落库（同事务，供核对）
       V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
       V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
+      V1.4      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
+       V1.5      2026-08-24    echizen_hua      借贷金额全为0/NULL过滤：原币与本位币借贷金额均无有效值（全为0/NULL）的无效分录行直接过滤。
      ===============================================================*/
 
    /*===============================================================
@@ -50,6 +52,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 同事务落库
       V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
       V1.3      2026-08-19    echizen_hua      科目范围过滤：ALPHA_GL_ACC 值集第一字段必须为 Y
+      V1.4      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
      ===============================================================*/
     PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
                            P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
@@ -298,6 +301,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
        V1.0      2026-08-10    echizen_hua      Creation
       V1.1      2026-08-11    echizen_hua      新增明细表 CUX_BAL_JE_LINES_DTL 同事务落库
       V1.2      2026-08-11    echizen_hua      留空展开：ALL缓存+逐公司缓存刷新
+      V1.4      2026-08-24    echizen_hua      原币金额都为0逻辑调整：原币借贷(ENTERED_DR/ENTERED_CR)均为0时，currencyCode取对应账套本位币(GL_LEDGERS.CURRENCY_CODE)，enteredDr取accountedDr，enteredCr取accountedCr。
      ===============================================================*/
     PROCEDURE REFRESH_CACHE(P_PERIOD_NAME  IN VARCHAR2,
                              P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
@@ -355,12 +359,30 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                 L.STATUS_DESC,
                 L.STATUS,
                 L.JE_LINE_NUM,
-                L.CURRENCY_CODE,
+                -- V5.1 原币借贷都为0时取账套本位币
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    NVL(GL.CURRENCY_CODE, L.CURRENCY_CODE)
+                   ELSE
+                    L.CURRENCY_CODE
+                END AS CURRENCY_CODE,
                 L.VOUCHER_NUMBER,
                 L.USER_JE_CATEGORY_NAME,
                 L.LINE_DESC,
-                L.ENTERED_DR,
-                L.ENTERED_CR,
+                -- V5.1 原币借贷都为0时取本位币借方金额
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    L.ACCOUNTED_DR
+                   ELSE
+                    L.ENTERED_DR
+                END AS ENTERED_DR,
+                -- V5.1 原币借贷都为0时取本位币贷方金额
+                CASE
+                   WHEN NVL(L.ENTERED_DR, 0) = 0 AND NVL(L.ENTERED_CR, 0) = 0 THEN
+                    L.ACCOUNTED_CR
+                   ELSE
+                    L.ENTERED_CR
+                END AS ENTERED_CR,
                 L.ACCOUNTED_DR,
                 L.ACCOUNTED_CR,
                 L.JE_HEADER_ID,
@@ -388,6 +410,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                 L.XLAT.CREATED_BY_NAME AS XLAT_CREATED_BY_NAME,
                 L.XLAT.TXN_DESC AS XLAT_TXN_DESC
            FROM CUX_GL_BAL_JE_LINES_V    L,
+                GL_LEDGERS               GL,
                 GL_CODE_COMBINATIONS_KFV GCC,
                 FND_FLEX_VALUES_VL       S1,
                 FND_FLEX_VALUES_VL       S2,
@@ -397,6 +420,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                 FND_FLEX_VALUES_VL       S6,
                 FND_FLEX_VALUES_VL       S7
           WHERE 1 = 1
+            AND L.LEDGER_ID = GL.LEDGER_ID(+)
             AND L.CODE_COMBINATION_ID = GCC.CODE_COMBINATION_ID
             AND S1.FLEX_VALUE_SET_ID(+) = 1015871
             AND S1.FLEX_VALUE(+) = GCC.SEGMENT1
@@ -438,7 +462,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
                            AND AI.SOURCE     = 'CUX_EMS_INVOICE'))
             -- V1.7 排除费控GL直连日记账（来源名固定'费控导入'）
             AND (L.USER_JE_SOURCE_NAME IS NULL
-                 OR L.USER_JE_SOURCE_NAME <> '费控导入');
+                 OR L.USER_JE_SOURCE_NAME <> '费控导入')
+            -- V1.5 过滤金额全为0或NULL的无效分录行：原币与本位币借贷金额均无有效值（全为0/NULL）的行直接过滤
+            AND (NVL(L.ENTERED_DR, 0) <> 0 OR NVL(L.ENTERED_CR, 0) <> 0
+                 OR NVL(L.ACCOUNTED_DR, 0) <> 0 OR NVL(L.ACCOUNTED_CR, 0) <> 0);
       TYPE T_BAL_JE_LINES_TAB IS TABLE OF CUR_BAL_JE_LINES%ROWTYPE INDEX BY PLS_INTEGER;
       L_BAL_JE_LINES_TAB T_BAL_JE_LINES_TAB;
 
@@ -493,7 +520,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROC_BAL_JE_LINES_CACHE_PKG" IS
       -- 8.1 预生成缓存ID（原步骤28前移：明细表分批落库时需引用 CACHE_ID）
       SELECT CUX_BAL_JE_LINES_CACHE_S.NEXTVAL INTO L_CACHE_ID FROM DUAL;
 
-      -- 8.2 V1.6 明细表改为持久化增量队列，取消物理全量删除（保留历史分录与推送状态）
+      -- 8.2 V1.6 明细表为持久化增量推送队列，不再全量删除
       NULL;
 
        -- 9 创建返回数据临时 CLOB
