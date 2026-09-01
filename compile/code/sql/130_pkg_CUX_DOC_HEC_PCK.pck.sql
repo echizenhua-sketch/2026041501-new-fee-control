@@ -7196,6 +7196,8 @@ END CUX_DOC_HEC_PCK;
       L_ORG_ID                     HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
       L_USER_ID                    NUMBER;
       L_USER_ERR_MSG               VARCHAR2(4000);
+      L_INVOICE_ID                 AP_INVOICES_ALL.INVOICE_ID%TYPE;
+      L_CANCELLED_DATE             AP_INVOICES_ALL.CANCELLED_DATE%TYPE;
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MESG   := NULL;
@@ -7261,10 +7263,43 @@ END CUX_DOC_HEC_PCK;
          RETURN;
       END IF;
 
-      -- 4.1 全部前置校验通过：以 NEW 初始状态写入接口表，并带入解析出的 ERP_USER_ID
+      -- 4.1 发票存在性与唯一性前置校验（未匹配/多张直接报错拦截，严禁落表）
+      BEGIN
+         SELECT AI.INVOICE_ID,
+                AI.CANCELLED_DATE
+           INTO L_INVOICE_ID,
+                L_CANCELLED_DATE
+           FROM AP_INVOICES_ALL AI
+          WHERE AI.ORG_ID = L_ORG_ID
+            AND AI.INVOICE_NUM = P_REC.INVOICE_NUMBER;
+      EXCEPTION
+         WHEN NO_DATA_FOUND THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下不存在;';
+            RETURN;
+         WHEN TOO_MANY_ROWS THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下匹配到多张发票;';
+            RETURN;
+      END;
+
+      -- 4.2 已取消幂等校验（已取消直接报错拦截，严禁落表）
+      IF L_CANCELLED_DATE IS NOT NULL THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下已处于取消状态，无需重复取消;';
+         RETURN;
+      END IF;
+
+      -- 5.1 全部前置校验通过：以 NEW 初始状态写入接口表，并带入解析出的 INVOICE_ID, ORG_ID, USER_ID
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】已成功接入，待后台异步取消处理;';
-      LOG_CANCEL_INVOICE_INTERFACE(P_REC, L_ORG_ID, NULL, L_USER_ID, 'NEW', X_RETURN_MESG);
+      LOG_CANCEL_INVOICE_INTERFACE(
+         P_REC        => P_REC,
+         P_ORG_ID     => L_ORG_ID,
+         P_INVOICE_ID => L_INVOICE_ID,
+         P_USER_ID    => L_USER_ID,
+         P_STATUS     => 'NEW',
+         P_MESG       => X_RETURN_MESG);
 
    EXCEPTION
       WHEN OTHERS THEN
