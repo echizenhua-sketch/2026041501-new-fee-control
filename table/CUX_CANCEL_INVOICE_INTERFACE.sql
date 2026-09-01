@@ -38,13 +38,13 @@ END;
 CREATE TABLE APPS.CUX_CANCEL_INVOICE_INTERFACE
 (
    INTERFACE_ID          NUMBER              NOT NULL, -- 接口记录主键序列号
-   COMPANY_CODE          VARCHAR2(60)        NOT NULL, -- 费控传入公司编码（对应 SHORT_CODE）
+   COMPANY_CODE          VARCHAR2(60),                 -- 费控传入公司编码（对应 SHORT_CODE）
    ORG_ID                NUMBER,                       -- EBS 业务实体 ID (OU)
-   INVOICE_NUMBER        VARCHAR2(100)       NOT NULL, -- 待取消的发票编号
+   INVOICE_NUMBER        VARCHAR2(100),                -- 待取消的发票编号
    INVOICE_ID            NUMBER,                       -- EBS AP 发票 ID
-   EMPLOYEE_NUMBER       VARCHAR2(60)        NOT NULL, -- 费控传入经办员工工号
+   EMPLOYEE_NUMBER       VARCHAR2(60),                 -- 费控传入经办员工工号
    ERP_USER_ID           NUMBER,                       -- 反查解析出的 EBS 用户 ID (FND_USER.USER_ID)
-   CANCEL_DATE           DATE                NOT NULL, -- 取消日期 / 会计日期
+   CANCEL_DATE           DATE,                         -- 取消日期 / 会计日期
    INT_STATUS            VARCHAR2(30)        NOT NULL, -- 处理状态：S(成功), E(失败)
    INT_MES               VARCHAR2(4000),               -- 处理结果详情 / 失败原因明细
    SOURCE                VARCHAR2(30)        DEFAULT 'HEC', -- 来源系统标识，默认 HEC
