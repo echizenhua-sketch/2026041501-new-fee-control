@@ -7272,16 +7272,6 @@ END CUX_DOC_HEC_PCK;
             P_STATUS     => 'ERROR',
             P_MESG       => X_RETURN_MESG);
    END VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW;
-         LOG_MSG('发票取消异常：INVOICE_NUM=' || P_REC.INVOICE_NUMBER || '，SQLERRM=' || SQLERRM || '-' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, L_API_NAME);
-
-         LOG_CANCEL_INVOICE_INTERFACE(
-            P_REC        => P_REC,
-            P_ORG_ID     => L_ORG_ID,
-            P_INVOICE_ID => L_INVOICE_ID,
-            P_USER_ID    => L_USER_ID,
-            P_STATUS     => 'E',
-            P_MESG       => X_RETURN_MESG);
-   END VALIDATE_AND_CANCEL_SINGLE_INVOICE;
 
    /*===============================================================
      Program Name:   SAVE_CANCEL_INVOICE_DOC
