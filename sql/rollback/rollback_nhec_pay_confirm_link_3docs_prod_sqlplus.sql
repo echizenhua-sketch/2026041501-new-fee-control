@@ -1,0 +1,100 @@
+--===============================================================================
+-- Program Name:   rollback_nhec_pay_confirm_link_3docs_prod_sqlplus.sql
+-- Author      :   liguanghua
+-- Created     :   2026-09-02
+-- Purpose     :   回滚 PROD N_HEC 付款确认回传断链与属性修复（3 单：BG260802048, BG260801656, BG260801592）
+-- Parameters  :   无
+-- Return      :   无
+-- Description :
+--   范围：
+--     1) BG260802048  INVOICE_ID=2436506  AI.ATTRIBUTE12 还原为 '0'
+--     2) BG260801656  INVOICE_ID=2436497  APS.ATTRIBUTE2 还原为 NULL
+--     3) BG260801592  INVOICE_ID=2436496  APS.ATTRIBUTE2 还原为 NULL
+-- Update History
+-- Version    Date         Name             Description
+-- --------  ----------   ---------------   ---------------------------------
+-- V1.0      2026-09-02   liguanghua       Creation
+--===============================================================================
+
+SET SERVEROUTPUT ON SIZE UNLIMITED
+SET LINESIZE 300
+SET PAGESIZE 200
+SET FEEDBACK ON
+SET VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK
+
+PROMPT ============================================================
+PROMPT ROLLBACK PROD: N_HEC payment confirm link & attribute for 3 docs
+PROMPT Scope:
+PROMPT   1) BG260802048 / INVOICE_ID=2436506 / AI.ATTRIBUTE12 '1' -> '0'
+PROMPT   2) BG260801656 / INVOICE_ID=2436497 / APS.ATTRIBUTE2 '268020' -> NULL
+PROMPT   3) BG260801592 / INVOICE_ID=2436496 / APS.ATTRIBUTE2 '268049' -> NULL
+PROMPT ============================================================
+
+DECLARE
+   L_GLOBAL_NAME VARCHAR2(4000);
+   L_DB_NAME     VARCHAR2(100);
+
+   PROCEDURE LOG_LINE(P_MSG IN VARCHAR2) IS
+   BEGIN
+      DBMS_OUTPUT.PUT_LINE(P_MSG);
+   END;
+
+   PROCEDURE ASSERT_TRUE(P_COND IN BOOLEAN, P_MSG IN VARCHAR2) IS
+   BEGIN
+      IF NOT P_COND THEN
+         RAISE_APPLICATION_ERROR(-20099, P_MSG);
+      END IF;
+   END;
+BEGIN
+   -- 1. 目标闸门
+   SELECT GLOBAL_NAME INTO L_GLOBAL_NAME FROM GLOBAL_NAME@TO_EBS_PROD_APPS;
+   SELECT NAME INTO L_DB_NAME FROM V$DATABASE@TO_EBS_PROD_APPS;
+   LOG_LINE('TARGET=' || L_GLOBAL_NAME || ' / ' || L_DB_NAME);
+   ASSERT_TRUE(L_GLOBAL_NAME LIKE 'PROD%', 'Target gate failed: GLOBAL_NAME=' || L_GLOBAL_NAME);
+   ASSERT_TRUE(L_DB_NAME = 'PRODCDB', 'Target gate failed: DB_NAME=' || L_DB_NAME);
+
+   -- 2. BG260802048 回滚
+   UPDATE AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+      SET AI.ATTRIBUTE12       = '0',
+          AI.LAST_UPDATE_DATE  = SYSDATE,
+          AI.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID
+    WHERE AI.INVOICE_ID = 2436506
+      AND AI.INVOICE_NUM = 'BG260802048'
+      AND AI.ATTRIBUTE12 = '1';
+   ASSERT_TRUE(SQL%ROWCOUNT = 1, 'BG260802048 ROLLBACK rowcount mismatch: ' || SQL%ROWCOUNT);
+   LOG_LINE('ROLLED BACK: BG260802048 AI.ATTRIBUTE12 -> 0');
+
+   -- 3. BG260801656 回滚
+   UPDATE AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+      SET APS.ATTRIBUTE2       = NULL,
+          APS.LAST_UPDATE_DATE = SYSDATE,
+          APS.LAST_UPDATED_BY  = FND_GLOBAL.USER_ID
+    WHERE APS.INVOICE_ID = 2436497
+      AND APS.PAYMENT_NUM = 1
+      AND APS.ATTRIBUTE2 = '268020';
+   ASSERT_TRUE(SQL%ROWCOUNT = 1, 'BG260801656 ROLLBACK rowcount mismatch: ' || SQL%ROWCOUNT);
+   LOG_LINE('ROLLED BACK: BG260801656 APS.ATTRIBUTE2 -> NULL');
+
+   -- 4. BG260801592 回滚
+   UPDATE AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+      SET APS.ATTRIBUTE2       = NULL,
+          APS.LAST_UPDATE_DATE = SYSDATE,
+          APS.LAST_UPDATED_BY  = FND_GLOBAL.USER_ID
+    WHERE APS.INVOICE_ID = 2436496
+      AND APS.PAYMENT_NUM = 1
+      AND APS.ATTRIBUTE2 = '268049';
+   ASSERT_TRUE(SQL%ROWCOUNT = 1, 'BG260801592 ROLLBACK rowcount mismatch: ' || SQL%ROWCOUNT);
+   LOG_LINE('ROLLED BACK: BG260801592 APS.ATTRIBUTE2 -> NULL');
+
+   COMMIT;
+   LOG_LINE('ROLLBACK COMMITTED');
+EXCEPTION
+   WHEN OTHERS THEN
+      ROLLBACK;
+      LOG_LINE('ABORTED: ' || SQLERRM);
+      RAISE;
+END;
+/
+
+EXIT;
