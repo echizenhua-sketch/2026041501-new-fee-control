@@ -16,6 +16,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出 0 金额付款流程。
    *     V1.1     2026-07-31  liguanhua        支持同汇率外币反冲 0 金额付款；虚拟银行账户按币种匹配。
    *     V1.2     2026-07-31  liguanhua        付款计划方向校验排除冻结行后按合计校验。
+   *     V1.3     2026-09-04  liguanhua        兼容无PO费用反冲发票类型转为EXPENSE REPORT的0金额付款。
    *===============================================================*/
 
 /*===============================================================
@@ -37,6 +38,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
      V1.2      2026-07-31   liguanhua         支持同汇率外币；虚拟银行账户按发票币种匹配，账户名规范化比较
      V1.3      2026-07-31   liguanhua         付款计划方向校验排除冻结行(HOLD_FLAG=Y)后按非冻结合计校验
+     V1.4      2026-09-04   liguanhua         放宽反冲发票类型校验，兼容EXPENSE REPORT发票
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -55,6 +57,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
    *    Author      :   liguanhua
    *    Date        :   2026-07-15
    *    Purpose     :   HEC 反冲发票 0 金额付款业务流实现。
+   *
+   *    Update History
+   *    Version     Date          Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出 0 金额付款流程。
+   *     V1.1     2026-07-31  liguanhua        支持同汇率外币反冲 0 金额付款；虚拟银行账户按币种匹配。
+   *     V1.2     2026-07-31  liguanhua        付款计划方向校验排除冻结行后按合计校验。
+   *     V1.3     2026-09-04  liguanhua        兼容无PO费用反冲发票类型转为EXPENSE REPORT的0金额付款。
    *===============================================================*/
 
    -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
@@ -178,6 +188,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
      V1.2      2026-07-31   liguanhua         支持同汇率外币；虚拟银行账户按发票币种匹配，账户名规范化比较
      V1.3      2026-07-31   liguanhua         付款计划方向校验排除冻结行(HOLD_FLAG=Y)后按非冻结合计校验
+     V1.4      2026-09-04   liguanhua         放宽反冲发票类型校验，兼容EXPENSE REPORT发票
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -714,8 +725,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
       END;
 
       -- 4. 校验正负发票关键属性和待付余额，余额合计必须为 0。
-      IF L_CREDIT_INV.INVOICE_TYPE <> 'CREDIT' THEN
-         RAISE_ERROR('AP 反冲发票类型不是 CREDIT，INVOICE_NUM=' || L_INVOICE_NUM);
+      -- 4.0 校验反冲发票类型：兼容 CREDIT 与无 PO 费用反冲转为 EXPENSE REPORT 的发票
+      IF L_CREDIT_INV.INVOICE_TYPE NOT IN ('CREDIT', 'EXPENSE REPORT') THEN
+         RAISE_ERROR('AP 反冲发票类型不是 CREDIT 或 EXPENSE REPORT，INVOICE_NUM=' || L_INVOICE_NUM);
          RETURN;
       END IF;
 
