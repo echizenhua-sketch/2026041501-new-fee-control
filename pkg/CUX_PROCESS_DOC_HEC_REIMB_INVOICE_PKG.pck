@@ -44,6 +44,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V3.7     2026-08-20  echizen_hua      自动模式同期间存在 RTV 时仅定向放开同发运行 CLOSED/CLOSED FOR INVOICE，所有匹配路径永久排除 FINALLY CLOSED
    *     V3.8     2026-08-21  echizen_hua      自动退货按订单日期口径选唯一事务类型：DELIVER 口径取 RTR，RECEIVE 口径取 RTV
    *     V3.9     2026-08-26  echizen_hua      MATCH_QUANTITY 为空时自动匹配符合条件的正向与负向退货事务（先正后负），扩展 GET_AUTO_RETURN_LINES 支持 PO/物料过滤
+   *     V4.0     2026-09-04  liguanhua        方案B：无 PO 匹配成功行且发票类型为 CREDIT 时，若单据为纯费用冲销单（无税），写入 AP 接口时将发票类型转为 EXPENSE REPORT，避免触发系统级采购税推导规则带出默认税行导致头行金额不一致暂挂(LINE VARIANCE)。
    *===============================================================*/
 
 /*===============================================================
@@ -4503,6 +4504,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                   P_PACKAGE_NAME => G_PKG_NAME);
             END IF;
             L_INVOICE_TYPE_LOOKUP_CODE := 'MIXED';
+         ELSE
+            -- 12.1 V4.0 2026-09-04 liguanhua:
+            --      无 PO 匹配成功行的纯费用报销/对公支付红冲单（HEC 传入 CREDIT），
+            --      写入 AP 接口时自动将发票类型转为 EXPENSE REPORT。
+            --      避免作为采购类 CREDIT 导入时触发系统级税分类代码默认规则（ZX_PRODUCT_OPTIONS_ALL 默认 TAX_IN_13A）
+            --      自动生成税行导致头行金额不一致暂挂（LINE VARIANCE）。
+            IF L_INVOICE_TYPE_LOOKUP_CODE = 'CREDIT' THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '无 PO 匹配行的费用类冲销单(CREDIT)，发票类型自动转为 EXPENSE REPORT，' ||
+                           'INVOICE_INTERFACE_ID=' || R_INVOICES_H.INVOICE_INTERFACE_ID ||
+                           '，INVOICE_NUM=' || R_INVOICES_H.INVOICE_NUM ||
+                           '，HEC 原类型=' || NVL(R_INVOICES_H.INVOICE_TYPE_LOOKUP_CODE, 'NULL') ||
+                           '，头金额=' || R_INVOICES_H.ENTERED_AMOUNT,
+                  P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                  P_PACKAGE_NAME => G_PKG_NAME);
+               L_INVOICE_TYPE_LOOKUP_CODE := 'EXPENSE REPORT';
+            END IF;
          END IF;
 
          BEGIN
