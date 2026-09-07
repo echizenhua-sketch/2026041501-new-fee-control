@@ -1,0 +1,65 @@
+REM **************************************************************************
+REM Program Name : rollback_cuxvendorcustomermap_registration_sqlplus.sql
+REM Author       : echizen_hua
+REM Created      : 2026-09-07
+REM Purpose      : Rollback Form, Function, and Menu entries for CUXVENDORCUSTOMERMAP.
+REM Usage        : sqlplus apps/apps@<ENV> @rollback_cuxvendorcustomermap_registration_sqlplus.sql
+REM **************************************************************************
+
+SET SERVEROUTPUT ON SIZE UNLIMITED
+SET FEEDBACK OFF
+SET VERIFY OFF
+
+DECLARE
+  L_APP_ID NUMBER := 20003;
+  L_FORM_NAME VARCHAR2(30) := 'CUXVENDORCUSTOMERMAP';
+  L_FUNC_NAME VARCHAR2(30) := 'CUXVENDORCUSTOMERMAP';
+  L_FORM_ID NUMBER;
+  L_FUNC_ID NUMBER;
+BEGIN
+  -- 1. Get IDs
+  BEGIN
+    SELECT FORM_ID INTO L_FORM_ID FROM FND_FORM WHERE APPLICATION_ID = L_APP_ID AND FORM_NAME = L_FORM_NAME;
+  EXCEPTION WHEN NO_DATA_FOUND THEN L_FORM_ID := NULL;
+  END;
+
+  BEGIN
+    SELECT FUNCTION_ID INTO L_FUNC_ID FROM FND_FORM_FUNCTIONS WHERE FUNCTION_NAME = L_FUNC_NAME;
+  EXCEPTION WHEN NO_DATA_FOUND THEN L_FUNC_ID := NULL;
+  END;
+
+  -- 2. Remove Menu Entries
+  IF L_FUNC_ID IS NOT NULL THEN
+    DELETE FROM FND_MENU_ENTRIES_TL
+     WHERE (MENU_ID, ENTRY_SEQUENCE) IN (
+       SELECT MENU_ID, ENTRY_SEQUENCE FROM FND_MENU_ENTRIES WHERE FUNCTION_ID = L_FUNC_ID
+     );
+    DELETE FROM FND_MENU_ENTRIES WHERE FUNCTION_ID = L_FUNC_ID;
+    DBMS_OUTPUT.PUT_LINE('Deleted menu entries for function ' || L_FUNC_NAME);
+  END IF;
+
+  -- 3. Remove Function
+  IF L_FUNC_ID IS NOT NULL THEN
+    DELETE FROM FND_FORM_FUNCTIONS_TL WHERE FUNCTION_ID = L_FUNC_ID;
+    DELETE FROM FND_FORM_FUNCTIONS WHERE FUNCTION_ID = L_FUNC_ID;
+    DBMS_OUTPUT.PUT_LINE('Deleted function ' || L_FUNC_NAME);
+  END IF;
+
+  -- 4. Remove Form
+  IF L_FORM_ID IS NOT NULL THEN
+    DELETE FROM FND_FORM_TL WHERE APPLICATION_ID = L_APP_ID AND FORM_ID = L_FORM_ID;
+    DELETE FROM FND_FORM WHERE APPLICATION_ID = L_APP_ID AND FORM_ID = L_FORM_ID;
+    DBMS_OUTPUT.PUT_LINE('Deleted form ' || L_FORM_NAME);
+  END IF;
+
+  COMMIT;
+  DBMS_OUTPUT.PUT_LINE('Rollback completed.');
+EXCEPTION
+  WHEN OTHERS THEN
+    ROLLBACK;
+    DBMS_OUTPUT.PUT_LINE('Rollback failed: ' || SQLERRM);
+    RAISE;
+END;
+/
+
+EXIT;
