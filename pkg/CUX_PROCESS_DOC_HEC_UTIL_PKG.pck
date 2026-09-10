@@ -1263,14 +1263,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
      Program Name:   INIT_AP_RESP_CONTEXT
      Author      :   liguanhua
      Created     :   2026-07-15
-     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力
+     Purpose     :   阶段一从 CUX_PROCESS_DOC_HEC_PCK 下沉的公共能力，初始化 EBS 应用职责、组织及 GL 账套验证上下文
      Parameters  :   见包规范声明
      Return      :   见包规范声明
-     Description :   保持原处理包业务逻辑不变，仅迁移实现位置。
+     Description :   按 ORG_ID 定位公司代码与对应 AP 超级用户职责，初始化 AP 职责、MOAC 单组织策略，并刷新 GL_GLOBAL 账套上下文与弹性域缓存，支持跨公司循环批量处理。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-07-15   liguanhua        从处理包下沉
+     V1.1      2026-09-10   echizen_hua      增加 GL_GLOBAL.SET_AFF_VALIDATION 与 FND_FLEX_SERVER.CLEAR_CACHE，解决单请求跨公司批量运行报 1029 错误
    ===============================================================*/
    PROCEDURE INIT_AP_RESP_CONTEXT(P_ORG_ID        IN NUMBER,
                                      X_RETURN_STATUS OUT NOCOPY VARCHAR2,
@@ -1338,13 +1339,31 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
             END;
          END IF;
 
-         -- V1.1 2026-05-07 echizen_hua: 初始化 EBS 应用职责、MOAC 和单 OU 策略上下文，
-         -- 保证 AP 标准接口及多组织视图均按当前单据业务实体处理。
+         -- 4. 初始化 EBS 应用职责、MOAC 和单 OU 策略上下文，保证 AP 标准接口及多组织视图均按当前单据业务实体处理。
          FND_GLOBAL.APPS_INITIALIZE(USER_ID      => L_USER_ID,
                                     RESP_ID      => L_RESP_ID,
                                     RESP_APPL_ID => L_APPLICATION_ID);
          MO_GLOBAL.INIT('M');
          MO_GLOBAL.SET_POLICY_CONTEXT('S', P_ORG_ID);
+
+         -- 4.1 同步刷新 GL 弹性域科目验证上下文，避免跨公司单会话循环时 GL_GLOBAL.context_ledger_id 滞留导致段1平衡段校验失败。
+         BEGIN
+            GL_GLOBAL.SET_AFF_VALIDATION(CONTEXT_TYPE => 'OU', CONTEXT_ID => P_ORG_ID);
+         EXCEPTION
+            WHEN OTHERS THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  P_MSG => '设置 GL_GLOBAL 弹性域验证上下文异常：' || SQLERRM,
+                  P_MODULE => L_API_NAME,
+                  P_PACKAGE_NAME => G_PKG_NAME);
+         END;
+
+         -- 4.2 清除弹性域交叉验证及服务器缓存，确保不同公司的科目规则独立生效。
+         BEGIN
+            FND_FLEX_SERVER.CLEAR_CACHE;
+         EXCEPTION
+            WHEN OTHERS THEN
+               NULL;
+         END;
 
          CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => 'AP 职责上下文初始化完成，COMPANY_CODE=' || L_COMPANY_CODE ||
                  '，RESP_ID=' || L_RESP_ID ||
