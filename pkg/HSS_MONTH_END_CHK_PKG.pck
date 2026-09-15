@@ -1,4 +1,4 @@
-﻿CREATE OR REPLACE PACKAGE "APPS"."HSS_MONTH_END_CHK_PKG" AS
+CREATE OR REPLACE PACKAGE "APPS"."HSS_MONTH_END_CHK_PKG" AS
    --add by is_chenmanqiong 20190729 TB WT-6015 start
    G_SOB_ID            NUMBER := FND_PROFILE.VALUE('GL_SET_OF_BKS_ID');
    G_ORG_ID            NUMBER := FND_PROFILE.VALUE('ORG_ID');
@@ -5330,6 +5330,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
    History:
        1.00  2008-03-18  hand  Creation
        2.00  2017-9-11   paolo JIRA ERP-1250  月末关账检查报表取数逻辑修改
+       3.00  2026-09-15  echizen_hua          新增抵充货款检查报表
    ==================================================*/
    PROCEDURE CHECK_AP(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                       P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -5342,6 +5343,58 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
       L_RECORD     TD_RECORD;
       L_START_DATE DATE;
       L_END_DATE   DATE;
+      --新增：抵充货款检查报表游标
+      CURSOR CUR_AP_DEDPAY(P_ORG_ID IN NUMBER) IS
+         SELECT DECODE(AI.DOC_SEQUENCE_ID, NULL, AI.VOUCHER_NUM, AI.DOC_SEQUENCE_VALUE) VOUCHER_NUM,
+                AI.INVOICE_NUM,
+                TO_CHAR(AI.INVOICE_DATE, 'YYYY/FMMM/FMDD') INVOICE_DATE,
+                NVL(FLV.MEANING, AI.APPROVAL_READY_FLAG) INVOICE_STATUS
+           FROM AP_INVOICES_ALL      AI,
+                FND_LOOKUP_VALUES_VL FLV
+          WHERE AI.ORG_ID = P_ORG_ID
+            AND AI.GL_DATE BETWEEN L_START_DATE AND L_END_DATE
+            AND AI.CANCELLED_DATE IS NULL
+            AND FLV.LOOKUP_TYPE(+) = 'NLS TRANSLATION'
+            AND FLV.LOOKUP_CODE(+) = AP_INVOICES_PKG.GET_APPROVAL_STATUS(
+                                        AI.INVOICE_ID,
+                                        AI.INVOICE_AMOUNT,
+                                        AI.PAYMENT_STATUS_FLAG,
+                                        AI.INVOICE_TYPE_LOOKUP_CODE)
+            AND (
+                 -- 1. 新费控报销单抵充货款未完成
+                 EXISTS (
+                    SELECT 1
+                      FROM CUX_PAYMENT_SCHEDULES CPS,
+                           CUX_REIMB_INVOICE_H   RIH
+                     WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                       AND CPS.EXPENSE_DOC_NUM = RIH.INVOICE_NUM
+                       AND CPS.ORG_ID = RIH.ORG_ID
+                       AND RIH.INVOICE_NUM = AI.INVOICE_NUM
+                       AND RIH.ORG_ID = AI.ORG_ID
+                       AND (NVL(RIH.ATTRIBUTE13, '#') <> 'S'
+                            OR NVL(RIH.DEDPAY_PAY_STATUS, '#') <> 'SUCCESS'
+                            OR AI.PAYMENT_STATUS_FLAG <> 'Y')
+                 )
+                 -- 2. 新费控预付款申请抵充货款未完成
+                 OR EXISTS (
+                    SELECT 1
+                      FROM CUX_PAYMENT_SCHEDULES CPS,
+                           CUX_CHECKS_REQUEST_H  CRH
+                     WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                       AND CPS.EXPENSE_DOC_NUM = CRH.CHECK_REQUEST_NUMBER
+                       AND CPS.ORG_ID = CRH.ORG_ID
+                       AND CRH.EMS_CHECK_NUM = AI.INVOICE_NUM
+                       AND CRH.SOURCE = 'N_HEC'
+                       AND AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
+                       AND AI.PAYMENT_STATUS_FLAG <> 'Y'
+                 )
+                 -- 3. 手工/标记不付款抵充发票未完成
+                 OR (
+                    NVL(AI.ATTRIBUTE10, '#') = 'NOPAYMENT'
+                    AND AI.PAYMENT_STATUS_FLAG <> 'Y'
+                 )
+            )
+          ORDER BY AI.INVOICE_NUM;
       --暂挂发票检查报表
       CURSOR CUR_AP_HOLD(P_ORG_ID IN NUMBER) IS
          SELECT DECODE(AIA.DOC_SEQUENCE_ID, NULL, AIA.VOUCHER_NUM, AIA.DOC_SEQUENCE_VALUE) VOUCHER_NUM,
@@ -6242,6 +6295,67 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
          END IF;
       END LOOP;
       -- add  end 应付付款凭证断号检查报表abby.tao
+   
+      -- add  begin 抵充货款检查报表 -------------------------------------------------------------------
+      -- 1. 关闭前序表格并初始化抵充货款检查报表大标题
+      REPORT_TR_HTML(10, NULL);
+      L_RECORD     := NULL;
+      L_RECORD.TD1 := '抵充货款检查报表';
+      REPORT_TR_HTML(1, L_RECORD);
+
+      IF L_START_DATE IS NULL OR L_END_DATE IS NULL THEN
+         -- 1.1 期间异常提示
+         L_RECORD     := NULL;
+         L_RECORD.TD1 := G_TXT_CODE('GET_AP_PERIOD_FAILURE'); --'获取应付会计期间失败';
+         REPORT_TR_HTML(11, L_RECORD);
+      ELSE
+         -- 1.2 循环业务实体输出抵充货款检查结果
+         FOR I IN 1 .. G_ORG_DATA.COUNT
+         LOOP
+            IF CHECK_AP_FLAG(G_ORG_DATA(I).ORG_ID) THEN
+               G_TD_REC_DATA.DELETE;
+               OPEN CUR_AP_DEDPAY(P_ORG_ID => G_ORG_DATA(I).ORG_ID);
+               FETCH CUR_AP_DEDPAY BULK COLLECT
+                  INTO G_TD_REC_DATA;
+               CLOSE CUR_AP_DEDPAY;
+
+               -- 1.3 汇总表头
+               L_RECORD     := NULL;
+               L_RECORD.TD1 := '组织';
+               L_RECORD.TD2 := '需验证发票数';
+               L_RECORD.TD3 := '备注';
+               REPORT_TR_HTML(2, L_RECORD);
+
+               -- 1.4 汇总数据行
+               L_RECORD     := NULL;
+               L_RECORD.TD1 := G_ORG_DATA(I).ORG_NAME;
+               L_RECORD.TD2 := G_TD_REC_DATA.COUNT;
+               L_RECORD.TD3 := '需要在应收相关职责执行请求《抵充货款报销单生成收款单》生成收款单';
+               REPORT_TR_HTML(-2, L_RECORD);
+
+               -- 1.5 明细表头与数据行
+               IF G_TD_REC_DATA.COUNT > 0 THEN
+                  L_RECORD     := NULL;
+                  L_RECORD.TD1 := '凭证编号';
+                  L_RECORD.TD2 := '应付发票编号';
+                  L_RECORD.TD3 := '发票日期';
+                  L_RECORD.TD4 := '发票状态';
+                  REPORT_TR_HTML(3, L_RECORD);
+
+                  FOR J IN 1 .. G_TD_REC_DATA.COUNT
+                  LOOP
+                     L_RECORD     := NULL;
+                     L_RECORD.TD1 := G_TD_REC_DATA(J).TD1;
+                     L_RECORD.TD2 := G_TD_REC_DATA(J).TD2;
+                     L_RECORD.TD3 := G_TD_REC_DATA(J).TD3;
+                     L_RECORD.TD4 := G_TD_REC_DATA(J).TD4;
+                     REPORT_TR_HTML(-3, L_RECORD);
+                  END LOOP;
+               END IF;
+            END IF;
+         END LOOP;
+      END IF;
+      -- add  end 抵充货款检查报表 ---------------------------------------------------------------------
    
       /*report_tr_html(10
                     ,NULL);
