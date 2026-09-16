@@ -5331,6 +5331,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
        1.00  2008-03-18  hand  Creation
        2.00  2017-9-11   paolo JIRA ERP-1250  月末关账检查报表取数逻辑修改
        3.00  2026-09-15  echizen_hua          新增抵充货款检查报表
+       3.01  2026-09-16  echizen_hua          优化抵充货款检查报表取数口径，剔除非新费控手工NOPAYMENT发票
    ==================================================*/
    PROCEDURE CHECK_AP(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                       P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -5387,11 +5388,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
                        AND CRH.SOURCE = 'N_HEC'
                        AND AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
                        AND AI.PAYMENT_STATUS_FLAG <> 'Y'
-                 )
-                 -- 3. 手工/标记不付款抵充发票未完成
-                 OR (
-                    NVL(AI.ATTRIBUTE10, '#') = 'NOPAYMENT'
-                    AND AI.PAYMENT_STATUS_FLAG <> 'Y'
                  )
             )
           ORDER BY AI.INVOICE_NUM;
