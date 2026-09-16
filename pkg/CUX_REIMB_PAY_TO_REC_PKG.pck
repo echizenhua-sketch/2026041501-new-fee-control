@@ -23,8 +23,9 @@
  REM 1.3.2    2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
  REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
  REM 1.5      2026-08-19   echizen_hua       MAIN统一编排应付/预付抵充；业务失败继续下一路径并返回警告1，仅ORA/公共环境异常返回错误2
- REM
- REM **************************************************************************/
+  REM 1.5.2    2026-09-16   echizen_hua       优化客户 BILL_TO 收单地点获取逻辑：有效状态优先 -> 主地点(PRIMARY_FLAG='Y')优先 -> 最新 SITE_USE_ID 兜底
+  
+  REM **************************************************************************/
 
   /* ===============================================================
   *    PROGRAM NAME:   MAIN
@@ -48,6 +49,7 @@
  *     V1.3.2   2026-08-13   echizen_hua       已抵充额改SUM(AIP.AMOUNT)+发票过滤；锁后fail-closed回滚保存点；AR职责取FND_GLOBAL并在收款/虚拟支付后恢复
  *     V1.5     2026-08-19   echizen_hua       MAIN统一编排应付/预付路径并汇总返回状态
  *     V1.5.1   2026-08-19   echizen_hua       公司预校验异常消息入FND消息栈，确保ERRBUF保留具体原因
+  *     V1.5.2   2026-09-16   echizen_hua       优化客户 BILL_TO 收单地点获取逻辑：优先取有效主地点，无主地点取最新地点兜底
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -1833,34 +1835,35 @@ END CUX_REIMB_PAY_TO_REC_PKG;
               LOG_MSG(L_ROW_ERR);
           END;
 
-          -- 4.9.2 客户 BILL_TO 收单地点
+          -- 4.9.2 客户 BILL_TO 收单地点：三级排序（有效状态优先 -> 主收单地点优先 -> 最新 SITE_USE_ID 兜底）
           IF L_ROW_ERR IS NULL THEN
             BEGIN
-              SELECT MAX(SITE_USES.SITE_USE_ID)
+              -- 4.9.2.1 优先选取有效状态(A)且 PRIMARY_FLAG='Y' 的主收单地点，避免多地点客户误取非主地点
+              SELECT SITE_USES.SITE_USE_ID
                 INTO L_SITE_USE_ID
-                FROM HZ_CUST_ACCOUNTS       CUST_ACCT,
-                     HZ_PARTIES             PARTY,
-                     HZ_CUST_ACCT_SITES_ALL ACCT_SITE,
-                     HZ_PARTY_SITES         PARTY_SITE,
-                     HZ_LOCATIONS           LOC,
-                     HZ_CUST_SITE_USES_ALL  SITE_USES
-               WHERE CUST_ACCT.PARTY_ID = PARTY.PARTY_ID
-                 AND ACCT_SITE.CUST_ACCT_SITE_ID = SITE_USES.CUST_ACCT_SITE_ID
-                 AND ACCT_SITE.PARTY_SITE_ID = PARTY_SITE.PARTY_SITE_ID
-                 AND LOC.LOCATION_ID = PARTY_SITE.LOCATION_ID
-                 AND SITE_USES.SITE_USE_CODE = 'BILL_TO'
-                 AND CUST_ACCT.ACCOUNT_NUMBER = L_CUSTOMER_CODE
-                 AND ACCT_SITE.CUST_ACCOUNT_ID = CUST_ACCT.CUST_ACCOUNT_ID
-                 AND SITE_USES.ORG_ID = L_OU_ID;
-
-              IF L_SITE_USE_ID IS NULL THEN
-                L_ROW_ERR := '客户编码为:' || L_CUSTOMER_CODE || ' 没有维护 BILL_TO 收单地点';
-                LOG_MSG(L_ROW_ERR);
-              END IF;
+                FROM (SELECT SU.SITE_USE_ID
+                        FROM HZ_CUST_ACCOUNTS       CA,
+                             HZ_CUST_ACCT_SITES_ALL CAS,
+                             HZ_CUST_SITE_USES_ALL  SU
+                       WHERE CA.ACCOUNT_NUMBER = L_CUSTOMER_CODE
+                         AND CAS.CUST_ACCOUNT_ID = CA.CUST_ACCOUNT_ID
+                         AND SU.CUST_ACCT_SITE_ID = CAS.CUST_ACCT_SITE_ID
+                         AND SU.SITE_USE_CODE = 'BILL_TO'
+                         AND SU.ORG_ID = L_OU_ID
+                       ORDER BY CASE WHEN SU.STATUS = 'A' AND CAS.STATUS = 'A' THEN 1 ELSE 2 END,
+                                CASE WHEN SU.PRIMARY_FLAG = 'Y' THEN 1 ELSE 2 END,
+                                SU.SITE_USE_ID DESC) SITE_USES
+               WHERE ROWNUM = 1;
             EXCEPTION
-              WHEN OTHERS THEN
+              WHEN NO_DATA_FOUND THEN
+                -- 4.9.2.2 未找到收单地点时记录可读错误并跳过
                 L_SITE_USE_ID := NULL;
                 L_ROW_ERR     := '客户编码为:' || L_CUSTOMER_CODE || ' 没有维护 BILL_TO 收单地点';
+                LOG_MSG(L_ROW_ERR);
+              WHEN OTHERS THEN
+                -- 4.9.2.3 异常捕获并记录日志
+                L_SITE_USE_ID := NULL;
+                L_ROW_ERR     := '客户编码为:' || L_CUSTOMER_CODE || ' 获取 BILL_TO 收单地点异常: ' || SQLERRM;
                 LOG_MSG(L_ROW_ERR);
             END;
           END IF;
@@ -2500,28 +2503,35 @@ END CUX_REIMB_PAY_TO_REC_PKG;
             LOG_MSG(L_ROW_ERR);
         END;
 
-        -- 3.12 客户 BILL_TO 收单地点
+        -- 3.12 客户 BILL_TO 收单地点：三级排序（有效状态优先 -> 主收单地点优先 -> 最新 SITE_USE_ID 兜底）
         IF L_ROW_ERR IS NULL THEN
           BEGIN
-            SELECT MAX(SITE_USES.SITE_USE_ID)
+            -- 3.12.1 优先选取有效状态(A)且 PRIMARY_FLAG='Y' 的主收单地点，避免多地点客户误取非主地点
+            SELECT SITE_USES.SITE_USE_ID
               INTO L_SITE_USE_ID
-              FROM HZ_CUST_ACCOUNTS       CUST_ACCT,
-                   HZ_CUST_ACCT_SITES_ALL ACCT_SITE,
-                   HZ_CUST_SITE_USES_ALL  SITE_USES
-             WHERE ACCT_SITE.CUST_ACCT_SITE_ID = SITE_USES.CUST_ACCT_SITE_ID
-               AND SITE_USES.SITE_USE_CODE = 'BILL_TO'
-               AND CUST_ACCT.ACCOUNT_NUMBER = L_CUSTOMER_CODE
-               AND ACCT_SITE.CUST_ACCOUNT_ID = CUST_ACCT.CUST_ACCOUNT_ID
-               AND SITE_USES.ORG_ID = T_DATA(IDX).OU_ID;
-
-            IF L_SITE_USE_ID IS NULL THEN
-              L_ROW_ERR := '客户编码为:' || L_CUSTOMER_CODE || ' 没有维护 BILL_TO 收单地点';
-              LOG_MSG(L_ROW_ERR);
-            END IF;
+              FROM (SELECT SU.SITE_USE_ID
+                      FROM HZ_CUST_ACCOUNTS       CA,
+                           HZ_CUST_ACCT_SITES_ALL CAS,
+                           HZ_CUST_SITE_USES_ALL  SU
+                     WHERE CA.ACCOUNT_NUMBER = L_CUSTOMER_CODE
+                       AND CAS.CUST_ACCOUNT_ID = CA.CUST_ACCOUNT_ID
+                       AND SU.CUST_ACCT_SITE_ID = CAS.CUST_ACCT_SITE_ID
+                       AND SU.SITE_USE_CODE = 'BILL_TO'
+                       AND SU.ORG_ID = T_DATA(IDX).OU_ID
+                     ORDER BY CASE WHEN SU.STATUS = 'A' AND CAS.STATUS = 'A' THEN 1 ELSE 2 END,
+                              CASE WHEN SU.PRIMARY_FLAG = 'Y' THEN 1 ELSE 2 END,
+                              SU.SITE_USE_ID DESC) SITE_USES
+             WHERE ROWNUM = 1;
           EXCEPTION
-            WHEN OTHERS THEN
+            WHEN NO_DATA_FOUND THEN
+              -- 3.12.2 未找到收单地点时记录可读错误并跳过
               L_SITE_USE_ID := NULL;
-              L_ROW_ERR := '客户编码为:' || L_CUSTOMER_CODE || ' 没有维护 BILL_TO 收单地点';
+              L_ROW_ERR     := '客户编码为:' || L_CUSTOMER_CODE || ' 没有维护 BILL_TO 收单地点';
+              LOG_MSG(L_ROW_ERR);
+            WHEN OTHERS THEN
+              -- 3.12.3 异常捕获并记录日志
+              L_SITE_USE_ID := NULL;
+              L_ROW_ERR     := '客户编码为:' || L_CUSTOMER_CODE || ' 获取 BILL_TO 收单地点异常: ' || SQLERRM;
               LOG_MSG(L_ROW_ERR);
           END;
         END IF;
