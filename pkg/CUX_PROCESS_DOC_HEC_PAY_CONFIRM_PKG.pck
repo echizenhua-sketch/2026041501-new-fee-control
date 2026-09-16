@@ -220,6 +220,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
    *     V1.11    2026-08-20   codex        付款确认改为逐条调用接口并按逐条响应回写状态
    *     V1.12    2026-08-20   echizen_hua  CPS 新字段优先关联 APS.PAYMENT_NUM，空值时兼容 ATTRIBUTE2 历史关联
+   *     V1.13    2026-09-16   echizen_hua  排除冻结状态付款计划行(FROZEN_FLAG='Y')，杜绝到票冻结行被误回传导致120902死循环
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -306,6 +307,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                            OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
                            OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
                            OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID)))
+                    -- 1.2b V1.13 2026-09-16 echizen_hua: 排除冻结状态付款计划行(FROZEN_FLAG='Y')；
+                    --      冻结行仅为到票挂起行，不回传费控付款确认，必须待前期付款解冻拆分后回传。
+                    AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
                     AND CPS.SOURCE_CODE = G_DOC_SOURCE
                     -- 1.3 发票号对齐：标准 AP 发票号必须等于付款计划接口 EXPENSE_DOC_NUM，避免 ATTRIBUTE2 历史串号带出他票。
                     AND AI.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
@@ -319,6 +323,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                             -- 1.4.1 待回传判断也限定当前发票和组织，PAYMENT_NUM 不作为跨票全局键。
                             AND CPS2.EXPENSE_DOC_NUM = AI.INVOICE_NUM
                             AND CPS2.ORG_ID = HOU.SHORT_CODE
+                            AND NVL(CPS2.FROZEN_FLAG, 'N') <> 'Y'
                             AND ((CPS2.APS_PAYMENT_NUM IS NOT NULL
                                   AND APS.PAYMENT_NUM = CPS2.APS_PAYMENT_NUM)
                               OR (CPS2.APS_PAYMENT_NUM IS NULL
@@ -550,6 +555,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                       CPS.LAST_UPDATE_DATE       = SYSDATE
                 WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
                   AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                  AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
                   AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
                L_ROW_UPDATE_COUNT := SQL%ROWCOUNT;
                L_UPDATE_COUNT := L_UPDATE_COUNT + L_ROW_UPDATE_COUNT;
