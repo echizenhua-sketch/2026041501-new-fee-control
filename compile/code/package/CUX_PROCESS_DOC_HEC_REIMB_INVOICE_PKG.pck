@@ -45,6 +45,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V3.8     2026-08-21  echizen_hua      自动退货按订单日期口径选唯一事务类型：DELIVER 口径取 RTR，RECEIVE 口径取 RTV
    *     V3.9     2026-08-26  echizen_hua      MATCH_QUANTITY 为空时自动匹配符合条件的正向与负向退货事务（先正后负），扩展 GET_AUTO_RETURN_LINES 支持 PO/物料过滤
    *     V4.0     2026-09-04  liguanhua        方案B：无 PO 匹配成功行且发票类型为 CREDIT 时，若单据为纯费用冲销单（无税），写入 AP 接口时将发票类型转为 EXPENSE REPORT，避免触发系统级采购税推导规则带出默认税行导致头行金额不一致暂挂(LINE VARIANCE)。
+   *     V4.1     2026-09-16  liguanhua        对公收款单（ATTRIBUTE1 为对公收款单或发票号以 AR 开头）强制排除 PO 匹配逻辑，即使发票头存在接收起止日期亦直接进入费用报销路径，跳过负数 PO 预检，避免误判为采购接收匹配导致 1042 报错。
    *===============================================================*/
 
 /*===============================================================
@@ -151,6 +152,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    G_DELIVER_BASIS_PREFIX_3 CONSTANT VARCHAR2(150) := '对公支付单-模具采购流程';
    -- V3.2：暂收接收日期口径的显式订单类型前缀（与默认口径一致，保留以便日志追溯）。
    G_RECEIVE_BASIS_PREFIX_1 CONSTANT VARCHAR2(150) := '对公支付单-推广物料采购流程';
+   -- V4.1 2026-09-16：对公收款单单据类型前缀（发票头 ATTRIBUTE1）。对公收款单强制不走 PO 匹配。
+   G_DOC_TYPE_REC_PREFIX    CONSTANT VARCHAR2(30)  := '对公收款单';
 
    TYPE T_RECEIPT_LINE_REC IS RECORD(
       RCV_TRANSACTION_ID    NUMBER,
@@ -3201,25 +3204,35 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          --      AMOUNT 负匹配 1046；不足/信息不完整 1045；失败整单不写接口。
          --      V2.4 2026-07-27：预检内部已把每个失败组的原因自治回写到对应负行，
          --      此处不再覆盖行消息，只取汇总消息回写头表。
-         L_NEG_PRECHECK_ERROR_CODE := NULL;
-         PRECHECK_NEGATIVE_PO_MATCH(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
-                                    P_ORG_ID               => P_ORG_ID,
-                                    P_VENDOR_ID            => L_VENDOR_ID,
-                                    P_VENDOR_SITE_ID       => L_VENDOR_SITE_ID,
-                                    P_CURRENCY_CODE        => R_INVOICES_H.ENTERED_CURRENCY_CODE,
-                                    P_RECEIVE_START_DATE   => R_INVOICES_H.RECEIVE_START_DATE,
-                                    P_RECEIVE_END_DATE     => R_INVOICES_H.RECEIVE_END_DATE,
-                                    P_DATE_BASIS           => L_DATE_BASIS,
-                                    X_RETURN_STATUS        => X_RETURN_STATUS,
-                                    X_RETURN_MSG           => X_RETURN_MSG,
-                                    X_FAIL_LINE_ID         => L_NEG_PRECHECK_FAIL_LINE_ID,
-                                    X_ERROR_CODE           => L_NEG_PRECHECK_ERROR_CODE);
-         IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-            V_RETCODE    := G_STATUS_ERROR;
-            V_ERROR_CODE := NVL(L_NEG_PRECHECK_ERROR_CODE, '1045');
-            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
-            CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
-            RAISE ERROR1_EXP;
+         --      V4.1 2026-09-16：对公收款单不走 PO 匹配逻辑，跳过负数 PO 预检。
+         IF NVL(R_INVOICES_H.ATTRIBUTE1, '#') NOT LIKE G_DOC_TYPE_REC_PREFIX || '%'
+            AND NVL(R_INVOICES_H.INVOICE_NUM, '#') NOT LIKE 'AR%' THEN
+            L_NEG_PRECHECK_ERROR_CODE := NULL;
+            PRECHECK_NEGATIVE_PO_MATCH(P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                                       P_ORG_ID               => P_ORG_ID,
+                                       P_VENDOR_ID            => L_VENDOR_ID,
+                                       P_VENDOR_SITE_ID       => L_VENDOR_SITE_ID,
+                                       P_CURRENCY_CODE        => R_INVOICES_H.ENTERED_CURRENCY_CODE,
+                                       P_RECEIVE_START_DATE   => R_INVOICES_H.RECEIVE_START_DATE,
+                                       P_RECEIVE_END_DATE     => R_INVOICES_H.RECEIVE_END_DATE,
+                                       P_DATE_BASIS           => L_DATE_BASIS,
+                                       X_RETURN_STATUS        => X_RETURN_STATUS,
+                                       X_RETURN_MSG           => X_RETURN_MSG,
+                                       X_FAIL_LINE_ID         => L_NEG_PRECHECK_FAIL_LINE_ID,
+                                       X_ERROR_CODE           => L_NEG_PRECHECK_ERROR_CODE);
+            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := NVL(L_NEG_PRECHECK_ERROR_CODE, '1045');
+               V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+               RAISE ERROR1_EXP;
+            END IF;
+         ELSE
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '发票单据类型为对公收款单（ATTRIBUTE1=' || NVL(R_INVOICES_H.ATTRIBUTE1, '<空>') ||
+                        '，INVOICE_NUM=' || R_INVOICES_H.INVOICE_NUM || '），跳过负数 PO 预检',
+               P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+               P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
          -- 12. 逐行生成 AP 发票行接口：读取行段值，再通过 FND_FLEX_EXT 生成 CCID。
@@ -3235,11 +3248,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             -- 采购匹配信息不完整或无可匹配接收时仅跳过当前 PO 行并打印日志，后续统一判断是否允许生成发票。
             -- V2.0：负数行已在 11.5 合并预检；正数失败仍可 skip，但若导致负向冲不满则 1047 整单失败；
             --       负行 VALID=0 或未冲满禁止 skip，AMOUNT 负匹配 1046。
-            IF R_INVOICES_L.PO_NUMBER IS NOT NULL
-               OR (R_INVOICES_L.PO_NUMBER IS NULL AND R_INVOICES_L.ITEM_CODE IS NULL
-                   AND R_INVOICES_L.MATCH_QUANTITY IS NULL
-                   AND R_INVOICES_H.RECEIVE_START_DATE IS NOT NULL
-                   AND R_INVOICES_H.RECEIVE_END_DATE IS NOT NULL) THEN
+            -- V4.1 2026-09-16 echizen_hua/liguanhua:
+            -- 对公收款单（发票头 ATTRIBUTE1 为对公收款单或发票号以 AR 开头）强制不走 PO 匹配路径；
+            -- 即使发票头上存在接收起止日期，也直接回落到 12.B 原有费用报销路径，避免误触发自动接收匹配与 1042 报错。
+            IF NVL(R_INVOICES_H.ATTRIBUTE1, '#') NOT LIKE G_DOC_TYPE_REC_PREFIX || '%'
+               AND NVL(R_INVOICES_H.INVOICE_NUM, '#') NOT LIKE 'AR%'
+               AND (R_INVOICES_L.PO_NUMBER IS NOT NULL
+                    OR (R_INVOICES_L.PO_NUMBER IS NULL AND R_INVOICES_L.ITEM_CODE IS NULL
+                        AND R_INVOICES_L.MATCH_QUANTITY IS NULL
+                        AND R_INVOICES_H.RECEIVE_START_DATE IS NOT NULL
+                        AND R_INVOICES_H.RECEIVE_END_DATE IS NOT NULL)) THEN
                -- V1.6 2026-07-23: 仅拦截 MATCH_QUANTITY=0；负数走冲减路径，正数/空仍走原正向匹配。
                -- ITEM_CODE 为空时仍禁止传 MATCH_QUANTITY（含负数），避免无法按 SKU 定位冲减对象。
                IF R_INVOICES_L.MATCH_QUANTITY = 0
@@ -4299,9 +4317,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                                              L_VALID_RT_COUNT);
 
             ELSE
-               -- ===== 12.B 原有费用报销路径（保持业务逻辑不变）=====
+                -- ===== 12.B 原有费用报销路径（保持业务逻辑不变）=====
+                -- V4.1 2026-09-16：对公收款单带有发票头接收日期时记录明确跟踪日志
+                IF (NVL(R_INVOICES_H.ATTRIBUTE1, '#') LIKE G_DOC_TYPE_REC_PREFIX || '%'
+                    OR NVL(R_INVOICES_H.INVOICE_NUM, '#') LIKE 'AR%')
+                   AND (R_INVOICES_H.RECEIVE_START_DATE IS NOT NULL OR R_INVOICES_H.RECEIVE_END_DATE IS NOT NULL) THEN
+                   CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                      P_MSG => '行 ' || R_INVOICES_L.LINE_NUMBER || ' 单据类型为对公收款单，忽略发票头接收日期范围（' ||
+                               TO_CHAR(R_INVOICES_H.RECEIVE_START_DATE, 'YYYY-MM-DD') || '~' ||
+                               TO_CHAR(R_INVOICES_H.RECEIVE_END_DATE, 'YYYY-MM-DD') || '），进入标准费用报销路径',
+                      P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                      P_PACKAGE_NAME => G_PKG_NAME);
+                END IF;
 
-               -- 12.B.1 按当前账套会计科目结构动态读取 HEC 行上的段值，保持不同账套结构兼容。
+                -- 12.B.1 按当前账套会计科目结构动态读取 HEC 行上的段值，保持不同账套结构兼容。
                BEGIN
                   EXECUTE IMMEDIATE V_ACCOUNT_LIST_SQL
                      INTO V_ACCOUNT_VALUE
