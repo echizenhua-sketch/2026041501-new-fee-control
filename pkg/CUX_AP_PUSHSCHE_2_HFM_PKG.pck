@@ -364,12 +364,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                 AP_PAYMENT_SCHEDULES_ALL APS,
                 PO_VENDORS               PV
           WHERE 1 = 1
-               --AND AIA.PAYMENT_STATUS_FLAG <> 'Y'
             AND AIA.INVOICE_ID = APS.INVOICE_ID
             AND AIA.VENDOR_ID = PV.VENDOR_ID(+)
                 --AND APS.DUE_DATE <= SYSDATE --小于等于系统日期
              AND NVL(APS.HOLD_FLAG, 'N') = 'N' --没暂挂（V1.4 2026-09-16 恢复排除暂挂行）
-                --AND aps.payment_status_flag <> 'Y' --未付完
              AND APS.AMOUNT_REMAINING > 0
              AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
              AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
@@ -1444,19 +1442,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                      FROM CUX_PAYMENT_SCHEDULES CPS
                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
-                            --AND APS.DUE_DATE <= SYSDATE --小于等于系统日期
-             AND NVL(APS.HOLD_FLAG, 'N') = 'N' --没暂挂（V1.4 2026-09-16 恢复排除暂挂行）
-                --AND aps.payment_status_flag <> 'Y' --未付完
-             AND APS.AMOUNT_REMAINING > 0
-             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
-             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
-             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
-             AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
-             AND NOT EXISTS -- 费控发票门禁：若发票在费控付款计划接口表存在，但尚未全部重构成功(COMPLETED/SUCCESS)，则禁止推送到资金系统，防止默认付款计划被过早支付（V1.3 2026-08-31）
-                   (SELECT 1
-                      FROM CUX_PAYMENT_SCHEDULES CPS
-                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
-                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
                        AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
              AND NOT EXISTS -- 费控冻结付款行门禁：若当前付款计划行对应的费控计划付款行为冻结状态(FROZEN_FLAG='Y')，禁止推送到资金系统（V1.4 2026-09-16）
                    (SELECT 1
