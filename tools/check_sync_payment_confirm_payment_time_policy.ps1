@@ -1,8 +1,8 @@
 param(
   [string[]]$Paths = @(
-    "pkg/CUX_PROCESS_DOC_HEC_PCK.pck",
-    "compile/code/package/CUX_PROCESS_DOC_HEC_PCK.pck",
-    "compile/code/sql/160_pkg_CUX_PROCESS_DOC_HEC_PCK.pck.sql"
+    "pkg/CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG.pck",
+    "compile/code/package/CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG.pck",
+    "compile/code/sql/152_pkg_CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG.pck.sql"
   )
 )
 
@@ -21,7 +21,7 @@ foreach ($relativePath in $Paths) {
   $requiredPatterns = @(
     "SYNC_PAYMENT_CONFIRM",
     "PAYMENT_TIME",
-    "TRUNC\(MAX\(AC\.LAST_UPDATE_DATE\)\)",
+    "TRUNC\(MAX\(AC\.CREATION_DATE\)\)",
     "23:59:59"
   )
 

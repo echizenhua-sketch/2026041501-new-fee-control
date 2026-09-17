@@ -221,6 +221,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.11    2026-08-20   codex        付款确认改为逐条调用接口并按逐条响应回写状态
    *     V1.12    2026-08-20   echizen_hua  CPS 新字段优先关联 APS.PAYMENT_NUM，空值时兼容 ATTRIBUTE2 历史关联
    *     V1.13    2026-09-16   echizen_hua  排除冻结状态付款计划行(FROZEN_FLAG='Y')，杜绝到票冻结行被误回传导致120902死循环
+   *     V1.14    2026-09-17   echizen_hua  PAYMENT_TIME 取值由 AC.LAST_UPDATE_DATE 改为 AC.CREATION_DATE
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -235,6 +236,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
       -- V1.5 2026-07-16 排除 AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE='CREDIT' 贷项通知单
       -- V1.7 2026-07-16 增加 AI.INVOICE_NUM=CPS.EXPENSE_DOC_NUM 与 CPS.ORG_ID=HOU.SHORT_CODE 防串票
       -- V1.8 2026-07-16 PAYMENT_TIME 取 AP_CHECKS_ALL.LAST_UPDATE_DATE，不再取 CHECK_DATE
+      -- V1.14 2026-09-17 PAYMENT_TIME 改为取 AP_CHECKS_ALL.CREATION_DATE，反映付款单初始生成日期
       -- V1.6 2026-07-16 贷项单在 CUX_REIMB_INVOICE_H.ATTRIBUTE3 指向的反冲发票也不回传
       -- vinsion@2026-05-22 限制每次只取前N行，控制单次推送量便于调试
       -- V1.4 2026-07-16 单次推送上限由 5 调整为 100
@@ -254,8 +256,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                            ELSE
                             '0'
                         END ORDER_TYPE,
-                        -- 1.5 paymentTime 取支票表最后更新日期，不再取 CHECK_DATE
-                        TO_CHAR(TRUNC(MAX(AC.LAST_UPDATE_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
+                        -- 1.5 paymentTime 改为取支票表创建日期 CREATION_DATE
+                        TO_CHAR(TRUNC(MAX(AC.CREATION_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
                         CASE
                            WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
                                 NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
