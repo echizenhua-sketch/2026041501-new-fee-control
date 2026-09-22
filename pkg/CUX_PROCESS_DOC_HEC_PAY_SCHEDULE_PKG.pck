@@ -715,28 +715,48 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          X_RETURN_STATUS := 'E';
          X_MSG_DATA      := '校验付款计划维护安全性失败，INVOICE_ID=' || P_INVOICE_ID ||
                             '，ACTION=' || P_ACTION_CODE || '，错误：' || SQLERRM;
-   END VALIDATE_PAY_SCHEDULE_EDIT;
+   /*===============================================================
+     Program Name:   VALIDATE_PAY_SCHEDULE_SUMMARY
+     Author      :   liguanhua
+     Created     :   2026-07-16
+     Purpose     :   校验付款计划合并后金额及方向安全性
+     Parameters  :
+                  in     P_INVOICE_ID     -- AP发票ID
+                  out    X_RETURN_STATUS  -- 返回状态
+                  out    X_MSG_DATA       -- 返回消息
+     Return      :   无
+     Description :   贷项或负数发票允许负数计划行，普通正数发票拦截负数合并金额。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-16   echizen_hua       Creation
+     V1.1      2026-09-22   liguanhua         支持负数发票/冲销报销单放行负数付款计划
+   ===============================================================*/
    PROCEDURE VALIDATE_PAY_SCHEDULE_SUMMARY(P_INVOICE_ID    IN NUMBER,
                                             X_RETURN_STATUS OUT VARCHAR2,
                                             X_MSG_DATA      OUT VARCHAR2) IS
       L_MERGE_GROSS    NUMBER;
       L_MERGE_REMAIN   NUMBER;
       L_INVOICE_TYPE_LOOKUP_CODE AP_INVOICES_ALL.INVOICE_TYPE_LOOKUP_CODE%TYPE;
+      L_INVOICE_AMOUNT           NUMBER;
    -- VALIDATE_PAY_SCHEDULE_SUMMARY 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
       X_RETURN_STATUS := 'S';
       X_MSG_DATA      := NULL;
 
-      -- 1. 贷项发票标准付款计划允许为负数，普通发票仍继续执行负数防护。
-      SELECT MAX(AIA.INVOICE_TYPE_LOOKUP_CODE)
-        INTO L_INVOICE_TYPE_LOOKUP_CODE
+      -- 1. 贷项发票或发票本身金额为负数时（如负数报销单EXPENSE REPORT、MIXED冲销），允许负数付款计划；其余普通发票继续执行负数防护。
+      SELECT MAX(AIA.INVOICE_TYPE_LOOKUP_CODE),
+             NVL(MAX(AIA.INVOICE_AMOUNT), 0)
+        INTO L_INVOICE_TYPE_LOOKUP_CODE,
+             L_INVOICE_AMOUNT
         FROM AP_INVOICES_ALL AIA
        WHERE AIA.INVOICE_ID = P_INVOICE_ID;
 
-      IF L_INVOICE_TYPE_LOOKUP_CODE = 'CREDIT' THEN
-         LOG_PAY_SCHEDULE('贷项发票允许负数付款计划，INVOICE_ID=' || P_INVOICE_ID ||
+      IF L_INVOICE_TYPE_LOOKUP_CODE = 'CREDIT' OR L_INVOICE_AMOUNT < 0 THEN
+         LOG_PAY_SCHEDULE('贷项或负数发票允许负数付款计划，INVOICE_ID=' || P_INVOICE_ID ||
                           '，INVOICE_TYPE_LOOKUP_CODE=' ||
-                          L_INVOICE_TYPE_LOOKUP_CODE);
+                          L_INVOICE_TYPE_LOOKUP_CODE ||
+                          '，INVOICE_AMOUNT=' || L_INVOICE_AMOUNT);
          RETURN;
       END IF;
 
