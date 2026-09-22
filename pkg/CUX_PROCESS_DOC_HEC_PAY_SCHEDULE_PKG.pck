@@ -715,6 +715,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          X_RETURN_STATUS := 'E';
          X_MSG_DATA      := '校验付款计划维护安全性失败，INVOICE_ID=' || P_INVOICE_ID ||
                             '，ACTION=' || P_ACTION_CODE || '，错误：' || SQLERRM;
+   END VALIDATE_PAY_SCHEDULE_EDIT;
    /*===============================================================
      Program Name:   VALIDATE_PAY_SCHEDULE_SUMMARY
      Author      :   liguanhua
