@@ -39,7 +39,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.6     2026-07-16   echizen_hua 贷项单ATTRIBUTE3反冲发票也不回传费控
    *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
    *     V1.12    2026-08-20   echizen_hua CPS 新字段优先关联 APS.PAYMENT_NUM，空值时兼容 ATTRIBUTE2 历史关联
-     ===============================================================*/
+   *     V1.15    2026-09-22   liguanhua   借款单前缀防护(LA%/J%)避免误判DOC_TYPE；增加120902已付款业务幂等收敛
+      ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -222,6 +223,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.12    2026-08-20   echizen_hua  CPS 新字段优先关联 APS.PAYMENT_NUM，空值时兼容 ATTRIBUTE2 历史关联
    *     V1.13    2026-09-16   echizen_hua  排除冻结状态付款计划行(FROZEN_FLAG='Y')，杜绝到票冻结行被误回传导致120902死循环
    *     V1.14    2026-09-17   echizen_hua  PAYMENT_TIME 取值由 AC.LAST_UPDATE_DATE 改为 AC.CREATION_DATE
+   *     V1.15    2026-09-22   liguanhua    借款单前缀防护(LA%/J%)避免误判DOC_TYPE；增加120902已付款业务幂等收敛
      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
@@ -258,9 +260,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                         END ORDER_TYPE,
                         -- 1.5 paymentTime 改为取支票表创建日期 CREATION_DATE
                         TO_CHAR(TRUNC(MAX(AC.CREATION_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
+                        -- 1.5.1 V1.15 2026-09-22 liguanhua: 预付款且对私时增加借款单前缀校验(LA%/J%)，杜绝普通预付单因对私属性被误判为借款单报121005
                         CASE
                            WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
-                                NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
+                                NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' AND
+                                (NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'LA%' OR
+                                 NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'J%') THEN
                             'PREPAYMENT'
                            ELSE
                             'NOPREPAYMENT'
@@ -346,13 +351,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                                '0'
                            END,
                            AI.INVOICE_DATE,
-                           CASE
-                              WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
-                                   NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' THEN
-                               'PREPAYMENT'
-                              ELSE
-                               'NOPREPAYMENT'
-                           END
+                            -- 1.5.2 V1.15 2026-09-22 liguanhua: GROUP BY 与 SELECT 保持严格一致
+                            CASE
+                               WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
+                                    NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' AND
+                                    (NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'LA%' OR
+                                     NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'J%') THEN
+                                'PREPAYMENT'
+                               ELSE
+                                'NOPREPAYMENT'
+                            END
                  -- 1.9 合并 ATTRIBUTE2 后一对多关联会放大行数，按去重计数还原真实已付与已回传金额再比较
                  HAVING ROUND(SUM(AIP.AMOUNT) /
                               NULLIF(COUNT(DISTINCT CPS.INTERFACE_ID), 0),
@@ -544,36 +552,45 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                END IF;
                L_ERROR_MESSAGE := JSON_EXT.GET_STRING(L_DATA_ITEM, 'errorMessage');
 
-               -- 7.2 true 回写 SUCCESS；false 回写 ERROR 和接口业务错误信息
-               IF L_IS_SUCCESS = 'true' THEN
-                  L_RESULT_STATUS := 'SUCCESS';
-               ELSE
-                  L_RESULT_STATUS := 'ERROR';
-               END IF;
+                -- 7.2.1 V1.15 2026-09-22 liguanhua: 增加 120902 业务幂等识别
+                --       若接口返回 true，或返回 false 提示「120902-报销单已付款」，均视为费控已支付闭环
+                IF L_IS_SUCCESS = 'true' OR
+                   INSTR(NVL(L_ERROR_MESSAGE, '#'), '120902-报销单已付款') > 0 THEN
+                   L_RESULT_STATUS   := 'SUCCESS';
+                   L_SUCCESS_BIZ_CNT := L_SUCCESS_BIZ_CNT + 1;
+                ELSE
+                   L_RESULT_STATUS  := 'ERROR';
+                   L_FAIL_BIZ_CNT   := L_FAIL_BIZ_CNT + 1;
+                   L_FAIL_TOTAL_CNT := L_FAIL_TOTAL_CNT + 1;
+                END IF;
 
-               UPDATE CUX_PAYMENT_SCHEDULES CPS
-                  SET CPS.PAYMENT_RESULT_STATUS  = L_RESULT_STATUS,
-                      CPS.PAYMENT_RESULT_MESSAGE = L_ERROR_MESSAGE,
-                      CPS.LAST_UPDATE_DATE       = SYSDATE
-                WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
-                  AND CPS.SOURCE_CODE = G_DOC_SOURCE
-                  AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
-                  AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
-               L_ROW_UPDATE_COUNT := SQL%ROWCOUNT;
-               L_UPDATE_COUNT := L_UPDATE_COUNT + L_ROW_UPDATE_COUNT;
-               IF L_IS_SUCCESS = 'true' THEN
-                  L_SUCCESS_BIZ_CNT := L_SUCCESS_BIZ_CNT + 1;
-               ELSE
-                  L_FAIL_BIZ_CNT   := L_FAIL_BIZ_CNT + 1;
-                  L_FAIL_TOTAL_CNT := L_FAIL_TOTAL_CNT + 1;
-               END IF;
-               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
-                  P_MSG => '付款确认逐条回写，序号=' || L_RECORD_COUNT ||
-                           '，businessCode=' || L_BIZ_CODE ||
-                           '，isSuccess=' || L_IS_SUCCESS ||
-                           '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<空>') ||
-                           '，更新行数=' || L_ROW_UPDATE_COUNT,
-                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+                -- 7.2.2 状态回写：成功或120902收敛时同步对齐 CURRENT_PAY_AMOUNT，防止游标金额差异反复选出
+                UPDATE CUX_PAYMENT_SCHEDULES CPS
+                   SET CPS.PAYMENT_RESULT_STATUS  = L_RESULT_STATUS,
+                       CPS.PAYMENT_RESULT_MESSAGE = L_ERROR_MESSAGE,
+                       CPS.CURRENT_PAY_AMOUNT     = CASE
+                                                      WHEN L_RESULT_STATUS = 'SUCCESS' THEN
+                                                       NVL(CPS.CURRENT_PAY_AMOUNT, CPS.PAYMENT_AMOUNT)
+                                                      ELSE
+                                                       CPS.CURRENT_PAY_AMOUNT
+                                                    END,
+                       CPS.LAST_UPDATE_DATE       = SYSDATE
+                 WHERE NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = L_BIZ_CODE
+                   AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                   AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
+                   AND NVL(CPS.PAYMENT_RESULT_STATUS, 'ERROR') <> 'SUCCESS';
+                L_ROW_UPDATE_COUNT := SQL%ROWCOUNT;
+                L_UPDATE_COUNT := L_UPDATE_COUNT + L_ROW_UPDATE_COUNT;
+
+                -- 7.2.3 记录回写明细日志
+                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                   P_MSG => '付款确认逐条回写，序号=' || L_RECORD_COUNT ||
+                            '，businessCode=' || L_BIZ_CODE ||
+                            '，isSuccess=' || L_IS_SUCCESS ||
+                            '，resultStatus=' || L_RESULT_STATUS ||
+                            '，errorMessage=' || NVL(L_ERROR_MESSAGE, '<空>') ||
+                            '，更新行数=' || L_ROW_UPDATE_COUNT,
+                   P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
 
                -- 7.3 接口调用成功时日志状态为成功，保留完整单条响应 CLOB
                HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
