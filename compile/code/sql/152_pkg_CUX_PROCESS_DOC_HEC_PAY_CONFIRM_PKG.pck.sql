@@ -40,6 +40,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.10    2026-07-22   echizen_hua 贷项反冲排除仅限 CREDIT 接口发票，避免未结初始化 ATTRIBUTE3 误伤
    *     V1.12    2026-08-20   echizen_hua CPS 新字段优先关联 APS.PAYMENT_NUM，空值时兼容 ATTRIBUTE2 历史关联
    *     V1.15    2026-09-22   liguanhua   借款单前缀防护(LA%/J%)避免误判DOC_TYPE；增加120902已付款业务幂等收敛
+   *     V1.16    2026-09-22   liguanhua   公私标识与DOC_TYPE改从接口表(CUX_CHECKS_REQUEST_H/CUX_REIMB_INVOICE_H)溯源，杜绝标准表被改污染
       ===============================================================*/
    -- vinsion@2026-06-02 新增参数：P_BUSINESS_CODE 业务单据号，为空全查询
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
@@ -224,7 +225,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
    *     V1.13    2026-09-16   echizen_hua  排除冻结状态付款计划行(FROZEN_FLAG='Y')，杜绝到票冻结行被误回传导致120902死循环
    *     V1.14    2026-09-17   echizen_hua  PAYMENT_TIME 取值由 AC.LAST_UPDATE_DATE 改为 AC.CREATION_DATE
    *     V1.15    2026-09-22   liguanhua    借款单前缀防护(LA%/J%)避免误判DOC_TYPE；增加120902已付款业务幂等收敛
-     ===============================================================*/
+   *     V1.16    2026-09-22   liguanhua    公私标识与DOC_TYPE改从接口表(CUX_CHECKS_REQUEST_H/CUX_REIMB_INVOICE_H)溯源，杜绝标准表被改污染
+      ===============================================================*/
    PROCEDURE SYNC_PAYMENT_CONFIRM(ERRBUF           OUT NOCOPY VARCHAR2,
                                   RETCODE          OUT NOCOPY VARCHAR2,
                                   P_BUSINESS_CODE  IN VARCHAR2 DEFAULT NULL) IS
@@ -252,20 +254,49 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
            FROM (SELECT NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) BUSINESS_CODE,
                         PF.ATTRIBUTE2 EMPLOYEE_ID,
                         HOU.SHORT_CODE DOCUMENT_COMPANY_CODE,
+                        -- 1.5.1 V1.16 2026-09-22 liguanhua: 公私标识改从接口表溯源读取(CUX_CHECKS_REQUEST_H/CUX_REIMB_INVOICE_H)，杜绝标准表被改污染
                         CASE
-                           WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
+                           WHEN COALESCE(
+                                  (SELECT CRH.ATTRIBUTE12
+                                     FROM CUX_CHECKS_REQUEST_H CRH
+                                    WHERE (CRH.CHECK_REQUEST_NUMBER = AI.INVOICE_NUM OR
+                                           CRH.CHECK_REQUEST_NUMBER = NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) OR
+                                           CRH.INVOICE_NUM = AI.INVOICE_NUM)
+                                      AND ROWNUM = 1),
+                                  (SELECT RH.ATTRIBUTE12
+                                     FROM CUX_REIMB_INVOICE_H RH
+                                    WHERE (RH.INVOICE_NUM = AI.INVOICE_NUM OR
+                                           RH.INVOICE_NUM = NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) OR
+                                           RH.ATTRIBUTE3 = AI.INVOICE_NUM)
+                                      AND RH.SOURCE = G_DOC_SOURCE
+                                      AND ROWNUM = 1),
+                                  AI.ATTRIBUTE12,
+                                  '0') = '1' THEN
                             '1'
                            ELSE
                             '0'
                         END ORDER_TYPE,
                         -- 1.5 paymentTime 改为取支票表创建日期 CREATION_DATE
                         TO_CHAR(TRUNC(MAX(AC.CREATION_DATE)), 'YYYY-MM-DD') PAYMENT_TIME,
-                        -- 1.5.1 V1.15 2026-09-22 liguanhua: 预付款且对私时增加借款单前缀校验(LA%/J%)，杜绝普通预付单因对私属性被误判为借款单报121005
+                        -- 1.5.2 V1.16 2026-09-22 liguanhua: 预付款单据且接口表标识为对私时判定为借款单 PREPAYMENT，其余均为 NOPREPAYMENT
                         CASE
                            WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
-                                NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' AND
-                                (NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'LA%' OR
-                                 NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'J%') THEN
+                                COALESCE(
+                                  (SELECT CRH.ATTRIBUTE12
+                                     FROM CUX_CHECKS_REQUEST_H CRH
+                                    WHERE (CRH.CHECK_REQUEST_NUMBER = AI.INVOICE_NUM OR
+                                           CRH.CHECK_REQUEST_NUMBER = NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) OR
+                                           CRH.INVOICE_NUM = AI.INVOICE_NUM)
+                                       AND ROWNUM = 1),
+                                  (SELECT RH.ATTRIBUTE12
+                                     FROM CUX_REIMB_INVOICE_H RH
+                                    WHERE (RH.INVOICE_NUM = AI.INVOICE_NUM OR
+                                           RH.INVOICE_NUM = NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) OR
+                                           RH.ATTRIBUTE3 = AI.INVOICE_NUM)
+                                      AND RH.SOURCE = G_DOC_SOURCE
+                                      AND ROWNUM = 1),
+                                  AI.ATTRIBUTE12,
+                                  '0') = '0' THEN
                             'PREPAYMENT'
                            ELSE
                             'NOPREPAYMENT'
@@ -344,23 +375,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_CONFIRM_PKG" IS
                   GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
                            PF.ATTRIBUTE2,
                            HOU.SHORT_CODE,
-                           CASE
-                              WHEN NVL(AI.ATTRIBUTE12, '0') = '1' THEN
-                               '1'
-                              ELSE
-                               '0'
-                           END,
-                           AI.INVOICE_DATE,
-                            -- 1.5.2 V1.15 2026-09-22 liguanhua: GROUP BY 与 SELECT 保持严格一致
-                            CASE
-                               WHEN AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT' AND
-                                    NVL(TRIM(AI.ATTRIBUTE12), '#') = '0' AND
-                                    (NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'LA%' OR
-                                     NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) LIKE 'J%') THEN
-                                'PREPAYMENT'
-                               ELSE
-                                'NOPREPAYMENT'
-                            END
+                           AI.INVOICE_NUM,
+                           AI.INVOICE_TYPE_LOOKUP_CODE,
+                           AI.ATTRIBUTE12,
+                           AI.INVOICE_DATE
                  -- 1.9 合并 ATTRIBUTE2 后一对多关联会放大行数，按去重计数还原真实已付与已回传金额再比较
                  HAVING ROUND(SUM(AIP.AMOUNT) /
                               NULLIF(COUNT(DISTINCT CPS.INTERFACE_ID), 0),
