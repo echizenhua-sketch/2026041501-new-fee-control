@@ -24,6 +24,7 @@
  REM 1.3.3    2026-08-13   echizen_hua       ①GL_PERIOD加ADJUSTMENT_PERIOD_FLAG过滤；②VP锁定加HOLD_FLAG+正向行过滤；③收款号含反冲历史取最大序号；④ATTRIBUTE15限DEDPAY；⑤AP侧前置校验(PREPAY/DUE_DATE/银行账户)；⑥HFM SHORT_CODE加TRIM
  REM 1.5      2026-08-19   echizen_hua       MAIN统一编排应付/预付抵充；业务失败继续下一路径并返回警告1，仅ORA/公共环境异常返回错误2
   REM 1.5.2    2026-09-16   echizen_hua       优化客户 BILL_TO 收单地点获取逻辑：有效状态优先 -> 主地点(PRIMARY_FLAG='Y')优先 -> 最新 SITE_USE_ID 兜底
+  REM 1.6.2    2026-09-23   echizen_hua       优化金额一致性闸门错误提示：细化发票付款计划暂挂/冻结(HOLD_FLAG=Y)原因与金额明细，消除模糊的超额报错
   
   REM **************************************************************************/
 
@@ -50,6 +51,7 @@
  *     V1.5     2026-08-19   echizen_hua       MAIN统一编排应付/预付路径并汇总返回状态
  *     V1.5.1   2026-08-19   echizen_hua       公司预校验异常消息入FND消息栈，确保ERRBUF保留具体原因
   *     V1.5.2   2026-09-16   echizen_hua       优化客户 BILL_TO 收单地点获取逻辑：优先取有效主地点，无主地点取最新地点兜底
+  *     V1.6.2   2026-09-23   echizen_hua       优化金额一致性闸门错误提示：明确体现发票付款计划暂挂/冻结(HOLD_FLAG=Y)原因
   ===============================================================*/
 
   PROCEDURE MAIN(ERRBUF   OUT VARCHAR2,
@@ -108,6 +110,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.5.1    2026-08-19   echizen_hua       公司预校验异常消息入FND消息栈，避免HANDLE_EXCEPTIONS覆盖具体原因
   REM 1.6      2026-08-25   echizen_hua       增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   REM 1.6.1    2026-08-26   echizen_hua       预付抵充生成收款单备注去掉预付二字，统一为'抵充货款：'
+  REM 1.6.2    2026-09-23   echizen_hua       优化金额一致性闸门错误提示：细化发票付款计划暂挂/冻结(HOLD_FLAG=Y)原因与金额明细，消除模糊的超额报错
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -1293,9 +1296,11 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     L_OU_ID          NUMBER; -- 账套→OU 映射后的 ORGANIZATION_ID
     L_CUSTOMER_CODE  AR_CUSTOMERS.CUSTOMER_NUMBER%TYPE; -- 客户编码（AP_INVOICES_ALL.ATTRIBUTE15）
     L_VENDOR_NAME    PO_VENDORS.VENDOR_NAME%TYPE; -- AP 发票供应商名称（用于映射表匹配）
-    L_AP_INVOICE_ID  NUMBER; -- 定位到的 AP 发票 ID
-    L_AP_REMAINING   NUMBER; -- AP 发票未付金额（仅含正向待付+非冻结行，V1.3.3）
-    L_GATE_FAIL_MSG  VARCHAR2(1000); -- 金额一致性闸门失败信息
+    L_AP_INVOICE_ID      NUMBER; -- 定位到的 AP 发票 ID
+    L_AP_REMAINING       NUMBER; -- AP 发票非冻结可用未付金额（仅含正向待付+非冻结行，V1.3.3）
+    L_AP_HOLD_AMOUNT     NUMBER; -- AP 发票正向暂挂/冻结未付金额（HOLD_FLAG='Y'，V1.6.2）
+    L_AP_TOTAL_REMAINING NUMBER; -- AP 发票正向总未付金额（含冻结+非冻结，V1.6.2）
+    L_GATE_FAIL_MSG      VARCHAR2(1000); -- 金额一致性闸门失败信息
     -- V1.3.3 AP 侧前置校验变量（PREPAY/DUE_DATE/币种/银行账户，前置到收款创建之前）
     L_PRE_PREPAY_CNT NUMBER;   -- 前置 PREPAY 检查计数
     L_PRE_DUE_DATE   DATE;     -- 前置 DUE_DATE（来自游标 SCHEDULE_DUE_DATE）
@@ -1416,6 +1421,9 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       L_CUSTOMER_CODE              := NULL;
       L_VENDOR_NAME                := NULL;
       L_AP_INVOICE_ID              := NULL;
+      L_AP_REMAINING               := NULL;
+      L_AP_HOLD_AMOUNT             := NULL;
+      L_AP_TOTAL_REMAINING         := NULL;
       L_REMITTANCE_BANK_ACCOUNT_ID := NULL;
       L_SITE_USE_ID                := NULL;
       L_CASH_RECEIPT_ID            := NULL;
@@ -1662,26 +1670,55 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       --     AP 未付金额（仅计正向待付+非冻结行，与 VP 锁定口径一致）；
       --     相等为全额抵充、小于为部分抵充（允许）、大于整票拒绝。
       --     V1.3.3 2026-08-13 AP_REMAINING 过滤口径与 VP 锁定游标对齐（> 0 且 HOLD_FLAG='N'）。
+      --     V1.6.2 2026-09-23 优化错误提示：细化发票付款计划暂挂/冻结(HOLD_FLAG='Y')原因与金额明细。
       IF L_ROW_ERR IS NULL AND L_GATE_FAIL_MSG IS NULL THEN
         BEGIN
-          SELECT NVL(SUM(APS.AMOUNT_REMAINING), 0)
-            INTO L_AP_REMAINING
+          -- 4.7.0 一次性统计正向非冻结、正向暂挂冻结(HOLD_FLAG='Y')及正向总未付金额
+          SELECT NVL(SUM(CASE WHEN NVL(APS.HOLD_FLAG, 'N') = 'N' THEN APS.AMOUNT_REMAINING ELSE 0 END), 0),
+                 NVL(SUM(CASE WHEN NVL(APS.HOLD_FLAG, 'N') = 'Y' THEN APS.AMOUNT_REMAINING ELSE 0 END), 0),
+                 NVL(SUM(APS.AMOUNT_REMAINING), 0)
+            INTO L_AP_REMAINING,
+                 L_AP_HOLD_AMOUNT,
+                 L_AP_TOTAL_REMAINING
             FROM AP_PAYMENT_SCHEDULES_ALL APS
            WHERE APS.INVOICE_ID = L_AP_INVOICE_ID
              AND APS.ORG_ID = L_OU_ID
-             AND NVL(APS.AMOUNT_REMAINING, 0) > 0
-             AND NVL(APS.HOLD_FLAG, 'N') = 'N';
+             AND NVL(APS.AMOUNT_REMAINING, 0) > 0;
 
+          -- 4.7.1 闸门校验：若本次计划抵充金额超出正向非冻结可用余额，按原因细化报错
           IF ROUND(L_THIS_VP_AMOUNT, 2) > ROUND(L_AP_REMAINING, 2) THEN
-            L_GATE_FAIL_MSG := '金额一致性闸门失败（超额抵充），整票拒绝：本次计划抵充金额=' ||
-                               L_THIS_VP_AMOUNT || '，AP 未付金额（正向非冻结）=' ||
-                               L_AP_REMAINING || '，超额=' ||
-                               ROUND(L_THIS_VP_AMOUNT - L_AP_REMAINING, 2) ||
-                               '，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM;
+            -- 4.7.1.1 场景A：总未付金额充足，但因存在暂挂冻结(HOLD_FLAG=Y)导致非冻结可用不足
+            IF NVL(L_AP_HOLD_AMOUNT, 0) > 0 AND ROUND(L_THIS_VP_AMOUNT, 2) <= ROUND(L_AP_TOTAL_REMAINING, 2) THEN
+              L_GATE_FAIL_MSG := '金额一致性闸门拦截（发票付款计划存在暂挂/冻结），整票拒绝：本次计划抵充金额=' ||
+                                 L_THIS_VP_AMOUNT ||
+                                 '，AP非冻结可用未付金额=' || L_AP_REMAINING ||
+                                 '，AP暂挂冻结未付金额=' || L_AP_HOLD_AMOUNT ||
+                                 '（总未付=' || L_AP_TOTAL_REMAINING || '）' ||
+                                 '，因发票付款计划处于暂挂/冻结状态(HOLD_FLAG=Y)无法抵充，请检查费控端或EBS付款计划暂挂原因' ||
+                                 '，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM;
+            -- 4.7.1.2 场景B：既有暂挂冻结金额，且总未付金额亦不足抵充金额
+            ELSIF NVL(L_AP_HOLD_AMOUNT, 0) > 0 THEN
+              L_GATE_FAIL_MSG := '金额一致性闸门失败（超额抵充且发票存在暂挂/冻结），整票拒绝：本次计划抵充金额=' ||
+                                 L_THIS_VP_AMOUNT ||
+                                 '，AP非冻结可用未付金额=' || L_AP_REMAINING ||
+                                 '，AP暂挂冻结未付金额=' || L_AP_HOLD_AMOUNT ||
+                                 '（总未付=' || L_AP_TOTAL_REMAINING || '）' ||
+                                 '，超额=' || ROUND(L_THIS_VP_AMOUNT - L_AP_REMAINING, 2) ||
+                                 '，发票存在暂挂/冻结(HOLD_FLAG=Y)且可用金额不足' ||
+                                 '，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM;
+            -- 4.7.1.3 场景C：无任何暂挂冻结，纯粹是AP未付金额不足（超额抵充）
+            ELSE
+              L_GATE_FAIL_MSG := '金额一致性闸门失败（超额抵充），整票拒绝：本次计划抵充金额=' ||
+                                 L_THIS_VP_AMOUNT || '，AP 未付金额（正向非冻结）=' ||
+                                 L_AP_REMAINING || '，超额=' ||
+                                 ROUND(L_THIS_VP_AMOUNT - L_AP_REMAINING, 2) ||
+                                 '，INVOICE_NUM=' || T_DATA(IDX).INVOICE_NUM;
+            END IF;
             LOG_MSG(L_GATE_FAIL_MSG);
           END IF;
         EXCEPTION
           WHEN OTHERS THEN
+            -- 4.7.2 查询异常记录日志并报错阻断
             L_GATE_FAIL_MSG := '金额一致性闸门查询失败：' || SQLERRM || '，INVOICE_NUM=' ||
                                T_DATA(IDX).INVOICE_NUM;
             LOG_MSG(L_GATE_FAIL_MSG);
@@ -2127,6 +2164,12 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                    WHERE APS.INVOICE_ID = AIA.INVOICE_ID
                      AND NVL(APS.AMOUNT_REMAINING, 0) > 0
                      AND NVL(APS.HOLD_FLAG, 'N') = 'N'), 0) PAY_REMAINING,
+             -- 正向冻结金额（HOLD_FLAG='Y'，V1.6.2）
+             NVL((SELECT SUM(APS.AMOUNT_REMAINING)
+                    FROM AP_PAYMENT_SCHEDULES_ALL APS
+                   WHERE APS.INVOICE_ID = AIA.INVOICE_ID
+                     AND NVL(APS.AMOUNT_REMAINING, 0) > 0
+                     AND NVL(APS.HOLD_FLAG, 'N') = 'Y'), 0) PAY_HOLD_AMOUNT,
              -- 已核销金额（PREPAY 分配，口径与 GET_PREPAY_REMAIN 对齐）
              NVL((SELECT ABS(SUM(AID.AMOUNT))
                     FROM AP_INVOICE_DISTRIBUTIONS_ALL AID2,
@@ -2327,21 +2370,41 @@ END CUX_REIMB_PAY_TO_REC_PKG;
           L_MAX_ALLOW    := LEAST(ROUND(NVL(T_DATA(IDX).PAY_REMAINING, 0), 2),
                                   L_APPLY_REMAIN);
 
-          -- 只允许全额抵充：计划聚合 = AP 发票额 = 付款余额（2026-08-18 决议）
+          -- 3.4.1 只允许全额抵充：计划聚合 = AP 发票额 = 付款余额（2026-08-18 决议）
+          --       V1.6.2 2026-09-23 优化错误提示：细化发票付款计划暂挂/冻结(HOLD_FLAG='Y')原因与金额明细。
           IF ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT, 2) <>
              ROUND(NVL(T_DATA(IDX).AP_INVOICE_AMOUNT, 0), 2)
              OR ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT, 2) <>
                 ROUND(NVL(T_DATA(IDX).PAY_REMAINING, 0), 2) THEN
-            L_GATE_FAIL_MSG := '预付抵充仅支持全额抵充，三方金额不一致：计划聚合=' ||
-                               T_DATA(IDX).SCHEDULE_PAY_AMOUNT ||
-                               '，AP发票金额=' || T_DATA(IDX).AP_INVOICE_AMOUNT ||
-                               '，AP付款余额=' || T_DATA(IDX).PAY_REMAINING;
+            -- 3.4.1.1 若存在暂挂/冻结金额且加上冻结金额后总额匹配，明确提示暂挂状态
+            IF NVL(T_DATA(IDX).PAY_HOLD_AMOUNT, 0) > 0 AND
+               ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT, 2) <=
+               ROUND(NVL(T_DATA(IDX).PAY_REMAINING, 0) + T_DATA(IDX).PAY_HOLD_AMOUNT, 2) THEN
+              L_GATE_FAIL_MSG := '预付抵充仅支持全额抵充，发票付款计划存在暂挂/冻结：计划聚合=' ||
+                                 T_DATA(IDX).SCHEDULE_PAY_AMOUNT ||
+                                 '，AP发票金额=' || T_DATA(IDX).AP_INVOICE_AMOUNT ||
+                                 '，AP非冻结付款余额=' || T_DATA(IDX).PAY_REMAINING ||
+                                 '，AP暂挂冻结未付金额=' || T_DATA(IDX).PAY_HOLD_AMOUNT ||
+                                 '，因发票付款计划处于暂挂/冻结状态(HOLD_FLAG=Y)无法抵充，请检查费控端或EBS付款计划暂挂原因' ||
+                                 '，AP发票号=' || T_DATA(IDX).EMS_CHECK_NUM;
+            -- 3.4.1.2 其它金额不一致场景
+            ELSE
+              L_GATE_FAIL_MSG := '预付抵充仅支持全额抵充，三方金额不一致：计划聚合=' ||
+                                 T_DATA(IDX).SCHEDULE_PAY_AMOUNT ||
+                                 '，AP发票金额=' || T_DATA(IDX).AP_INVOICE_AMOUNT ||
+                                 '，AP付款余额=' || T_DATA(IDX).PAY_REMAINING ||
+                                 CASE WHEN NVL(T_DATA(IDX).PAY_HOLD_AMOUNT, 0) > 0
+                                      THEN '，AP暂挂冻结金额=' || T_DATA(IDX).PAY_HOLD_AMOUNT ELSE '' END;
+            END IF;
             LOG_MSG(L_GATE_FAIL_MSG);
           ELSIF ROUND(T_DATA(IDX).SCHEDULE_PAY_AMOUNT, 2) > L_MAX_ALLOW THEN
+            -- 3.4.2 超过双口径上限报错
             L_GATE_FAIL_MSG := '本次抵充金额超过可用上限（双口径），抵充金额=' ||
                                T_DATA(IDX).SCHEDULE_PAY_AMOUNT ||
                                '，付款余额=' || T_DATA(IDX).PAY_REMAINING ||
-                               '，核销余额=' || L_APPLY_REMAIN;
+                               '，核销余额=' || L_APPLY_REMAIN ||
+                               CASE WHEN NVL(T_DATA(IDX).PAY_HOLD_AMOUNT, 0) > 0
+                                    THEN '，AP暂挂冻结金额=' || T_DATA(IDX).PAY_HOLD_AMOUNT ELSE '' END;
             LOG_MSG(L_GATE_FAIL_MSG);
           END IF;
         END IF;
