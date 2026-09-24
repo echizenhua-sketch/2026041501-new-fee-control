@@ -111,6 +111,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.6      2026-08-25   echizen_hua       增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   REM 1.6.1    2026-08-26   echizen_hua       预付抵充生成收款单备注去掉预付二字，统一为'抵充货款：'
   REM 1.6.2    2026-09-23   echizen_hua       优化金额一致性闸门错误提示：细化发票付款计划暂挂/冻结(HOLD_FLAG=Y)原因与金额明细，消除模糊的超额报错
+  REM 1.6.3    2026-09-24   echizen_hua       修复 CPS 计划抵充金额游标重复累加已被解冻更新行替代的历史初始冻结行 Bug，排除接口 ERROR 行
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -1196,6 +1197,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   --- Last creation date：   2026-08-12
   --- Update History    ：   2026-08-19 V1.5.1 公司预校验异常消息入FND消息栈
   ---                        2026-08-25 V1.6 增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
+  ---                        2026-09-24 V1.6.3 修复 CPS 计划抵充金额游标重复累加已被解冻更新行替代的历史初始冻结行 Bug，排除接口 ERROR 行
   -----------------------------------------------------------------------
   PROCEDURE PROCESS_REQUEST(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                             P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -1249,10 +1251,22 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                                 ORDER BY RIH.INVOICE_INTERFACE_ID) RN
         FROM (SELECT CPS.EXPENSE_DOC_NUM,
                      CPS.ORG_ID,
+                     -- 1.1 V1.6.3 2026-09-24 聚合计划抵充金额：排除接口报错行及已被解冻更新行替代的历史初始冻结行
                      SUM(CPS.PAYMENT_AMOUNT) SCHEDULE_PAY_AMOUNT,
                      MIN(CPS.DUE_DATE)       SCHEDULE_DUE_DATE
                 FROM CUX_PAYMENT_SCHEDULES CPS
                WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                 -- 1.2 排除接口处理失败行，避免重推异常流水影响金额计算
+                 AND NVL(CPS.INT_STATUS, 'COMPLETED') <> 'ERROR'
+                 -- 1.3 排除已被后续解冻更新行(UPDATE_FLAG=Y)替代的历史初始冻结行(UPDATE_FLAG=N & FROZEN_FLAG=Y)，防止金额成倍累加
+                 AND NOT (CPS.UPDATE_FLAG = 'N' AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
+                          AND EXISTS (SELECT 1
+                                        FROM CUX_PAYMENT_SCHEDULES CPS2
+                                       WHERE CPS2.EXPENSE_DOC_NUM = CPS.EXPENSE_DOC_NUM
+                                         AND CPS2.ORG_ID = CPS.ORG_ID
+                                         AND CPS2.ATTRIBUTE2 = 'DEDPAY'
+                                         AND CPS2.UPDATE_FLAG = 'Y'
+                                         AND NVL(CPS2.INT_STATUS, 'COMPLETED') <> 'ERROR'))
                GROUP BY CPS.EXPENSE_DOC_NUM, CPS.ORG_ID) PS,
              CUX_REIMB_INVOICE_H RIH
        WHERE RIH.INVOICE_NUM = PS.EXPENSE_DOC_NUM
@@ -2124,6 +2138,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   V1.5      2026-08-19   echizen_hua      业务全败由错误2调整为警告1
   V1.6      2026-08-25   echizen_hua      增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   V1.6.1    2026-08-26   echizen_hua      预付抵充生成收款单备注去掉预付二字，统一为'抵充货款：'
+  V1.6.3    2026-09-24   echizen_hua      修复 CPS 计划抵充金额游标重复累加已被解冻更新行替代的历史初始冻结行 Bug，排除接口 ERROR 行
   ---------------------------------------------------------------
   与应付路径的差异（依据方案文档第8章，均经PROD/UAT实测）：
   1) CPS.EXPENSE_DOC_NUM存CHECK_REQUEST_NUMBER，经CRH取EMS_CHECK_NUM定位AP预付发票；
@@ -2188,10 +2203,22 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                      AND AIP.INVOICE_ID = AIA.INVOICE_ID), 0) PAID_VP_AMOUNT
         FROM (SELECT CPS.EXPENSE_DOC_NUM,
                      CPS.ORG_ID,
+                     -- 1.1 V1.6.3 2026-09-24 聚合计划抵充金额：排除接口报错行及已被解冻更新行替代的历史初始冻结行
                      SUM(CPS.PAYMENT_AMOUNT) SCHEDULE_PAY_AMOUNT,
                      MIN(CPS.DUE_DATE)       SCHEDULE_DUE_DATE
                 FROM CUX_PAYMENT_SCHEDULES CPS
                WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                 -- 1.2 排除接口处理失败行，避免重推异常流水影响金额计算
+                 AND NVL(CPS.INT_STATUS, 'COMPLETED') <> 'ERROR'
+                 -- 1.3 排除已被后续解冻更新行(UPDATE_FLAG=Y)替代的历史初始冻结行(UPDATE_FLAG=N & FROZEN_FLAG=Y)，防止金额成倍累加
+                 AND NOT (CPS.UPDATE_FLAG = 'N' AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
+                          AND EXISTS (SELECT 1
+                                        FROM CUX_PAYMENT_SCHEDULES CPS2
+                                       WHERE CPS2.EXPENSE_DOC_NUM = CPS.EXPENSE_DOC_NUM
+                                         AND CPS2.ORG_ID = CPS.ORG_ID
+                                         AND CPS2.ATTRIBUTE2 = 'DEDPAY'
+                                         AND CPS2.UPDATE_FLAG = 'Y'
+                                         AND NVL(CPS2.INT_STATUS, 'COMPLETED') <> 'ERROR'))
                GROUP BY CPS.EXPENSE_DOC_NUM, CPS.ORG_ID) PS,
              CUX_CHECKS_REQUEST_H CRH,
              HR_OPERATING_UNITS   HOU,
