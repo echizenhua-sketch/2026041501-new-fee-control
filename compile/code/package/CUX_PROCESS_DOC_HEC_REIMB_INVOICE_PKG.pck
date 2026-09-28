@@ -46,6 +46,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V3.9     2026-08-26  echizen_hua      MATCH_QUANTITY 为空时自动匹配符合条件的正向与负向退货事务（先正后负），扩展 GET_AUTO_RETURN_LINES 支持 PO/物料过滤
    *     V4.0     2026-09-04  liguanhua        方案B：无 PO 匹配成功行且发票类型为 CREDIT 时，若单据为纯费用冲销单（无税），写入 AP 接口时将发票类型转为 EXPENSE REPORT，避免触发系统级采购税推导规则带出默认税行导致头行金额不一致暂挂(LINE VARIANCE)。
    *     V4.1     2026-09-16  liguanhua        对公收款单（ATTRIBUTE1 为对公收款单或发票号以 AR 开头）强制排除 PO 匹配逻辑，即使发票头存在接收起止日期亦直接进入费用报销路径，跳过负数 PO 预检，避免误判为采购接收匹配导致 1042 报错。
+   *     V4.2     2026-09-28  liguanhua        应付发票生成接口中 INVOICE_DATE、GOODS_RECEIVED_DATE、INVOICE_RECEIVED_DATE、TERMS_DATE 赋值逻辑与 GL_DATE 对齐取 R_INVOICES_H.GL_DATE。
    *===============================================================*/
 
 /*===============================================================
@@ -4604,7 +4605,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                (V_IFACE_INVOICE_ID,
                 R_INVOICES_H.INVOICE_NUM,
                 L_INVOICE_TYPE_LOOKUP_CODE,
-                R_INVOICES_H.INVOICE_DATE,
+                -- V4.2 2026-09-28 liguanhua: 应付发票头 INVOICE_DATE 赋值逻辑与 GL_DATE 对齐取 R_INVOICES_H.GL_DATE
+                R_INVOICES_H.GL_DATE,
                 L_VENDOR_ID,
                 V_VENDOR_CODE,
                 V_VENDOR_NAME,
@@ -4631,11 +4633,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 FND_GLOBAL.CONC_REQUEST_ID,
                 NVL(V_PAYMENT_METHOD_CODE, NULL),
                 NULL,
-                R_INVOICES_H.INVOICE_DATE,
-                R_INVOICES_H.INVOICE_DATE,
+                -- V4.2 2026-09-28 liguanhua: 发票头 GOODS_RECEIVED_DATE/INVOICE_RECEIVED_DATE/TERMS_DATE 与 GL_DATE 对齐取 GL_DATE
+                R_INVOICES_H.GL_DATE,
+                R_INVOICES_H.GL_DATE,
                 R_INVOICES_H.GL_DATE,
                 R_INVOICES_H.ORG_ID,
-                R_INVOICES_H.INVOICE_DATE,
+                R_INVOICES_H.GL_DATE,
                 V_DOC_CATEGORY_CODE,
                 NULL,
                 CASE WHEN V_BUDGET_DETAIL_PROFILE = 'Y' THEN NULL ELSE R_INVOICES_H.OPP_NAME END,
