@@ -17,6 +17,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
       1.01  2026-08-12  echizen_hua  抵充货款(DEDPAY)计划付款行维度HFM排除
       1.02  2026-09-09  echizen_hua  修复远端DBLink INSERT调用本地函数引发ORA-00904
       1.03  2026-09-23  echizen_hua  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
+      1.04  2026-09-29  liguanhua    恢复费控冻结付款行门禁；新增费控付款计划行级关联门禁 CHECK_HEC_SCHEDULE_LINK
   ==================================================*/
 
   /*==================================================
@@ -47,6 +48,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
   *     V1.3     2026-08-27   ECHIZEN_HUA     优化预付款与4类采购单据提取真实成本中心与费用编码
   *     V1.4     2026-08-31   ECHIZEN_HUA     费控发票门禁：CPS 未全部 COMPLETED/SUCCESS 时禁止推资金，防止默认付款计划被过早支付
   *     V1.5     2026-09-09   ECHIZEN_HUA     银行联行号清洗：游标提取、反查与写入资金接口表处清洗不可见空白字符(Tab/空格/换行)
+  *     V1.6     2026-09-29   LIGUANHUA       费控付款计划行级关联门禁：关联缺失即拦截（fail-closed），快码 CUX_AP_SCHE_HFM_NOLINK_EXC 人工放行；
+  *                                           恢复 2026-09-16 费控冻结付款行门禁（PROD 2026-09-23 发布时丢失）
   ===============================================================*/
 
   /*===============================================================
@@ -64,6 +67,30 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
     V1.0      2026-09-09   李光华            Creation
   ===============================================================*/
   FUNCTION CLEAN_BANK_NUM(P_BANK_NUM IN VARCHAR2) RETURN VARCHAR2;
+
+  /*===============================================================
+    Program Name:   CHECK_HEC_SCHEDULE_LINK
+    Author      :   liguanhua
+    Created     :   2026-09-29
+    Purpose     :   费控付款计划行级关联门禁：判断付款计划行能否推送资金系统
+    Parameters  :
+                 in     P_INVOICE_NUM   -- AP 发票号（= CUX_PAYMENT_SCHEDULES.EXPENSE_DOC_NUM）
+                 in     P_PAYMENT_NUM   -- AP 付款计划期号 AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM
+                 in     P_ATTRIBUTE2    -- AP 付款计划 ATTRIBUTE2（费控计划付款行 SOURCE_ID，多个以 - 拼接）
+    Return      :   Y -- 非费控发票，或已关联到非冻结且已完成的费控计划付款行，可推送
+                    W -- 关联缺失但命中快码 CUX_AP_SCHE_HFM_NOLINK_EXC 白名单，人工放行
+                    N -- 费控发票且关联缺失，禁止推送（fail-closed，异常也返回 N）
+    Description :   关联口径与冻结门禁一致：CPS.APS_PAYMENT_NUM 非空时按期号精确关联；
+                    为空时按 ATTRIBUTE2 以 - 分段匹配 SOURCE_ID，或等于 PLANNED_PAYMENT_ID。
+                    白名单快码 MEANING 维护为「发票号-期号」，如 BG260800886-2。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V1.0      2026-09-29   liguanhua         Creation
+  ===============================================================*/
+  FUNCTION CHECK_HEC_SCHEDULE_LINK(P_INVOICE_NUM IN VARCHAR2,
+                                   P_PAYMENT_NUM IN NUMBER,
+                                   P_ATTRIBUTE2  IN VARCHAR2) RETURN VARCHAR2;
 
   PROCEDURE MAIN_PUSH_SCHEDULE(ERRBUF           OUT VARCHAR2,
                                RETCODE          OUT VARCHAR2,
@@ -106,6 +133,85 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
       -- 1.1 异常兜底返回首尾去空格值，确保不抛出异常阻断业务
       RETURN TRIM(P_BANK_NUM);
   END CLEAN_BANK_NUM;
+
+  /*===============================================================
+    Program Name:   CHECK_HEC_SCHEDULE_LINK
+    Author      :   liguanhua
+    Created     :   2026-09-29
+    Purpose     :   费控付款计划行级关联门禁：判断付款计划行能否推送资金系统
+    Parameters  :
+                 in     P_INVOICE_NUM   -- AP 发票号（= CUX_PAYMENT_SCHEDULES.EXPENSE_DOC_NUM）
+                 in     P_PAYMENT_NUM   -- AP 付款计划期号
+                 in     P_ATTRIBUTE2    -- AP 付款计划 ATTRIBUTE2
+    Return      :   Y 可推送 / W 白名单放行 / N 禁止推送
+    Description :   见包头说明；本函数不写日志（推送工作台为表单会话，FND_FILE 不可用），
+                    由调用方按返回值记录日志或回写推送失败原因。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V1.0      2026-09-29   liguanhua         Creation
+  ===============================================================*/
+  FUNCTION CHECK_HEC_SCHEDULE_LINK(P_INVOICE_NUM IN VARCHAR2,
+                                   P_PAYMENT_NUM IN NUMBER,
+                                   P_ATTRIBUTE2  IN VARCHAR2) RETURN VARCHAR2 IS
+    L_HEC_CNT  NUMBER := 0;
+    L_LINK_CNT NUMBER := 0;
+    L_EXC_CNT  NUMBER := 0;
+  BEGIN
+    -- 1. 非费控发票（费控付款计划接口表无 N_HEC/HEC 行）不在门禁范围，直接放行
+    SELECT COUNT(1)
+      INTO L_HEC_CNT
+      FROM CUX_PAYMENT_SCHEDULES CPS
+     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
+       AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM
+       AND ROWNUM = 1;
+    IF L_HEC_CNT = 0 THEN
+      RETURN 'Y';
+    END IF;
+
+    -- 2. 行级关联：必须关联到非冻结、INT_STATUS 为 COMPLETED/SUCCESS/S 的费控计划付款行
+    -- 2.1 APS_PAYMENT_NUM 非空时按期号精确关联；为空时按 ATTRIBUTE2 分段匹配 SOURCE_ID 或等于 PLANNED_PAYMENT_ID
+    SELECT COUNT(1)
+      INTO L_LINK_CNT
+      FROM CUX_PAYMENT_SCHEDULES CPS
+     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
+       AND CPS.EXPENSE_DOC_NUM = P_INVOICE_NUM
+       AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
+       AND NVL(CPS.INT_STATUS, '#') IN ('COMPLETED', 'SUCCESS', 'S')
+       AND ((CPS.APS_PAYMENT_NUM IS NOT NULL AND
+           CPS.APS_PAYMENT_NUM = P_PAYMENT_NUM) OR
+           (CPS.APS_PAYMENT_NUM IS NULL AND
+           (P_ATTRIBUTE2 = CPS.SOURCE_ID OR
+           P_ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%' OR
+           P_ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%' OR
+           P_ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID OR
+           P_ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID))))
+       AND ROWNUM = 1;
+    IF L_LINK_CNT > 0 THEN
+      RETURN 'Y';
+    END IF;
+
+    -- 3. 关联缺失时检查人工放行白名单：快码 MEANING = 发票号-期号，启用且在有效期内
+    SELECT COUNT(1)
+      INTO L_EXC_CNT
+      FROM FND_LOOKUP_VALUES_VL FLV
+     WHERE FLV.LOOKUP_TYPE = 'CUX_AP_SCHE_HFM_NOLINK_EXC'
+       AND NVL(FLV.ENABLED_FLAG, 'N') = 'Y'
+       AND SYSDATE BETWEEN NVL(FLV.START_DATE_ACTIVE, SYSDATE) AND
+           NVL(FLV.END_DATE_ACTIVE, SYSDATE + 1)
+       AND FLV.MEANING = P_INVOICE_NUM || '-' || TO_CHAR(P_PAYMENT_NUM)
+       AND ROWNUM = 1;
+    IF L_EXC_CNT > 0 THEN
+      RETURN 'W';
+    END IF;
+
+    -- 4. 费控发票且关联缺失：禁止推送
+    RETURN 'N';
+  EXCEPTION
+    WHEN OTHERS THEN
+      -- 5. 异常时封闭失败，宁可不推也不误推
+      RETURN 'N';
+  END CHECK_HEC_SCHEDULE_LINK;
   PROCEDURE LOG(P_CONTENT IN VARCHAR2) AS
   BEGIN
     CUX_CONC_UTL.LOG_MSG(P_CONTENT);
@@ -472,6 +578,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
   History:
       1.00  2016-09-28  SIE          Creation
       1.01  2026-09-23  ECHIZEN_HUA  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
+      1.02  2026-09-29  liguanhua    恢复费控冻结付款行门禁；新增费控付款计划行级关联门禁，关联缺失跳过不推并记日志
   ==================================================*/
   PROCEDURE PUSH_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                           X_RETURN_MSG    OUT VARCHAR2,
@@ -596,6 +703,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
                  WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
                    AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
                    AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
+         AND NOT EXISTS -- 费控冻结付款行门禁：若当前付款计划行对应的费控计划付款行为冻结状态(FROZEN_FLAG='Y')，禁止推送到资金系统（V1.6 2026-09-29 恢复 2026-09-16 版本）
+               (SELECT 1
+                  FROM CUX_PAYMENT_SCHEDULES CPS
+                 WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
+                   AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
+                   AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
+                   AND ((CPS.APS_PAYMENT_NUM IS NOT NULL
+                         AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
+                     OR (CPS.APS_PAYMENT_NUM IS NULL
+                         AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                          OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+                          OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+                          OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID
+                          OR APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))))
          AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
          AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
          AND (P_USER IS NULL OR EXISTS
@@ -648,6 +769,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
     L_SUPPLY_CENTER_NAME VARCHAR2(240);
     L_USER_NAME          VARCHAR2(4000);
     --END ADD BY FENGWENXIONG@20210723
+    -- V1.6 2026-09-29 行级关联门禁校验结果（Y/W/N）与拦截计数
+    V_LINK_CHECK     VARCHAR2(1);
+    V_LINK_BLOCK_CNT NUMBER := 0;
   BEGIN
     --add by IS_CHENMANQIONG 20180402 begin
     -- 验证参数
@@ -698,6 +822,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
 
     --抓取收款计划插入资金系统接口表
     FOR REC_SCHEDULE IN CUR_SCHEDULE LOOP
+      -- 0. V1.6 2026-09-29 liguanhua 费控付款计划行级关联门禁：
+      --    费控发票付款计划行未关联到非冻结已完成的费控计划付款行时跳过不推（不计错误数，避免每轮并发报警告），
+      --    日志列出单据与原因，便于财务补关联或维护快码 CUX_AP_SCHE_HFM_NOLINK_EXC 放行。
+      V_LINK_CHECK := CHECK_HEC_SCHEDULE_LINK(P_INVOICE_NUM => REC_SCHEDULE.TRADE_CODE,
+                                              P_PAYMENT_NUM => REC_SCHEDULE.PAYMENT_NUM,
+                                              P_ATTRIBUTE2  => REC_SCHEDULE.PLANNED_PAYMENT_ID);
+      IF V_LINK_CHECK = 'N' THEN
+        V_LINK_BLOCK_CNT := V_LINK_BLOCK_CNT + 1;
+        LOG('付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
+            REC_SCHEDULE.TRADE_CODE || ',ATTRIBUTE2=' ||
+            NVL(REC_SCHEDULE.PLANNED_PAYMENT_ID, '<空>') ||
+            ' 费控付款计划行未关联费控计划付款行(或关联行冻结/未完成)，已拦截不推送资金系统');
+        GOTO NEXT_LOOP;
+      ELSIF V_LINK_CHECK = 'W' THEN
+        LOG('付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
+            REC_SCHEDULE.TRADE_CODE ||
+            ' 关联缺失但命中快码 CUX_AP_SCHE_HFM_NOLINK_EXC 白名单，人工放行推送');
+      END IF;
+
       --检查部门代码
       /*IF REC_SCHEDULE.UNIT_CODE IS NULL THEN
         LOG('付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
@@ -1149,6 +1292,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
       <<NEXT_LOOP>>
       NULL;
     END LOOP;
+    -- V1.6 2026-09-29 汇总输出行级关联门禁拦截数量
+    LOG('费控付款计划行级关联门禁拦截行数：' || V_LINK_BLOCK_CNT);
     HTML_REPORT_PKG.OUTPUT_LINE('</table></body></html>');
     X_ERR_COUNT := V_ERRCOUNT;
   EXCEPTION

@@ -18,6 +18,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM 1.2      2026-08-27   ECHIZEN_HUA          GET_PLAN_ITEM_STR 支持预付款发票行与4类采购单据成本中心提取
     REM 1.3      2026-08-31   ECHIZEN_HUA          费控发票门禁：CPS 未全部 COMPLETED/SUCCESS 时禁止推资金，防止默认付款计划被过早支付
     REM 1.4      2026-09-23   ECHIZEN_HUA          放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767)，防止多行发票计划占用串超长报错 ORA-06502
+   REM 1.5      2026-09-29   LIGUANHUA            恢复费控冻结付款行门禁；推送时新增费控付款计划行级关联门禁，关联缺失回写推送失败原因
    REM
    REM **************************************************************************/
 
@@ -90,6 +91,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM -------  -----------  ---------------  ------------------------------------
    REM 1.0      2023-02-15   ECHIZEN              First Version
    REM 1.1      2026-07-24   LIGUANGHUA           资金接口 ATTRIBUTE14/15 改取发票创建人姓名与工号
+   REM 1.5      2026-09-29   LIGUANHUA            恢复费控冻结付款行门禁；推送时新增费控付款计划行级关联门禁，
+   REM                                            关联缺失回写推送失败原因（调用 CUX_AP_PAYMENT_TO_HFM_PKG.CHECK_HEC_SCHEDULE_LINK）
    REM
    REM **************************************************************************/
    G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_AP_PUSHSCHE_2_HFM_PKG';
@@ -382,6 +385,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
                       AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
+            AND NOT EXISTS -- 费控冻结付款行门禁：若当前付款计划行对应的费控计划付款行为冻结状态(FROZEN_FLAG='Y')，禁止推送到资金系统（V1.5 2026-09-29 恢复 2026-09-16 版本）
+                  (SELECT 1
+                     FROM CUX_PAYMENT_SCHEDULES CPS
+                    WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
+                      AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
+                      AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
+                      AND ((CPS.APS_PAYMENT_NUM IS NOT NULL
+                            AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
+                        OR (CPS.APS_PAYMENT_NUM IS NULL
+                            AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                             OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID
+                             OR APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))))
             AND NOT EXISTS (SELECT 1
                    FROM AP_HOLDS_ALL AHA
                   WHERE AHA.RELEASE_LOOKUP_CODE IS NULL
@@ -1321,6 +1338,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    History:
        1.00  2016-09-28  SIE          Creation
        1.01  2026-09-23  ECHIZEN_HUA  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
+       1.02  2026-09-29  LIGUANHUA    恢复费控冻结付款行门禁；新增费控付款计划行级关联门禁，关联缺失回写推送失败
    ==================================================*/
    PROCEDURE PUSH_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                            X_RETURN_MSG    OUT VARCHAR2,
@@ -1433,6 +1451,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
                       AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
+            AND NOT EXISTS -- 费控冻结付款行门禁：若当前付款计划行对应的费控计划付款行为冻结状态(FROZEN_FLAG='Y')，禁止推送到资金系统（V1.5 2026-09-29 恢复 2026-09-16 版本）
+                  (SELECT 1
+                     FROM CUX_PAYMENT_SCHEDULES CPS
+                    WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
+                      AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
+                      AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
+                      AND ((CPS.APS_PAYMENT_NUM IS NOT NULL
+                            AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
+                        OR (CPS.APS_PAYMENT_NUM IS NULL
+                            AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                             OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+                             OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID
+                             OR APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))))
             AND NOT EXISTS (SELECT 1
                    FROM AP_HOLDS_ALL AHA
                   WHERE AHA.RELEASE_LOOKUP_CODE IS NULL
@@ -1473,6 +1505,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
       L_USER_NAME          VARCHAR2(4000);
       --END ADD BY FENGWENXIONG@20210723
       L_PUSH_FLAG VARCHAR2(250);
+      -- V1.5 2026-09-29 行级关联门禁校验结果（Y/W/N）
+      L_LINK_CHECK VARCHAR2(1);
    BEGIN
    
       X_RETURN_STATUS := 'S';
@@ -1489,6 +1523,29 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
             L_PUSH_FLAG     := '推送失败';
             V_ERROR_MSG     := '付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
                                REC_SCHEDULE.TRADE_CODE || ' 已经被暂挂，不能推送!';
+            V_ERRCOUNT      := V_ERRCOUNT + 1;
+            GOTO NEXT_LOOP;
+         END IF;
+
+         -- 0.1 V1.5 2026-09-29 liguanhua 费控付款计划行级关联门禁：
+         --     费控发票付款计划行未关联到非冻结已完成的费控计划付款行时推送失败，原因回写推送工作台，
+         --     财务补关联或维护快码 CUX_AP_SCHE_HFM_NOLINK_EXC（MEANING=发票号-期号）后可重推。
+         L_LINK_CHECK := CUX_AP_PAYMENT_TO_HFM_PKG.CHECK_HEC_SCHEDULE_LINK(P_INVOICE_NUM => REC_SCHEDULE.TRADE_CODE,
+                                                                           P_PAYMENT_NUM => REC_SCHEDULE.PAYMENT_NUM,
+                                                                           P_ATTRIBUTE2  => REC_SCHEDULE.PLANNED_PAYMENT_ID);
+         CUX_TRACE_PVT.INSERT_TRACE_LOG(P_PKG_NAME     => G_PKG_NAME,
+                                        P_PREDURE_NAME => 'PUSH_SCHEDULE',
+                                        P_LOG_ID       => G_LOG_ID,
+                                        P_ATTRIBUTE1   => '行级关联门禁 ' || REC_SCHEDULE.BILL_NUMBER || ' ' ||
+                                                          REC_SCHEDULE.TRADE_CODE || ' ATTRIBUTE2=' ||
+                                                          NVL(REC_SCHEDULE.PLANNED_PAYMENT_ID, '<空>') ||
+                                                          ' 结果=' || L_LINK_CHECK);
+         IF L_LINK_CHECK = 'N' THEN
+            X_RETURN_STATUS := 'E';
+            L_PUSH_FLAG     := '推送失败';
+            V_ERROR_MSG     := '付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
+                               REC_SCHEDULE.TRADE_CODE ||
+                               ' 未关联费控计划付款行(或关联行冻结/未完成)，不能推送!请补关联或维护快码CUX_AP_SCHE_HFM_NOLINK_EXC放行';
             V_ERRCOUNT      := V_ERRCOUNT + 1;
             GOTO NEXT_LOOP;
          END IF;
