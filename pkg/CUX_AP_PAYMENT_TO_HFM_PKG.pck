@@ -1,5 +1,4 @@
-
-  CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
+CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
 
   C_USER_ID NUMBER(15) := FND_GLOBAL.USER_ID;
 
@@ -16,6 +15,8 @@
   History:
       1.00  2016-09-28  SIE  Creation
       1.01  2026-08-12  echizen_hua  抵充货款(DEDPAY)计划付款行维度HFM排除
+      1.02  2026-09-09  echizen_hua  修复远端DBLink INSERT调用本地函数引发ORA-00904
+      1.03  2026-09-23  echizen_hua  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
   ==================================================*/
 
   /*==================================================
@@ -45,8 +46,24 @@
   *     V1.2     2018-02-28   YUZIJIA         MODIFIED  JIRA ERPPLAN-202 接口表数据添加创建人字段
   *     V1.3     2026-08-27   ECHIZEN_HUA     优化预付款与4类采购单据提取真实成本中心与费用编码
   *     V1.4     2026-08-31   ECHIZEN_HUA     费控发票门禁：CPS 未全部 COMPLETED/SUCCESS 时禁止推资金，防止默认付款计划被过早支付
-  *     V1.5     2026-09-16   ECHIZEN_HUA     费控冻结付款行门禁：排除 FROZEN_FLAG='Y' 计划付款行，防止冻结行被提前推送到资金系统支付
+  *     V1.5     2026-09-09   ECHIZEN_HUA     银行联行号清洗：游标提取、反查与写入资金接口表处清洗不可见空白字符(Tab/空格/换行)
   ===============================================================*/
+
+  /*===============================================================
+    Program Name:   CLEAN_BANK_NUM
+    Author      :   李光华
+    Created     :   2026-09-09
+    Purpose     :   清洗银行联行号/账号等编码中的空白字符
+    Parameters  :
+                 in     P_BANK_NUM      -- 原始联行号/银行编号
+    Return      :   清洗后的联行号字符串
+    Description :   去除制表符(Tab)、换行符、回车符及各种空白字符，防止资金接口匹配失败
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V1.0      2026-09-09   李光华            Creation
+  ===============================================================*/
+  FUNCTION CLEAN_BANK_NUM(P_BANK_NUM IN VARCHAR2) RETURN VARCHAR2;
 
   PROCEDURE MAIN_PUSH_SCHEDULE(ERRBUF           OUT VARCHAR2,
                                RETCODE          OUT VARCHAR2,
@@ -57,9 +74,7 @@
   FUNCTION GET_USER_ID(P_USER_CODE IN VARCHAR2) RETURN NUMBER;
 END CUX_AP_PAYMENT_TO_HFM_PKG;
 /
-
-
-  CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
+CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
   --g_pkg_name varchar2(100):='cux_payment_schedule_to_funds_pkg';
   G_DEFAULT_HOLD_LOOKUP_CODE VARCHAR2(100) := 'VENDOR';
   TYPE CUX_CASH_REC IS RECORD(
@@ -67,6 +82,30 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
     CASH_NUMBER   VARCHAR2(100),
     AMOUNT        NUMBER);
   TYPE CUX_CASH_TBL IS TABLE OF CUX_CASH_REC;
+
+  /*===============================================================
+    Program Name:   CLEAN_BANK_NUM
+    Author      :   李光华
+    Created     :   2026-09-09
+    Purpose     :   清洗银行联行号/账号等编码中的空白字符
+    Parameters  :
+                 in     P_BANK_NUM      -- 原始联行号/银行编号
+    Return      :   清洗后的联行号字符串
+    Description :   去除制表符(Tab)、换行符、回车符及各种空白字符，防止资金接口匹配失败
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V1.0      2026-09-09   李光华            Creation
+  ===============================================================*/
+  FUNCTION CLEAN_BANK_NUM(P_BANK_NUM IN VARCHAR2) RETURN VARCHAR2 IS
+  BEGIN
+    -- 1. 正则匹配并剔除所有空白字符（包括空格、ASCII 9 制表符 Tab、回车、换行等）
+    RETURN REGEXP_REPLACE(P_BANK_NUM, '[[:space:]]', '');
+  EXCEPTION
+    WHEN OTHERS THEN
+      -- 1.1 异常兜底返回首尾去空格值，确保不抛出异常阻断业务
+      RETURN TRIM(P_BANK_NUM);
+  END CLEAN_BANK_NUM;
   PROCEDURE LOG(P_CONTENT IN VARCHAR2) AS
   BEGIN
     CUX_CONC_UTL.LOG_MSG(P_CONTENT);
@@ -426,15 +465,13 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
 
   /*==================================================
   Procedure Name :
-      PUSH_SCHEDULE
+      push_schedule
   Description:
       付款计划推送
   Argument:
   History:
       1.00  2016-09-28  SIE          Creation
-      1.01  2026-08-12  echizen_hua  抵充货款(DEDPAY)计划付款行维度HFM排除
-      1.02  2026-08-31  echizen_hua  费控发票门禁：CPS 未全部 COMPLETED/SUCCESS 时禁止推资金
-      1.03  2026-09-16  echizen_hua  费控冻结付款行门禁：排除 FROZEN_FLAG='Y' 的计划付款行，防止冻结行提前推资金
+      1.01  2026-09-23  ECHIZEN_HUA  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
   ==================================================*/
   PROCEDURE PUSH_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                           X_RETURN_MSG    OUT VARCHAR2,
@@ -485,12 +522,13 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
             ,
              AIA.ATTRIBUTE1 GATHER_ACCOUNT_NAME --收款户名
             ,
-             (SELECT EBA.BRANCH_NUMBER
+             -- V1.5 2026-09-09 增加联行号清洗函数，消除分行维护误带入的制表符(Tab)与空格
+             (SELECT CLEAN_BANK_NUM(EBA.BRANCH_NUMBER)
                 FROM CE_BANK_BRANCHES_V EBA
                WHERE EBA.BRANCH_PARTY_ID = AIA.ATTRIBUTE3
                  AND ROWNUM = 1) GATHER_BRANCH_BANK_NUM --收款联行号
             ,
-             (SELECT EBA.BANK_BRANCH_NAME
+             (SELECT TRIM(REPLACE(EBA.BANK_BRANCH_NAME, CHR(9), ''))
                 FROM CE_BANK_BRANCHES_V EBA
                WHERE EBA.BRANCH_PARTY_ID = AIA.ATTRIBUTE3
                  AND ROWNUM = 1) GATHER_BRANCH_BANK_NAME --收款分行名称
@@ -558,20 +596,6 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
                  WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
                    AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
                    AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
-         AND NOT EXISTS -- 费控冻结付款行门禁：若当前付款计划行对应的费控计划付款行为冻结状态(FROZEN_FLAG='Y')，禁止推送到资金系统（V1.5 2026-09-16）
-               (SELECT 1
-                  FROM CUX_PAYMENT_SCHEDULES CPS
-                 WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
-                   AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
-                   AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
-                   AND ((CPS.APS_PAYMENT_NUM IS NOT NULL
-                         AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
-                     OR (CPS.APS_PAYMENT_NUM IS NULL
-                         AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
-                          OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
-                          OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
-                          OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID
-                          OR APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))))
          AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
          AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
          AND (P_USER IS NULL OR EXISTS
@@ -610,7 +634,8 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
       AND cpi.trade_code = aia.invoice_num
       AND cpi.read_flag = '0'); --已经传输过且资金系统未读*/
     V_VENDOR_NAME   VARCHAR2(400);
-    V_PLAN_ITEM_STR VARCHAR2(3000);
+    -- 1.0 计划占用串局部变量放大至 32767 字符，防止分摊行过多时拼接溢出报错 ORA-06502
+    V_PLAN_ITEM_STR VARCHAR2(32767);
     V_ERR_MSG       VARCHAR2(3000);
     V_SEP           VARCHAR2(20);
     V_LINE_STR      VARCHAR2(20000);
@@ -732,13 +757,14 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
       IF L_FLAG = 0 THEN
         IF REC_SCHEDULE.GATHER_ACCOUNT_NAME IS NULL THEN
           BEGIN
-            SELECT REPLACE(IEB.BANK_ACCOUNT_NUM, ' ', ''), --modify by is_chenmanqiong 20180822 ERP-5016
-                   IEB.BANK_ACCOUNT_NAME,
-                   CBB.BRANCH_NUMBER,
-                   CBB.BANK_BRANCH_NAME,
-                   CB.BANK_NUMBER,
-                   CB.BANK_NAME,
-                   IEB.ATTRIBUTE1
+             SELECT REPLACE(IEB.BANK_ACCOUNT_NUM, ' ', ''), --modify by is_chenmanqiong 20180822 ERP-5016
+                    IEB.BANK_ACCOUNT_NAME,
+                    -- V1.5 2026-09-09 供应商分行联行号清洗
+                    CLEAN_BANK_NUM(CBB.BRANCH_NUMBER),
+                    TRIM(REPLACE(CBB.BANK_BRANCH_NAME, CHR(9), '')),
+                    CLEAN_BANK_NUM(CB.BANK_NUMBER),
+                    CB.BANK_NAME,
+                    IEB.ATTRIBUTE1
 
               INTO REC_SCHEDULE.GATHER_ACCOUNT --收款账号
                   ,
@@ -856,10 +882,14 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
       IF REC_SCHEDULE.GATHER_ACCOUNT IS NULL THEN
         REC_SCHEDULE.GATHER_ACCOUNT := '0';
       END IF;
-      --收款联行号为空传12个0
+      -- 1.2 收款联行号清洗与为空传12个0兜底（V1.5 2026-09-09）
       IF REC_SCHEDULE.GATHER_BRANCH_BANK_NUM IS NULL THEN
         REC_SCHEDULE.GATHER_BRANCH_BANK_NUM := '000000000000';
+      ELSE
+        REC_SCHEDULE.GATHER_BRANCH_BANK_NUM := CLEAN_BANK_NUM(REC_SCHEDULE.GATHER_BRANCH_BANK_NUM);
       END IF;
+      -- 1.3 收款银行编号本地清洗（V1.6 2026-09-09 避免远端 DBLink INSERT 调用本地函数引发 ORA-00904）
+      REC_SCHEDULE.GATHER_BANK_NUM := CLEAN_BANK_NUM(REC_SCHEDULE.GATHER_BANK_NUM);
 
       BEGIN
         V_INTERFACE_ID := CP_PAYMENT_IN_INTERFACE_S.NEXTVAL;
@@ -1057,8 +1087,9 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
              REC_SCHEDULE.PAYMENT_METHOD,
              REPLACE(REC_SCHEDULE.GATHER_ACCOUNT, '  ', ''), --mod by is_chenmanqiong 20190404 TB WT-2220
              REC_SCHEDULE.GATHER_ACCOUNT_NAME,
+             -- V1.6 2026-09-09 写入资金接口表传纯变量，避免远端 DBLink INSERT VALUES 调用本地函数导致 ORA-00904
              REC_SCHEDULE.GATHER_BRANCH_BANK_NUM,
-             REC_SCHEDULE.GATHER_BRANCH_BANK_NAME,
+             TRIM(REPLACE(REC_SCHEDULE.GATHER_BRANCH_BANK_NAME, CHR(9), '')),
              REC_SCHEDULE.GATHER_BANK_NUM,
              REC_SCHEDULE.GATHER_BANK_NAME,
              REC_SCHEDULE.PROP_FLAG,
@@ -2852,5 +2883,3 @@ END CUX_AP_PAYMENT_TO_HFM_PKG;
   END GET_USER_ID;
 END CUX_AP_PAYMENT_TO_HFM_PKG;
 /
-
-

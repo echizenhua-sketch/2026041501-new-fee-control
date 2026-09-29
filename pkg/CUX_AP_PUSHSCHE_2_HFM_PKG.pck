@@ -17,6 +17,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM 1.1      2026-07-24   LIGUANGHUA           资金接口 ATTRIBUTE14/15 改取发票创建人姓名与工号
    REM 1.2      2026-08-27   ECHIZEN_HUA          GET_PLAN_ITEM_STR 支持预付款发票行与4类采购单据成本中心提取
     REM 1.3      2026-08-31   ECHIZEN_HUA          费控发票门禁：CPS 未全部 COMPLETED/SUCCESS 时禁止推资金，防止默认付款计划被过早支付
+    REM 1.4      2026-09-23   ECHIZEN_HUA          放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767)，防止多行发票计划占用串超长报错 ORA-06502
    REM
    REM **************************************************************************/
 
@@ -72,7 +73,6 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                                X_ERR_MSG        OUT VARCHAR2);
 END CUX_AP_PUSHSCHE_2_HFM_PKG;
 /
-
 CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
 
    /**************************************************************************
@@ -364,35 +364,24 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                 AP_PAYMENT_SCHEDULES_ALL APS,
                 PO_VENDORS               PV
           WHERE 1 = 1
+               --AND AIA.PAYMENT_STATUS_FLAG <> 'Y'
             AND AIA.INVOICE_ID = APS.INVOICE_ID
             AND AIA.VENDOR_ID = PV.VENDOR_ID(+)
-                --AND APS.DUE_DATE <= SYSDATE --小于等于系统日期
-             AND NVL(APS.HOLD_FLAG, 'N') = 'N' --没暂挂（V1.4 2026-09-16 恢复排除暂挂行）
-             AND APS.AMOUNT_REMAINING > 0
-             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
-             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
-             AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
-             AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
-             AND NOT EXISTS -- 费控发票门禁：若发票在费控付款计划接口表存在，但尚未全部重构成功(COMPLETED/SUCCESS)，则禁止推送到资金系统，防止默认付款计划被过早支付（V1.3 2026-08-31）
-                   (SELECT 1
-                      FROM CUX_PAYMENT_SCHEDULES CPS
-                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
-                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
-                       AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
-             AND NOT EXISTS -- 费控冻结付款行门禁：若当前付款计划行对应的费控计划付款行为冻结状态(FROZEN_FLAG='Y')，禁止推送到资金系统（V1.4 2026-09-16）
-                   (SELECT 1
-                      FROM CUX_PAYMENT_SCHEDULES CPS
-                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
-                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
-                       AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
-                       AND ((CPS.APS_PAYMENT_NUM IS NOT NULL
-                             AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
-                         OR (CPS.APS_PAYMENT_NUM IS NULL
-                             AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
-                              OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
-                              OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
-                              OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID
-                              OR APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))))
+               --AND APS.DUE_DATE <= SYSDATE --小于等于系统日期
+               --AND APS.HOLD_FLAG = 'N' --没暂挂
+               --AND aps.payment_status_flag <> 'Y' --未付完
+               --AND APS.AMOUNT_REMAINING > 0
+            AND NVL(AIA.ATTRIBUTE10, '@@') <> 'RXT' --付款方式为融信通的不传
+            AND NVL(AIA.ATTRIBUTE10, '@@') <> 'DEDPAY' --抵冲货款付款方式的发票不传资金
+               --AND NVL(AIA.ATTRIBUTE10, '@@') <> 'NOPAYMENT'
+
+               --AND NVL(APS.ATTRIBUTE1, 'N') = 'N' --未传输资金接口
+            AND NOT EXISTS -- 费控发票门禁：若发票在费控付款计划接口表存在，但尚未全部重构成功(COMPLETED/SUCCESS)，则禁止推送到资金系统，防止默认付款计划被过早支付（V1.3 2026-08-31）
+                  (SELECT 1
+                     FROM CUX_PAYMENT_SCHEDULES CPS
+                    WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
+                      AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
+                      AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
             AND NOT EXISTS (SELECT 1
                    FROM AP_HOLDS_ALL AHA
                   WHERE AHA.RELEASE_LOOKUP_CODE IS NULL
@@ -1330,7 +1319,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
        付款计划推送
    Argument:
    History:
-       1.00  2016-09-28  SIE  Creation
+       1.00  2016-09-28  SIE          Creation
+       1.01  2026-09-23  ECHIZEN_HUA  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
    ==================================================*/
    PROCEDURE PUSH_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                            X_RETURN_MSG    OUT VARCHAR2,
@@ -1442,47 +1432,34 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                      FROM CUX_PAYMENT_SCHEDULES CPS
                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
-                       AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
-             AND NOT EXISTS -- 费控冻结付款行门禁：若当前付款计划行对应的费控计划付款行为冻结状态(FROZEN_FLAG='Y')，禁止推送到资金系统（V1.4 2026-09-16）
-                   (SELECT 1
-                      FROM CUX_PAYMENT_SCHEDULES CPS
-                     WHERE CPS.SOURCE_CODE IN ('N_HEC', 'HEC')
-                       AND CPS.EXPENSE_DOC_NUM = AIA.INVOICE_NUM
-                       AND NVL(CPS.FROZEN_FLAG, 'N') = 'Y'
-                       AND ((CPS.APS_PAYMENT_NUM IS NOT NULL
-                             AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
-                         OR (CPS.APS_PAYMENT_NUM IS NULL
-                             AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
-                              OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
-                              OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
-                              OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID
-                              OR APS.ATTRIBUTE2 = TO_CHAR(CPS.PLANNED_PAYMENT_ID)))))
-             AND NOT EXISTS (SELECT 1
-                    FROM AP_HOLDS_ALL AHA
-                   WHERE AHA.RELEASE_LOOKUP_CODE IS NULL
-                     AND AHA.INVOICE_ID = AIA.INVOICE_ID) --发票没被暂挂
-             AND AP_INVOICES_PKG.GET_APPROVAL_STATUS(AIA.INVOICE_ID,
-                                                     AIA.INVOICE_AMOUNT,
-                                                     AIA.PAYMENT_STATUS_FLAG,
-                                                     AIA.INVOICE_TYPE_LOOKUP_CODE) IN
+                      AND NVL(CPS.INT_STATUS, '#') NOT IN ('COMPLETED', 'SUCCESS', 'S'))
+            AND NOT EXISTS (SELECT 1
+                   FROM AP_HOLDS_ALL AHA
+                  WHERE AHA.RELEASE_LOOKUP_CODE IS NULL
+                    AND AHA.INVOICE_ID = AIA.INVOICE_ID) --发票没被暂挂
+            AND AP_INVOICES_PKG.GET_APPROVAL_STATUS(AIA.INVOICE_ID,
+                                                    AIA.INVOICE_AMOUNT,
+                                                    AIA.PAYMENT_STATUS_FLAG,
+                                                    AIA.INVOICE_TYPE_LOOKUP_CODE) IN
 
-                 ('APPROVED', 'UNPAID') --已验证、未付
-                
-                --AND AIA.INVOICE_ID = 947808
-             AND EXISTS (SELECT 1
-                    FROM CUX_SCHEDULE_2_HFM_DETAIL     CHD,
-                         CUX_AP_SCHEDULE_2_HFM_DETAILS CAH
-                   WHERE 1 = 1
-                        --AND CHD.INVOICE_NUMBER = AIA.INVOICE_NUM
-                        --and chd.line_num       = aps.payment_num
-                     AND CHD.ROW_ID = CAH.ROWID
-                     AND CAH.ATTRIBUTE6 = AIA.INVOICE_ID
-                     AND CAH.ATTRIBUTE5 = APS.PAYMENT_NUM
-                     AND CHD.ORG_ID = AIA.ORG_ID
-                     AND CHD.GROUP_ID = P_GROUP_ID);
+                ('APPROVED', 'UNPAID') --已验证、未付
+               
+               --AND AIA.INVOICE_ID = 947808
+            AND EXISTS (SELECT 1
+                   FROM CUX_SCHEDULE_2_HFM_DETAIL     CHD,
+                        CUX_AP_SCHEDULE_2_HFM_DETAILS CAH
+                  WHERE 1 = 1
+                       --AND CHD.INVOICE_NUMBER = AIA.INVOICE_NUM
+                       --and chd.line_num       = aps.payment_num
+                    AND CHD.ROW_ID = CAH.ROWID
+                    AND CAH.ATTRIBUTE6 = AIA.INVOICE_ID
+                    AND CAH.ATTRIBUTE5 = APS.PAYMENT_NUM
+                    AND CHD.ORG_ID = AIA.ORG_ID
+                    AND CHD.GROUP_ID = P_GROUP_ID);
    
       V_VENDOR_NAME   VARCHAR2(400);
-      V_PLAN_ITEM_STR VARCHAR2(3000);
+      -- 1.0 计划占用串局部变量放大至 32767 字符，防止分摊行过多时拼接溢出报错 ORA-06502
+      V_PLAN_ITEM_STR VARCHAR2(32767);
       V_ERR_MSG       VARCHAR2(3000);
       V_SEP           VARCHAR2(20);
       V_LINE_STR      VARCHAR2(20000);
