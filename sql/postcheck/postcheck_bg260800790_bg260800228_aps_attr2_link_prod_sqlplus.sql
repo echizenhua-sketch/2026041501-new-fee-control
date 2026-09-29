@@ -1,0 +1,80 @@
+--===============================================================================
+-- Program Name:   postcheck_bg260800790_bg260800228_aps_attr2_link_prod_sqlplus.sql
+-- Author      :   liguanhua
+-- Created     :   2026-09-29
+-- Purpose     :   后检 PROD N_HEC 单据 BG260800790 / BG260800228 补链与付款确认回传结果（只读）
+-- Parameters  :   无
+-- Return      :   无
+-- Description :
+--   1. APS.ATTRIBUTE2 已还原为 SOURCE_ID；
+--   2. 付款确认游标关联命中；
+--   3. CUX_PAYMENT_SCHEDULES.PAYMENT_RESULT_STATUS / MESSAGE / CURRENT_PAY_AMOUNT 回写结果；
+--   4. 最近的付款确认并发请求。
+-- Update History
+-- Version    Date         Name             Description
+-- --------  ----------   ---------------   ---------------------------------
+-- V1.0      2026-09-29   liguanhua         Creation
+--===============================================================================
+
+SET SERVEROUTPUT ON SIZE UNLIMITED
+SET LINESIZE 300
+SET PAGESIZE 200
+SET VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+PROMPT ============================================================
+PROMPT Postcheck BG260800790 / BG260800228 pay-confirm link (read only)
+PROMPT ============================================================
+
+SELECT GLOBAL_NAME FROM GLOBAL_NAME@TO_EBS_PROD_APPS;
+
+PROMPT ---- 1. APS.ATTRIBUTE2 ----
+SELECT APS.INVOICE_ID, APS.PAYMENT_NUM, NVL(APS.ATTRIBUTE2, '<NULL>') ATTRIBUTE2, APS.GROSS_AMOUNT, APS.AMOUNT_REMAINING
+  FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+ WHERE APS.INVOICE_ID IN (2422444, 2417676)
+ ORDER BY APS.INVOICE_ID;
+
+PROMPT ---- 2. Linked CPS count (expect 1 per doc) ----
+SELECT CPS.EXPENSE_DOC_NUM, COUNT(*) LINKED_CPS
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS,
+       AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+ WHERE CPS.SOURCE_CODE = 'N_HEC'
+   AND CPS.EXPENSE_DOC_NUM IN ('BG260800790', 'BG260800228')
+   AND APS.INVOICE_ID IN (2422444, 2417676)
+   AND (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+     OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID)
+ GROUP BY CPS.EXPENSE_DOC_NUM;
+
+PROMPT ---- 3. CPS pay-confirm writeback ----
+SELECT CPS.INTERFACE_ID,
+       CPS.EXPENSE_DOC_NUM,
+       CPS.SOURCE_ID,
+       NVL(CPS.PAYMENT_RESULT_STATUS, '<NULL>') PAYMENT_RESULT_STATUS,
+       SUBSTR(CPS.PAYMENT_RESULT_MESSAGE, 1, 200) PAYMENT_RESULT_MESSAGE,
+       CPS.CURRENT_PAY_AMOUNT,
+       CPS.PAYMENT_AMOUNT,
+       TO_CHAR(CPS.LAST_UPDATE_DATE, 'YYYY-MM-DD HH24:MI:SS') LAST_UPDATE_DATE
+  FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+ WHERE CPS.SOURCE_CODE = 'N_HEC'
+   AND CPS.EXPENSE_DOC_NUM IN ('BG260800790', 'BG260800228')
+ ORDER BY CPS.EXPENSE_DOC_NUM;
+
+PROMPT ---- 4. Recent CUXDOCHECSYNCPAYMENTCONFIRM requests ----
+SELECT *
+  FROM (SELECT R.REQUEST_ID,
+               R.PHASE_CODE,
+               R.STATUS_CODE,
+               R.ARGUMENT_TEXT,
+               TO_CHAR(R.ACTUAL_START_DATE, 'YYYY-MM-DD HH24:MI:SS') ACT_START,
+               TO_CHAR(R.ACTUAL_COMPLETION_DATE, 'YYYY-MM-DD HH24:MI:SS') ACT_END
+          FROM FND_CONCURRENT_REQUESTS@TO_EBS_PROD_APPS R,
+               FND_CONCURRENT_PROGRAMS@TO_EBS_PROD_APPS P
+         WHERE R.CONCURRENT_PROGRAM_ID = P.CONCURRENT_PROGRAM_ID
+           AND R.PROGRAM_APPLICATION_ID = P.APPLICATION_ID
+           AND P.CONCURRENT_PROGRAM_NAME = 'CUXDOCHECSYNCPAYMENTCONFIRM'
+         ORDER BY R.REQUEST_ID DESC)
+ WHERE ROWNUM <= 5;
+
+EXIT;
