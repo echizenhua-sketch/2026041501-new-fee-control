@@ -23,6 +23,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.5.2   2026-08-13  echizen_hua      客户编码写入改为自治事务 WRITE_DEDPAY_CUSTOMER_CODE，解耦外层回滚。
    *     V1.6     2026-08-20  echizen_hua      新增 CPS.APS_PAYMENT_NUM 单票关联，覆盖 CREATE、普通 UPDATE、拆分和冻结转付款；UPDATE2 不维护单值。
    *     V1.7     2026-08-31  echizen_hua      发票后置创建付款计划优化：增加并发锁重试与强制接管机制（TAKEOVER_PAY_SCHEDULE_LOCK），防止被定时任务并发锁定后静默跳过。
+   *     V1.8     2026-09-22  liguanhua        支持负数发票/冲销报销单放行负数付款计划。
+   *     V1.9     2026-10-09  liguanhua        合并多冻结行级联贪心扣减解冻（方案二）；CUR_UPD_SCHEDULE_LINES 游标增加按接口行金额从大到小排序。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -104,6 +106,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *    Author      :   liguanhua
    *    Date        :   2026-07-15
    *    Purpose     :   HEC 付款计划业务流实现。
+   *
+   *    Update History
+   *    Version     Date          Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        Created
+   *     V1.8     2026-09-22  liguanhua        支持负数发票/冲销报销单放行负数付款计划
+   *     V1.9     2026-10-09  liguanhua        合并多冻结行级联贪心扣减解冻（方案二）；CUR_UPD_SCHEDULE_LINES 游标增加按接口行金额从大到小排序。
    *===============================================================*/
 
    -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
@@ -2125,7 +2134,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
             AND CPS.UPDATE_FLAG = P_UPDATE_FLAG
             AND (P_LOCK_REQUEST_ID IS NULL OR
                 (CPS.OBJECT_VERSION_NUMBER = 2 AND
-                CPS.REQUEST_ID = P_LOCK_REQUEST_ID));
+                CPS.REQUEST_ID = P_LOCK_REQUEST_ID))
+          ORDER BY CPS.PAYMENT_AMOUNT DESC, CPS.INTERFACE_ID ASC;
 
       L_INVOICE_NUMBER            VARCHAR2(50);
       L_VENDOR_ID                 NUMBER;
@@ -2151,6 +2161,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       L_SAFE_MSG                  VARCHAR2(4000);
       L_FROZEN_MATCH_COUNT        NUMBER;
       L_FROZEN_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
+      -- V1.9 多冻结行级联贪心扣减解冻变量（2026-09-09 / 2026-10-09）
+      L_TOTAL_FROZEN_AVAIL        NUMBER;
+      L_REMAIN_TO_DECREASE        NUMBER;
+      L_CURR_DECREASE             NUMBER;
       L_SOURCE_PAYMENT_NUM        AP_PAYMENT_SCHEDULES_ALL.PAYMENT_NUM%TYPE;
       L_APS_RESOLVE_MODE          VARCHAR2(30);
       L_SPECIAL_PAY_LINE_HANDLED  BOOLEAN;
@@ -2319,22 +2333,22 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
 
                      -- 3.1 UPDATE_FLAG=Y 且 FROZEN_FLAG=N、付款申请号不为空时，
                      --     当前接口行表示付款行；需从同发票原冻结行扣减金额，再生成新的付款行。
+                     --     V1.8/V1.9 方案二：支持多冻结行，按余额从大到小（次序：到期日早、行号小）级联贪心扣减。
                      IF NVL(REC_UPD_SCHEDULE_LINES.FROZEN_FLAG, 'N') = 'N' AND
                         REC_UPD_SCHEDULE_LINES.REQUEST_NO IS NOT NULL THEN
-                        -- 3.1.1 冻结释放不依赖 CPS.PLANNED_PAYMENT_ID 或 APS.ATTRIBUTE2，
-                        --       仅按同票、冻结、未支付、未推资金及可扣减金额筛选候选 APS。
-                        SELECT COUNT(*), MIN(APS.PAYMENT_NUM)
-                          INTO L_FROZEN_MATCH_COUNT, L_FROZEN_PAYMENT_NUM
+                        -- 3.1.1 汇总同票所有满足条件的有效冻结行可用余额（排除已推资金、已支付、0金额行）。
+                        SELECT NVL(SUM(APS.AMOUNT_REMAINING), 0),
+                               COUNT(1)
+                          INTO L_TOTAL_FROZEN_AVAIL,
+                               L_FROZEN_MATCH_COUNT
                           FROM AP_PAYMENT_SCHEDULES_ALL APS
                          WHERE APS.INVOICE_ID = L_INVOICE_ID
                            AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
                            AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
                            AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
-                           AND APS.AMOUNT_REMAINING >=
-                               REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT
                            AND APS.AMOUNT_REMAINING > 0;
 
-                        -- 3.1.2 候选冻结行必须严格唯一；0 行或多行均封闭失败，禁止任取一行扣减。
+                        -- 3.1.2 校验发票可用冻结总额是否足够扣减；若无冻结行或总额不足则报错阻断。
                         IF L_FROZEN_MATCH_COUNT = 0 THEN
                            L_MSG       := '未找到可扣减的冻结付款计划行，发票号=' ||
                                           L_INVOICE_NUMBER ||
@@ -2345,64 +2359,103 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                            X_ERR_COUNT := X_ERR_COUNT + 1;
                            LOG_PAY_SCHEDULE(L_MSG);
                            RAISE L_EXCEPTION;
-                        ELSIF L_FROZEN_MATCH_COUNT > 1 THEN
-                           L_MSG       := '存在多个可扣减的冻结付款计划行，发票号=' ||
+                        ELSIF L_TOTAL_FROZEN_AVAIL < REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT THEN
+                           L_MSG       := '发票冻结行可用总余额不足，发票号=' ||
                                           L_INVOICE_NUMBER ||
                                           '，付款申请号=' ||
                                           REC_UPD_SCHEDULE_LINES.REQUEST_NO ||
+                                          '，申请解冻金额=' ||
+                                          REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                          '，可用冻结总额=' ||
+                                          L_TOTAL_FROZEN_AVAIL ||
+                                          '，冻结行数=' ||
+                                          L_FROZEN_MATCH_COUNT ||
                                           '，INTERFACE_ID=' ||
-                                          REC_UPD_SCHEDULE_LINES.INTERFACE_ID ||
-                                          '，候选数=' || L_FROZEN_MATCH_COUNT;
+                                          REC_UPD_SCHEDULE_LINES.INTERFACE_ID;
                            X_ERR_COUNT := X_ERR_COUNT + 1;
                            LOG_PAY_SCHEDULE(L_MSG);
                            RAISE L_EXCEPTION;
                         END IF;
 
-                        LOG_PAY_SCHEDULE('冻结释放唯一 APS 解析完成，INVOICE_ID=' || L_INVOICE_ID ||
-                                         '，INTERFACE_ID=' || REC_UPD_SCHEDULE_LINES.INTERFACE_ID ||
-                                         '，PAYMENT_NUM=' || L_FROZEN_PAYMENT_NUM ||
-                                         '，候选数=' || L_FROZEN_MATCH_COUNT);
+                        LOG_PAY_SCHEDULE('多冻结行解冻扣减开始，INVOICE_ID=' || L_INVOICE_ID ||
+                                         '，发票号=' || L_INVOICE_NUMBER ||
+                                         '，申请解冻金额=' || REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT ||
+                                         '，可用冻结总额=' || L_TOTAL_FROZEN_AVAIL ||
+                                         '，候选冻结行数=' || L_FROZEN_MATCH_COUNT);
 
-                        VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => L_INVOICE_ID,
-                                                   P_PAYMENT_NUM   => L_FROZEN_PAYMENT_NUM,
-                                                   P_ACTION_CODE   => 'SPLIT_FROZEN_PAY_LINE',
-                                                   P_HANDLE_AMOUNT => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
-                                                   X_RETURN_STATUS => L_SAFE_STATUS,
-                                                   X_MSG_DATA      => L_SAFE_MSG);
-                        IF L_SAFE_STATUS <> 'S' THEN
-                           L_MSG       := L_SAFE_MSG;
+                        -- 3.1.3 按余额从大到小（次序：到期日早、行号小）遍历候选冻结行，执行级联贪心扣减。
+                        L_REMAIN_TO_DECREASE := REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT;
+
+                        FOR CUR_FROZEN IN (SELECT APS.PAYMENT_NUM,
+                                                  APS.AMOUNT_REMAINING
+                                             FROM AP_PAYMENT_SCHEDULES_ALL APS
+                                            WHERE APS.INVOICE_ID = L_INVOICE_ID
+                                              AND NVL(APS.HOLD_FLAG, 'N') = 'Y'
+                                              AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                                              AND NVL(APS.PAYMENT_STATUS_FLAG, 'N') <> 'Y'
+                                              AND APS.AMOUNT_REMAINING > 0
+                                            ORDER BY APS.AMOUNT_REMAINING DESC,
+                                                     APS.DUE_DATE ASC,
+                                                     APS.PAYMENT_NUM ASC)
+                        LOOP
+                           EXIT WHEN L_REMAIN_TO_DECREASE <= 0;
+
+                           -- 3.1.3.1 计算当前冻结行本次扣减金额
+                           L_CURR_DECREASE := LEAST(CUR_FROZEN.AMOUNT_REMAINING, L_REMAIN_TO_DECREASE);
+
+                           -- 3.1.3.2 校验当前冻结行扣减安全性
+                           VALIDATE_PAY_SCHEDULE_EDIT(P_INVOICE_ID    => L_INVOICE_ID,
+                                                      P_PAYMENT_NUM   => CUR_FROZEN.PAYMENT_NUM,
+                                                      P_ACTION_CODE   => 'SPLIT_FROZEN_PAY_LINE',
+                                                      P_HANDLE_AMOUNT => L_CURR_DECREASE,
+                                                      X_RETURN_STATUS => L_SAFE_STATUS,
+                                                      X_MSG_DATA      => L_SAFE_MSG);
+                           IF L_SAFE_STATUS <> 'S' THEN
+                              L_MSG       := L_SAFE_MSG;
+                              X_ERR_COUNT := X_ERR_COUNT + 1;
+                              RAISE L_EXCEPTION;
+                           END IF;
+
+                           -- 3.1.3.3 记录 DML 日志与快照
+                           LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                                P_INVOICE_ID  => L_INVOICE_ID,
+                                                P_PAYMENT_NUM => CUR_FROZEN.PAYMENT_NUM,
+                                                P_AMOUNT      => L_CURR_DECREASE,
+                                                P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
+                           BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
+                                                          P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
+                                                          P_INVOICE_ID  => L_INVOICE_ID,
+                                                          P_PAYMENT_NUM => CUR_FROZEN.PAYMENT_NUM,
+                                                          P_AMOUNT      => L_CURR_DECREASE);
+
+                           -- 3.1.3.4 扣减当前冻结行金额，保留原冻结行标记（HOLD_FLAG='Y'）
+                           UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                              SET APS.GROSS_AMOUNT          = APS.GROSS_AMOUNT - L_CURR_DECREASE,
+                                  APS.INV_CURR_GROSS_AMOUNT = APS.INV_CURR_GROSS_AMOUNT - L_CURR_DECREASE,
+                                  APS.AMOUNT_REMAINING      = APS.AMOUNT_REMAINING - L_CURR_DECREASE,
+                                  APS.HOLD_FLAG             = 'Y'
+                            WHERE APS.INVOICE_ID = L_INVOICE_ID
+                              AND APS.PAYMENT_NUM = CUR_FROZEN.PAYMENT_NUM;
+
+                           LOG_PAY_SCHEDULE('级联扣减冻结行完成，INVOICE_ID=' || L_INVOICE_ID ||
+                                            '，PAYMENT_NUM=' || CUR_FROZEN.PAYMENT_NUM ||
+                                            '，原余额=' || CUR_FROZEN.AMOUNT_REMAINING ||
+                                            '，扣减金额=' || L_CURR_DECREASE ||
+                                            '，剩余待扣=' || (L_REMAIN_TO_DECREASE - L_CURR_DECREASE) ||
+                                            '，影响行数=' || SQL%ROWCOUNT);
+
+                           L_REMAIN_TO_DECREASE := L_REMAIN_TO_DECREASE - L_CURR_DECREASE;
+                        END LOOP;
+
+                        -- 3.1.4 防御性检查：确保待解冻金额已被完全扣减，若仍有未抵扣余额则报错阻断。
+                        IF L_REMAIN_TO_DECREASE <> 0 THEN
+                           L_MSG       := '级联扣减后待解冻金额未完全抵扣，发票号=' ||
+                                          L_INVOICE_NUMBER ||
+                                          '，未抵扣余额=' || L_REMAIN_TO_DECREASE;
                            X_ERR_COUNT := X_ERR_COUNT + 1;
+                           LOG_PAY_SCHEDULE(L_MSG);
                            RAISE L_EXCEPTION;
                         END IF;
-
-                        LOG_PAY_SCHEDULE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
-                                             P_INVOICE_ID  => L_INVOICE_ID,
-                                             P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
-                                             P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
-                                             P_CONTEXT     => 'UPDATE_PAY_SCHEDULE');
-                        BACKUP_PAY_SCHEDULE_BEFORE_DML(P_ACTION      => 'UPDATE_FROZEN_SOURCE',
-                                                       P_CONTEXT     => 'UPDATE_PAY_SCHEDULE',
-                                                       P_INVOICE_ID  => L_INVOICE_ID,
-                                                       P_PAYMENT_NUM => L_FROZEN_PAYMENT_NUM,
-                                                       P_AMOUNT      => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
-
-                        -- 1.1 保留 0 金额冻结行：即使本次扣减后余额为 0，也不删除原冻结付款计划行。
-                        UPDATE AP_PAYMENT_SCHEDULES_ALL APS
-                           SET APS.GROSS_AMOUNT          = APS.GROSS_AMOUNT -
-                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
-                               APS.INV_CURR_GROSS_AMOUNT = APS.INV_CURR_GROSS_AMOUNT -
-                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
-                               APS.AMOUNT_REMAINING      = APS.AMOUNT_REMAINING -
-                                                           REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
-                               APS.HOLD_FLAG             = 'Y'
-                         WHERE APS.INVOICE_ID = L_INVOICE_ID
-                           AND APS.PAYMENT_NUM = L_FROZEN_PAYMENT_NUM;
-
-                        LOG_PAY_SCHEDULE('扣减原冻结付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
-                                         '，PAYMENT_NUM=' || L_FROZEN_PAYMENT_NUM ||
-                                         '，扣减金额=' ||
-                                         REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT ||
-                                         '，影响行数=' || SQL%ROWCOUNT);
 
                         SELECT NVL(MAX(APS.PAYMENT_NUM), 0) + 1
                           INTO L_PAYMENT_NUM
