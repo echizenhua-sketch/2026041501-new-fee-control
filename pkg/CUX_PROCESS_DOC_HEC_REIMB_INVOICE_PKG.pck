@@ -47,6 +47,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V4.0     2026-09-04  liguanhua        方案B：无 PO 匹配成功行且发票类型为 CREDIT 时，若单据为纯费用冲销单（无税），写入 AP 接口时将发票类型转为 EXPENSE REPORT，避免触发系统级采购税推导规则带出默认税行导致头行金额不一致暂挂(LINE VARIANCE)。
    *     V4.1     2026-09-16  liguanhua        对公收款单（ATTRIBUTE1 为对公收款单或发票号以 AR 开头）强制排除 PO 匹配逻辑，即使发票头存在接收起止日期亦直接进入费用报销路径，跳过负数 PO 预检，避免误判为采购接收匹配导致 1042 报错。
    *     V4.2     2026-09-28  liguanhua        应付发票生成接口中 INVOICE_DATE、GOODS_RECEIVED_DATE、INVOICE_RECEIVED_DATE、TERMS_DATE 赋值逻辑与 GL_DATE 对齐取 R_INVOICES_H.GL_DATE。
+   *     V4.3     2026-10-09  liguanhua        0金额发票无需传入付款计划，放开前置校验直接生成发票；标准程序自动生成0金额计划行，后置跳过自定义付款计划创建。
    *===============================================================*/
 
 /*===============================================================
@@ -2167,6 +2168,28 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                               P_MODULE => 'GET_DEDPAY_CUSTOMER_CODE',
                                               P_PACKAGE_NAME => G_PKG_NAME);
    END GET_DEDPAY_CUSTOMER_CODE;
+
+   /*===============================================================
+     Program Name:   PROCESS_ONE_REIMB_INVOICE
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   处理单张 HEC 应付发票，完成发票生成、验证、付款计划创建与自动核销
+     Parameters  :
+                  out    RETCODE                -- 处理返回状态（0成功，2错误）
+                  out    ERRBUF                 -- 处理返回错误信息
+                  in     P_ORG_ID               -- 业务实体组织 ID
+                  in     P_INVOICE_INTERFACE_ID -- 发票中间表头 ID（CUX_REIMB_INVOICE_H.INVOICE_INTERFACE_ID）
+                  in     P_BATCH_NAME           -- AP 批名称
+                  in     P_LOCK_REQUEST_ID      -- 锁定请求 ID（可选，默认自动获取）
+     Return      :   无
+     Description :   校验发票数据完整性，调用标准 API 生成 AP 标准发票；
+                     针对 0 金额发票放开付款计划前置校验并跳过后置付款计划创建，由标准程序自动生成计划付款行。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua         Creation
+     V4.3      2026-10-09   liguanhua         0金额发票跳过付款计划校验与后置创建
+   ===============================================================*/
    PROCEDURE PROCESS_ONE_REIMB_INVOICE(RETCODE                OUT VARCHAR2,
                                        ERRBUF                 OUT VARCHAR2,
                                        P_ORG_ID               IN NUMBER,
@@ -2738,15 +2761,24 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
 
          -- 2. HEC 应付发票生成 AP 标准发票前，必须确认费控已传入待处理付款计划。
-         CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       => R_INVOICES_H.INVOICE_NUM,
-                                          P_DOC_TYPE      => 'REIMB_INVOICE',
-                                          X_RETURN_STATUS => X_RETURN_STATUS,
-                                          X_MSG_DATA      => X_RETURN_MSG);
-         IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
-            V_RETCODE    := G_STATUS_ERROR;
-            V_ERROR_CODE := '1043';
-            V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
-            RAISE ERROR1_EXP;
+         -- 2.1 V4.3 2026-10-09 liguanhua: 0金额发票费控不传付款计划，EBS标准程序自动生成1行计划付款行，因此跳过校验直接生成发票。
+         IF NVL(R_INVOICES_H.ENTERED_AMOUNT, 0) <> 0 THEN
+            CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG.VALIDATE_PAYMENT_SCHEDULE_EXISTS(P_BIZ_NUM       => R_INVOICES_H.INVOICE_NUM,
+                                             P_DOC_TYPE      => 'REIMB_INVOICE',
+                                             X_RETURN_STATUS => X_RETURN_STATUS,
+                                             X_MSG_DATA      => X_RETURN_MSG);
+            IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '1043';
+               V_ERROR_MSG  := SUBSTRB(X_RETURN_MSG, 1, 1000);
+               RAISE ERROR1_EXP;
+            END IF;
+         ELSE
+            -- 2.2 0金额发票记录跳过前置校验日志，便于追踪
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票金额为0，跳过付款计划存在性校验，直接生成发票，单据号=' ||
+                                                 R_INVOICES_H.INVOICE_NUM,
+                                                 P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
          END IF;
 
          -- 3. HEC 员工报销来源可能没有供应商主数据，先按员工和银行信息创建/补齐员工供应商。
@@ -4917,7 +4949,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          END IF;
 
           -- 17. HEC 报销发票需要生成付款计划，按来源 G_DOC_SOURCE 控制；其他来源按原逻辑不创建付款计划。
-          IF R_INVOICES_H.SOURCE = G_DOC_SOURCE THEN
+          -- 17.1 V4.3 2026-10-09 liguanhua: 0金额发票无需创建自定义付款计划，EBS标准导入程序已自动生成1行0金额计划付款行。
+          IF R_INVOICES_H.SOURCE = G_DOC_SOURCE AND NVL(R_INVOICES_H.ENTERED_AMOUNT, 0) <> 0 THEN
              CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始创建付款计划', P_PACKAGE_NAME => G_PKG_NAME);
              /**
               * @Description
@@ -4941,6 +4974,14 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                        '，错误：' ||
                                        NVL(X_RETURN_MSG, '未知错误'));
             END IF;
+         ELSE
+             -- 17.2 0金额发票记录跳过后置付款计划创建日志，避免产生缺失报警
+             IF R_INVOICES_H.SOURCE = G_DOC_SOURCE AND NVL(R_INVOICES_H.ENTERED_AMOUNT, 0) = 0 THEN
+                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '应付发票金额为0，无需创建自定义付款计划，标准程序已自动生成计划付款行，单据号=' ||
+                                                     R_INVOICES_H.INVOICE_NUM,
+                                                     P_MODULE => 'PROCESS_ONE_REIMB_INVOICE',
+                                                     P_PACKAGE_NAME => G_PKG_NAME);
+             END IF;
          END IF;
 
          -- 18. 如果存在以当前发票号为 APPLY_NUM 的预付款核销申请，发票创建成功后自动触发核销。
