@@ -22,6 +22,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V2.9     2026-07-15  liguanhua        阶段三：删除无调用的 FREEZE/PROCESS_ONE/UPDATE/RELEASE 兼容包装
    *     V3.0     2026-07-15  liguanhua        阶段三：删除入口包剩余无调用 UTIL/付款计划/GET_PREPAY_REMAIN 兼容方法
    *     V3.1     2026-09-22  liguanhua        PROCESS_CANCEL_INVOICE 改为动态调用解耦，防止未发布模块阻断门面包
+   *     V3.2     2026-10-13  echizen_hua      恢复包头遗漏的 PROCESS_CREDIT_ZERO_PAYMENT 声明
       *===============================================================*/
 
    /*===============================================================
@@ -193,7 +194,13 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-29   echizen_hua       Creation
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
+     V1.2      2026-10-13   echizen_hua       恢复包头声明，修复立即并发程序启动报错
    ===============================================================*/
+   PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
+                                         RETCODE        OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
+
    /*===============================================================
      Program Name:   PROCESS_CANCEL_INVOICE
      Author      :   liguanghua
