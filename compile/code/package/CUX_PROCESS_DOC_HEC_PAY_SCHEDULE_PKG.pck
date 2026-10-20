@@ -25,6 +25,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.7     2026-08-31  echizen_hua      发票后置创建付款计划优化：增加并发锁重试与强制接管机制（TAKEOVER_PAY_SCHEDULE_LOCK），防止被定时任务并发锁定后静默跳过。
    *     V1.8     2026-09-22  liguanhua        支持负数发票/冲销报销单放行负数付款计划。
    *     V1.9     2026-10-09  liguanhua        合并多冻结行级联贪心扣减解冻（方案二）；CUR_UPD_SCHEDULE_LINES 游标增加按接口行金额从大到小排序。
+   *     V2.0     2026-10-20  echizen_hua      修正兜底 ERROR 不覆盖“锁定处理中”占位消息；补齐 6 处 APS UPDATE 审计列维护。
    *===============================================================*/
 
    PROCEDURE PROCESS_PAYMENT_SCHEDULE(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -113,6 +114,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    *     V1.0     2026-07-15  liguanhua        Created
    *     V1.8     2026-09-22  liguanhua        支持负数发票/冲销报销单放行负数付款计划
    *     V1.9     2026-10-09  liguanhua        合并多冻结行级联贪心扣减解冻（方案二）；CUR_UPD_SCHEDULE_LINES 游标增加按接口行金额从大到小排序。
+   *     V2.0     2026-10-20  echizen_hua      修正兜底 ERROR 不覆盖“锁定处理中”占位消息；补齐 6 处 APS UPDATE 审计列维护。
    *===============================================================*/
 
    -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
@@ -128,6 +130,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
    G_PAY_STATUS_LEGACY_UNPROCESS CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_LEGACY_UNPROCESS;
    G_PAY_STATUS_LEGACY_SUCCESS   CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_LEGACY_SUCCESS;
    G_PAY_STATUS_LEGACY_FAILED    CONSTANT VARCHAR2(30) := CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_LEGACY_FAILED;
+   -- V2.0 2026-10-20 echizen_hua: FREEZE_PAY_SCHEDULE_DATA 写入的锁定占位消息前缀。
+   --   兜底 ERROR 需要据此区分“本轮仅被锁定未处理”与“本轮已写入真实业务错误”，只覆盖前者。
+   G_PAY_STATUS_LOCKING_PREFIX   CONSTANT VARCHAR2(30) := '锁定处理中';
 
    PROCEDURE LOG_PAY_SCHEDULE(P_MSG IN VARCHAR2) IS
    BEGIN
@@ -1477,7 +1482,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                       -- V1.1 2026-05-07 echizen_hua: 原付款计划金额被冲减时同步维护发票币金额，
                       -- 避免 INV_CURR_GROSS_AMOUNT 汇总与 GROSS_AMOUNT/AMOUNT_REMAINING 不一致。
                       PS.INV_CURR_GROSS_AMOUNT = PS.INV_CURR_GROSS_AMOUNT -
-                                                 NVL(PS.AMOUNT_REMAINING, 0)
+                                                 NVL(PS.AMOUNT_REMAINING, 0),
+                      -- V2.0 2026-10-20 echizen_hua: 补维护审计列，避免包内金额变更不在 APS 留痕。
+                      PS.LAST_UPDATE_DATE      = SYSDATE,
+                      PS.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
+                      PS.LAST_UPDATE_LOGIN     = FND_GLOBAL.LOGIN_ID
                 WHERE PS.INVOICE_ID = L_INVOICE_ID
                   AND PS.GROSS_AMOUNT > NVL(PS.AMOUNT_REMAINING, 0); --已经有支付金额的
                LOG_PAY_SCHEDULE('更新已部分支付默认付款计划完成，INVOICE_ID=' || L_INVOICE_ID ||
@@ -2433,7 +2442,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                               SET APS.GROSS_AMOUNT          = APS.GROSS_AMOUNT - L_CURR_DECREASE,
                                   APS.INV_CURR_GROSS_AMOUNT = APS.INV_CURR_GROSS_AMOUNT - L_CURR_DECREASE,
                                   APS.AMOUNT_REMAINING      = APS.AMOUNT_REMAINING - L_CURR_DECREASE,
-                                  APS.HOLD_FLAG             = 'Y'
+                                  APS.HOLD_FLAG             = 'Y',
+                                  -- V2.0 2026-10-20 echizen_hua: 补维护审计列，冻结行扣减时间可追溯。
+                                  APS.LAST_UPDATE_DATE      = SYSDATE,
+                                  APS.LAST_UPDATED_BY       = FND_GLOBAL.USER_ID,
+                                  APS.LAST_UPDATE_LOGIN     = FND_GLOBAL.LOGIN_ID
                             WHERE APS.INVOICE_ID = L_INVOICE_ID
                               AND APS.PAYMENT_NUM = CUR_FROZEN.PAYMENT_NUM;
 
@@ -2620,7 +2633,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                        P_INVOICE_ID => L_INVOICE_ID,
                                                        P_AMOUNT     => REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT);
                          UPDATE AP_PAYMENT_SCHEDULES_ALL APS
-                            SET APS.DUE_DATE = REC_UPD_SCHEDULE_LINES.DUE_DATE
+                            SET APS.DUE_DATE = REC_UPD_SCHEDULE_LINES.DUE_DATE,
+                                -- V2.0 2026-10-20 echizen_hua: 补维护审计列，到期日调整时间可追溯。
+                                APS.LAST_UPDATE_DATE   = SYSDATE,
+                                APS.LAST_UPDATED_BY    = FND_GLOBAL.USER_ID,
+                                APS.LAST_UPDATE_LOGIN  = FND_GLOBAL.LOGIN_ID
                          WHERE APS.INVOICE_ID = L_INVOICE_ID
                            AND APS.PAYMENT_NUM = L_SOURCE_PAYMENT_NUM
                            AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
@@ -2686,7 +2703,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                               REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
                                   APS.AMOUNT_REMAINING = APS.AMOUNT_REMAINING -
                                                          REC_UPD_SCHEDULE_LINES.PAYMENT_AMOUNT,
-                                  APS.HOLD_FLAG        = 'Y'
+                                  APS.HOLD_FLAG        = 'Y',
+                                  -- V2.0 2026-10-20 echizen_hua: 补维护审计列，拆分原行变更时间可追溯。
+                                  APS.LAST_UPDATE_DATE   = SYSDATE,
+                                  APS.LAST_UPDATED_BY    = FND_GLOBAL.USER_ID,
+                                  APS.LAST_UPDATE_LOGIN  = FND_GLOBAL.LOGIN_ID
                              WHERE APS.INVOICE_ID = DATA.INVOICE_ID
                                AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
                            LOG_PAY_SCHEDULE('拆分原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
@@ -3147,7 +3168,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                                                                2),
                             APS.AMOUNT_REMAINING    = ROUND(APS.AMOUNT_REMAINING - L_HANDLE_AMOUNT,
                                                             2), /*APS.AMOUNT_REMAINING - L_HANDLE_AMOUNT,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
-                            APS.PAYMENT_STATUS_FLAG = 'Y'
+                            APS.PAYMENT_STATUS_FLAG = 'Y',
+                            -- V2.0 2026-10-20 echizen_hua: 补维护审计列，无单号拆分原行变更时间可追溯。
+                            APS.LAST_UPDATE_DATE    = SYSDATE,
+                            APS.LAST_UPDATED_BY     = FND_GLOBAL.USER_ID,
+                            APS.LAST_UPDATE_LOGIN   = FND_GLOBAL.LOGIN_ID
                        WHERE APS.INVOICE_ID = DATA.INVOICE_ID
                          AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
                      LOG_PAY_SCHEDULE('无单号拆分更新原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
@@ -3303,7 +3328,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
                             APS.AMOUNT_REMAINING    = ROUND(APS.AMOUNT_REMAINING -
                                                             DATA.AMOUNT_REMAINING,
                                                             2), /*APS.AMOUNT_REMAINING - DATA.AMOUNT_REMAINING,*/ --MOD BY IS_CHENMANQIONG 20181120 ERP-170
-                            APS.PAYMENT_STATUS_FLAG = 'Y'
+                            APS.PAYMENT_STATUS_FLAG = 'Y',
+                            -- V2.0 2026-10-20 echizen_hua: 补维护审计列，无单号余额拆分原行变更时间可追溯。
+                            APS.LAST_UPDATE_DATE    = SYSDATE,
+                            APS.LAST_UPDATED_BY     = FND_GLOBAL.USER_ID,
+                            APS.LAST_UPDATE_LOGIN   = FND_GLOBAL.LOGIN_ID
                        WHERE APS.INVOICE_ID = DATA.INVOICE_ID
                          AND APS.PAYMENT_NUM = DATA.PAYMENT_NUM;
                      LOG_PAY_SCHEDULE('无单号余额拆分更新原付款计划完成，INVOICE_ID=' || DATA.INVOICE_ID ||
@@ -4069,6 +4098,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
       LOG_PAY_SCHEDULE('--------------更新付款计划结束(无单据号)-------------');
 
       -- 7.1 三段逻辑结束后仍未生成最终状态的锁定行，统一转 ERROR，避免并发请求显示成功但明细停留在处理中。
+      -- V2.0 2026-10-20 echizen_hua: 上一轮已是 ERROR 的锁定行，本轮仅被 FREEZE 写入“锁定处理中，请求ID=…”占位消息，
+      --   若继续按“排除 FAILED”处理，INT_MES 将永久停留在占位文本，运维会误判为“仍在处理中”。
+      --   调整口径：成功状态一律不覆盖；FAILED 状态仅在消息仍为锁定占位文本时覆盖为兜底失败原因；
+      --   本轮已由 UPDATE_PAY_SCHED_STATUS 写入真实业务错误的行（消息非占位前缀）保持原样，避免丢失真实原因。
       UPDATE CUX_PAYMENT_SCHEDULES CPS
          SET CPS.INT_STATUS       = G_PAY_STATUS_FAILED,
              CPS.INT_MES          = SUBSTRB('付款计划处理结束时仍未生成结果，可能原因：发票/OU/供应商等条件未命中处理游标，请检查接口数据',
@@ -4079,9 +4112,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG" IS
          AND CPS.REQUEST_ID = L_LOCK_REQUEST_ID
          AND CPS.SOURCE_CODE = G_DOC_SOURCE
          AND CPS.INT_STATUS NOT IN (G_PAY_STATUS_SUCCESS,
-                                    G_PAY_STATUS_FAILED,
-                                    G_PAY_STATUS_LEGACY_SUCCESS,
-                                    G_PAY_STATUS_LEGACY_FAILED);
+                                    G_PAY_STATUS_LEGACY_SUCCESS)
+         AND (CPS.INT_STATUS NOT IN (G_PAY_STATUS_FAILED,
+                                     G_PAY_STATUS_LEGACY_FAILED)
+              OR CPS.INT_MES LIKE G_PAY_STATUS_LOCKING_PREFIX || '%');
 
       L_PENDING_CNT := SQL%ROWCOUNT;
       IF L_PENDING_CNT > 0 THEN
