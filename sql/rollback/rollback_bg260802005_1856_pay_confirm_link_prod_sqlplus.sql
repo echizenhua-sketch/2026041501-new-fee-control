@@ -1,0 +1,84 @@
+--===============================================================================
+-- Program Name:   rollback_bg260802005_1856_pay_confirm_link_prod_sqlplus.sql
+-- Author      :   liguanghua
+-- Created     :   2026-10-20
+-- Purpose     :   回滚 PROD N_HEC 付款确认回传断链修复（BG260802005, BG260801856）
+-- Parameters  :   无
+-- Return      :   无
+-- Description :   将 AP_PAYMENT_SCHEDULES_ALL.ATTRIBUTE2 重置回 NULL，
+--                 将 CUX_PAYMENT_SCHEDULES.APS_PAYMENT_NUM 重置回 NULL。
+-- Update History
+-- Version    Date         Name             Description
+-- --------  ----------   ---------------   ---------------------------------
+-- V1.0      2026-10-20   liguanghua       Creation
+--===============================================================================
+
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+SET LINESIZE 280;
+SET PAGESIZE 200;
+SET FEEDBACK ON;
+SET VERIFY OFF;
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK;
+
+PROMPT ============================================================
+PROMPT ROLLBACK PROD: N_HEC payment confirm link for BG260802005 & BG260801856
+PROMPT ============================================================
+
+DECLARE
+   L_GLOBAL_NAME VARCHAR2(4000);
+   L_DB_NAME     VARCHAR2(100);
+BEGIN
+   -- 1. 目标门禁
+   SELECT GLOBAL_NAME INTO L_GLOBAL_NAME FROM GLOBAL_NAME@TO_EBS_PROD_APPS;
+   SELECT NAME INTO L_DB_NAME FROM V$DATABASE@TO_EBS_PROD_APPS;
+   IF L_GLOBAL_NAME <> 'PROD.AULDEY.COM' OR L_DB_NAME <> 'PRODCDB' THEN
+      RAISE_APPLICATION_ERROR(-20001, 'Target gate failed: ' || L_GLOBAL_NAME || '/' || L_DB_NAME);
+   END IF;
+
+   -- 2. 回滚 BG260802005
+   UPDATE AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+      SET APS.ATTRIBUTE2        = NULL,
+          APS.LAST_UPDATE_DATE  = SYSDATE,
+          APS.LAST_UPDATED_BY   = -1,
+          APS.LAST_UPDATE_LOGIN = -1
+    WHERE APS.INVOICE_ID = 2441451
+      AND APS.PAYMENT_NUM = 1
+      AND APS.ATTRIBUTE2 = '282087';
+   DBMS_OUTPUT.PUT_LINE('ROLLBACK BG260802005 APS rowcount=' || SQL%ROWCOUNT);
+
+   UPDATE CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+      SET CPS.APS_PAYMENT_NUM  = NULL,
+          CPS.LAST_UPDATE_DATE = SYSDATE
+    WHERE CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.INTERFACE_ID = 272899;
+   DBMS_OUTPUT.PUT_LINE('ROLLBACK BG260802005 CPS rowcount=' || SQL%ROWCOUNT);
+
+   -- 3. 回滚 BG260801856
+   UPDATE AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+      SET APS.ATTRIBUTE2        = NULL,
+          APS.LAST_UPDATE_DATE  = SYSDATE,
+          APS.LAST_UPDATED_BY   = -1,
+          APS.LAST_UPDATE_LOGIN = -1
+    WHERE APS.INVOICE_ID = 2435651
+      AND APS.PAYMENT_NUM = 1
+      AND APS.ATTRIBUTE2 = '265284-265285-265286-265288';
+   DBMS_OUTPUT.PUT_LINE('ROLLBACK BG260801856 APS rowcount=' || SQL%ROWCOUNT);
+
+   UPDATE CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+      SET CPS.APS_PAYMENT_NUM  = NULL,
+          CPS.LAST_UPDATE_DATE = SYSDATE
+    WHERE CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.INTERFACE_ID IN (272107, 272108, 272109, 272110);
+   DBMS_OUTPUT.PUT_LINE('ROLLBACK BG260801856 CPS rowcount=' || SQL%ROWCOUNT);
+
+   COMMIT;
+   DBMS_OUTPUT.PUT_LINE('ROLLBACK COMMITTED.');
+EXCEPTION
+   WHEN OTHERS THEN
+      ROLLBACK;
+      DBMS_OUTPUT.PUT_LINE('ROLLBACK FAILED: ' || SQLERRM);
+      RAISE;
+END;
+/
+
+EXIT;

@@ -1,0 +1,314 @@
+--===============================================================================
+-- Program Name:   fix_bg260802005_1856_pay_confirm_link_prod_sqlplus.sql
+-- Author      :   liguanghua
+-- Created     :   2026-10-20
+-- Purpose     :   修复 PROD N_HEC 付款确认回传断链（2 单：BG260802005, BG260801856）
+-- Parameters  :   无
+-- Return      :   无
+-- Description :
+--   范围：
+--     1) BG260802005  INVOICE_ID=2441451  预付款发票  P1  1 CPS 行  金额 23340.00
+--        补写 APS.ATTRIBUTE2='282087'，补写 CPS.APS_PAYMENT_NUM=1，重置回传状态为 NULL。
+--     2) BG260801856  INVOICE_ID=2435651  杂项发票    P1  4 CPS 行  金额合计 158844.00
+--        补写 APS.ATTRIBUTE2='265284-265285-265286-265288'，补写 CPS.APS_PAYMENT_NUM=1，重置回传状态为 NULL。
+--   安全门禁：
+--     1) 目标门 GLOBAL_NAME = 'PROD.AULDEY.COM' 且 V$DATABASE.NAME = 'PRODCDB'；
+--     2) 链接长度门 <= 150；
+--     3) 单据守卫：发票 ID、未补链状态(ATTRIBUTE2 IS NULL)、已支付状态(NEGOTIABLE支票)、CPS行数与金额严格校验；
+--     4) 修复后候选数严格断言必须为 2（每单各 1 候选），不符自动回滚；
+--   回滚脚本：sql/rollback/rollback_bg260802005_1856_pay_confirm_link_prod_sqlplus.sql
+-- Update History
+-- Version    Date         Name             Description
+-- --------  ----------   ---------------   ---------------------------------
+-- V1.0      2026-10-20   liguanghua       Creation
+--===============================================================================
+
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+SET LINESIZE 280;
+SET PAGESIZE 200;
+SET FEEDBACK ON;
+SET VERIFY OFF;
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK;
+
+PROMPT ============================================================
+PROMPT FIX PROD: N_HEC payment confirm link for BG260802005 & BG260801856
+PROMPT Scope:
+PROMPT   1) BG260802005 / INVOICE_ID=2441451 / APS.ATTRIBUTE2 NULL -> '282087', CPS.APS_PAYMENT_NUM -> 1
+PROMPT   2) BG260801856 / INVOICE_ID=2435651 / APS.ATTRIBUTE2 NULL -> '265284-265285-265286-265288', CPS.APS_PAYMENT_NUM -> 1
+PROMPT Rollback: sql/rollback/rollback_bg260802005_1856_pay_confirm_link_prod_sqlplus.sql
+PROMPT ============================================================
+
+DECLARE
+   L_GLOBAL_NAME  VARCHAR2(4000);
+   L_DB_NAME      VARCHAR2(100);
+   L_CNT          NUMBER;
+   L_ATTR         VARCHAR2(150);
+   L_GROSS        NUMBER;
+   L_SUM_AMT      NUMBER;
+   L_CANDIDATE_2005 NUMBER;
+   L_CANDIDATE_1856 NUMBER;
+   L_LINK_2005    CONSTANT VARCHAR2(150) := '282087';
+   L_LINK_1856    CONSTANT VARCHAR2(150) := '265284-265285-265286-265288';
+
+   PROCEDURE LOG_LINE(P_MSG IN VARCHAR2) IS
+   BEGIN
+      DBMS_OUTPUT.PUT_LINE(P_MSG);
+   END;
+
+   PROCEDURE ASSERT_TRUE(P_COND IN BOOLEAN, P_MSG IN VARCHAR2) IS
+   BEGIN
+      IF NOT P_COND THEN
+         RAISE_APPLICATION_ERROR(-20099, P_MSG);
+      END IF;
+   END;
+BEGIN
+   -- 1. 目标门禁：只允许在 PROD 执行
+   SELECT GLOBAL_NAME INTO L_GLOBAL_NAME FROM GLOBAL_NAME@TO_EBS_PROD_APPS;
+   SELECT NAME INTO L_DB_NAME FROM V$DATABASE@TO_EBS_PROD_APPS;
+   LOG_LINE('TARGET=' || L_GLOBAL_NAME || ' / ' || L_DB_NAME);
+   ASSERT_TRUE(L_GLOBAL_NAME = 'PROD.AULDEY.COM', 'Target gate failed: GLOBAL_NAME=' || L_GLOBAL_NAME);
+   ASSERT_TRUE(L_DB_NAME = 'PRODCDB', 'Target gate failed: DB_NAME=' || L_DB_NAME);
+
+   -- 2. 字段长度门禁
+   ASSERT_TRUE(LENGTH(L_LINK_2005) <= 150, '2005 link too long: ' || LENGTH(L_LINK_2005));
+   ASSERT_TRUE(LENGTH(L_LINK_1856) <= 150, '1856 link too long: ' || LENGTH(L_LINK_1856));
+
+   -- ============================================================
+   -- 3. BG260802005 守卫与修复
+   -- ============================================================
+   -- 3.1 校验发票存在且未被修改
+   SELECT COUNT(*), MAX(AI.INVOICE_AMOUNT)
+     INTO L_CNT, L_GROSS
+     FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+    WHERE AI.INVOICE_ID = 2441451
+      AND AI.INVOICE_NUM = 'BG260802005';
+   ASSERT_TRUE(L_CNT = 1, 'BG260802005 AI row count mismatch: ' || L_CNT);
+   ASSERT_TRUE(L_GROSS = 23340, 'BG260802005 AI AMOUNT mismatch: ' || L_GROSS);
+
+   -- 3.2 校验 AP 付款计划未绑定
+   SELECT COUNT(*), MAX(APS.ATTRIBUTE2), MAX(APS.GROSS_AMOUNT)
+     INTO L_CNT, L_ATTR, L_GROSS
+     FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+    WHERE APS.INVOICE_ID = 2441451
+      AND APS.PAYMENT_NUM = 1;
+   ASSERT_TRUE(L_CNT = 1, 'BG260802005 APS row count mismatch: ' || L_CNT);
+   ASSERT_TRUE(L_ATTR IS NULL, 'BG260802005 APS.ATTRIBUTE2 already set: ' || L_ATTR);
+   ASSERT_TRUE(L_GROSS = 23340, 'BG260802005 APS GROSS mismatch: ' || L_GROSS);
+
+   -- 3.3 校验已通过支票付款且支票可流通
+   SELECT COUNT(*)
+     INTO L_CNT
+     FROM AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS AIP
+     JOIN AP_CHECKS_ALL@TO_EBS_PROD_APPS AC
+       ON AC.CHECK_ID = AIP.CHECK_ID
+    WHERE AIP.INVOICE_ID = 2441451
+      AND AIP.PAYMENT_NUM = 1
+      AND AIP.AMOUNT = 23340
+      AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE';
+   ASSERT_TRUE(L_CNT = 1, 'BG260802005 AIP NEGOTIABLE check mismatch: ' || L_CNT);
+
+   -- 3.4 校验 CPS 接口表唯一行
+   SELECT COUNT(*), MAX(CPS.PAYMENT_AMOUNT)
+     INTO L_CNT, L_GROSS
+     FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+    WHERE CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.EXPENSE_DOC_NUM = 'BG260802005'
+      AND CPS.INTERFACE_ID = 272899
+      AND CPS.SOURCE_ID = '282087';
+   ASSERT_TRUE(L_CNT = 1, 'BG260802005 CPS row count mismatch: ' || L_CNT);
+   ASSERT_TRUE(L_GROSS = 23340, 'BG260802005 CPS AMOUNT mismatch: ' || L_GROSS);
+
+   -- 3.5 执行 BG260802005 补链
+   UPDATE AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+      SET APS.ATTRIBUTE2        = L_LINK_2005,
+          APS.LAST_UPDATE_DATE  = SYSDATE,
+          APS.LAST_UPDATED_BY   = -1,
+          APS.LAST_UPDATE_LOGIN = -1
+    WHERE APS.INVOICE_ID = 2441451
+      AND APS.PAYMENT_NUM = 1
+      AND APS.ATTRIBUTE2 IS NULL;
+   ASSERT_TRUE(SQL%ROWCOUNT = 1, 'BG260802005 APS UPDATE rowcount mismatch: ' || SQL%ROWCOUNT);
+
+   UPDATE CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+      SET CPS.APS_PAYMENT_NUM        = 1,
+          CPS.INT_STATUS             = 'COMPLETED',
+          CPS.PAYMENT_RESULT_STATUS  = NULL,
+          CPS.PAYMENT_RESULT_MESSAGE = NULL,
+          CPS.CURRENT_PAY_AMOUNT     = NULL,
+          CPS.LAST_UPDATE_DATE       = SYSDATE
+    WHERE CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.INTERFACE_ID = 272899
+      AND CPS.EXPENSE_DOC_NUM = 'BG260802005';
+   ASSERT_TRUE(SQL%ROWCOUNT = 1, 'BG260802005 CPS UPDATE rowcount mismatch: ' || SQL%ROWCOUNT);
+   LOG_LINE('FIXED: BG260802005 P1 linked to SOURCE_ID 282087, CPS.APS_PAYMENT_NUM=1');
+
+   -- ============================================================
+   -- 4. BG260801856 守卫与修复
+   -- ============================================================
+   -- 4.1 校验发票存在且未被修改
+   SELECT COUNT(*), MAX(AI.INVOICE_AMOUNT)
+     INTO L_CNT, L_GROSS
+     FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS AI
+    WHERE AI.INVOICE_ID = 2435651
+      AND AI.INVOICE_NUM = 'BG260801856';
+   ASSERT_TRUE(L_CNT = 1, 'BG260801856 AI row count mismatch: ' || L_CNT);
+   ASSERT_TRUE(L_GROSS = 158844, 'BG260801856 AI AMOUNT mismatch: ' || L_GROSS);
+
+   -- 4.2 校验 AP 付款计划未绑定
+   SELECT COUNT(*), MAX(APS.ATTRIBUTE2), MAX(APS.GROSS_AMOUNT)
+     INTO L_CNT, L_ATTR, L_GROSS
+     FROM AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+    WHERE APS.INVOICE_ID = 2435651
+      AND APS.PAYMENT_NUM = 1;
+   ASSERT_TRUE(L_CNT = 1, 'BG260801856 APS row count mismatch: ' || L_CNT);
+   ASSERT_TRUE(L_ATTR IS NULL, 'BG260801856 APS.ATTRIBUTE2 already set: ' || L_ATTR);
+   ASSERT_TRUE(L_GROSS = 158844, 'BG260801856 APS GROSS mismatch: ' || L_GROSS);
+
+   -- 4.3 校验已通过支票付款 111190.80 且支票可流通
+   SELECT COUNT(*)
+     INTO L_CNT
+     FROM AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS AIP
+     JOIN AP_CHECKS_ALL@TO_EBS_PROD_APPS AC
+       ON AC.CHECK_ID = AIP.CHECK_ID
+    WHERE AIP.INVOICE_ID = 2435651
+      AND AIP.PAYMENT_NUM = 1
+      AND AIP.AMOUNT = 111190.80
+      AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE';
+   ASSERT_TRUE(L_CNT = 1, 'BG260801856 AIP NEGOTIABLE check mismatch: ' || L_CNT);
+
+   -- 4.4 校验 CPS 接口表 4 行记录与金额总计
+   SELECT COUNT(*), SUM(CPS.PAYMENT_AMOUNT)
+     INTO L_CNT, L_SUM_AMT
+     FROM CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+    WHERE CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.EXPENSE_DOC_NUM = 'BG260801856'
+      AND CPS.INTERFACE_ID IN (272107, 272108, 272109, 272110);
+   ASSERT_TRUE(L_CNT = 4, 'BG260801856 CPS row count expected 4, got: ' || L_CNT);
+   ASSERT_TRUE(L_SUM_AMT = 158844, 'BG260801856 CPS total AMOUNT mismatch: ' || L_SUM_AMT);
+
+   -- 4.5 执行 BG260801856 补链
+   UPDATE AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS
+      SET APS.ATTRIBUTE2        = L_LINK_1856,
+          APS.LAST_UPDATE_DATE  = SYSDATE,
+          APS.LAST_UPDATED_BY   = -1,
+          APS.LAST_UPDATE_LOGIN = -1
+    WHERE APS.INVOICE_ID = 2435651
+      AND APS.PAYMENT_NUM = 1
+      AND APS.ATTRIBUTE2 IS NULL;
+   ASSERT_TRUE(SQL%ROWCOUNT = 1, 'BG260801856 APS UPDATE rowcount mismatch: ' || SQL%ROWCOUNT);
+
+   UPDATE CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS CPS
+      SET CPS.APS_PAYMENT_NUM        = 1,
+          CPS.INT_STATUS             = 'COMPLETED',
+          CPS.PAYMENT_RESULT_STATUS  = NULL,
+          CPS.PAYMENT_RESULT_MESSAGE = NULL,
+          CPS.CURRENT_PAY_AMOUNT     = NULL,
+          CPS.LAST_UPDATE_DATE       = SYSDATE
+    WHERE CPS.SOURCE_CODE = 'N_HEC'
+      AND CPS.INTERFACE_ID IN (272107, 272108, 272109, 272110)
+      AND CPS.EXPENSE_DOC_NUM = 'BG260801856';
+   ASSERT_TRUE(SQL%ROWCOUNT = 4, 'BG260801856 CPS UPDATE rowcount expected 4, got: ' || SQL%ROWCOUNT);
+   LOG_LINE('FIXED: BG260801856 P1 linked to 265284-265285-265286-265288, CPS.APS_PAYMENT_NUM=1 (4 rows)');
+
+   -- ============================================================
+   -- 5. 校验修复后回传候选数（两单各必须为 1）
+   -- ============================================================
+   SELECT COUNT(*)
+     INTO L_CANDIDATE_2005
+     FROM (
+           SELECT 1
+             FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS          AI,
+                  AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS,
+                  AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS  AIP,
+                  AP_CHECKS_ALL@TO_EBS_PROD_APPS            AC,
+                  HR_OPERATING_UNITS@TO_EBS_PROD_APPS       HOU,
+                  FND_USER@TO_EBS_PROD_APPS                 FU,
+                  PER_ALL_PEOPLE_F@TO_EBS_PROD_APPS         PF,
+                  CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS    CPS
+            WHERE AI.INVOICE_ID = APS.INVOICE_ID
+              AND AI.INVOICE_ID = AIP.INVOICE_ID
+              AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
+              AND AIP.CHECK_ID = AC.CHECK_ID
+              AND NVL(AI.INVOICE_TYPE_LOOKUP_CODE, '#') <> 'CREDIT'
+              AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
+              AND AI.ORG_ID = HOU.ORGANIZATION_ID
+              AND AC.CREATED_BY = FU.USER_ID
+              AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
+              AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
+              AND ((CPS.APS_PAYMENT_NUM IS NOT NULL AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
+                OR (CPS.APS_PAYMENT_NUM IS NULL AND
+                    (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                     OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID)))
+              AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
+              AND CPS.SOURCE_CODE = 'N_HEC'
+              AND AI.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
+              AND CPS.ORG_ID = HOU.SHORT_CODE
+              AND NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = 'BG260802005'
+            GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
+                     PF.ATTRIBUTE2,
+                     HOU.SHORT_CODE,
+                     AI.INVOICE_NUM,
+                     AI.INVOICE_TYPE_LOOKUP_CODE,
+                     AI.ATTRIBUTE12,
+                     AI.INVOICE_DATE
+           HAVING ROUND(SUM(AIP.AMOUNT) / NULLIF(COUNT(DISTINCT CPS.INTERFACE_ID), 0), 2) <>
+                  ROUND(SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0)) / NULLIF(COUNT(DISTINCT AIP.INVOICE_PAYMENT_ID), 0), 2));
+   ASSERT_TRUE(L_CANDIDATE_2005 = 1, 'BG260802005 candidate expected 1, got: ' || L_CANDIDATE_2005);
+
+   SELECT COUNT(*)
+     INTO L_CANDIDATE_1856
+     FROM (
+           SELECT 1
+             FROM AP_INVOICES_ALL@TO_EBS_PROD_APPS          AI,
+                  AP_PAYMENT_SCHEDULES_ALL@TO_EBS_PROD_APPS APS,
+                  AP_INVOICE_PAYMENTS_ALL@TO_EBS_PROD_APPS  AIP,
+                  AP_CHECKS_ALL@TO_EBS_PROD_APPS            AC,
+                  HR_OPERATING_UNITS@TO_EBS_PROD_APPS       HOU,
+                  FND_USER@TO_EBS_PROD_APPS                 FU,
+                  PER_ALL_PEOPLE_F@TO_EBS_PROD_APPS         PF,
+                  CUX_PAYMENT_SCHEDULES@TO_EBS_PROD_APPS    CPS
+            WHERE AI.INVOICE_ID = APS.INVOICE_ID
+              AND AI.INVOICE_ID = AIP.INVOICE_ID
+              AND APS.PAYMENT_NUM = AIP.PAYMENT_NUM
+              AND AIP.CHECK_ID = AC.CHECK_ID
+              AND NVL(AI.INVOICE_TYPE_LOOKUP_CODE, '#') <> 'CREDIT'
+              AND NVL(AC.STATUS_LOOKUP_CODE, 'VOIDED') = 'NEGOTIABLE'
+              AND AI.ORG_ID = HOU.ORGANIZATION_ID
+              AND AC.CREATED_BY = FU.USER_ID
+              AND FU.EMPLOYEE_ID = PF.PERSON_ID(+)
+              AND TRUNC(SYSDATE) BETWEEN PF.EFFECTIVE_START_DATE(+) AND PF.EFFECTIVE_END_DATE(+)
+              AND ((CPS.APS_PAYMENT_NUM IS NOT NULL AND APS.PAYMENT_NUM = CPS.APS_PAYMENT_NUM)
+                OR (CPS.APS_PAYMENT_NUM IS NULL AND
+                    (APS.ATTRIBUTE2 = CPS.SOURCE_ID
+                     OR APS.ATTRIBUTE2 LIKE CPS.SOURCE_ID || '-%'
+                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID || '-%'
+                     OR APS.ATTRIBUTE2 LIKE '%-' || CPS.SOURCE_ID)))
+              AND NVL(CPS.FROZEN_FLAG, 'N') <> 'Y'
+              AND CPS.SOURCE_CODE = 'N_HEC'
+              AND AI.INVOICE_NUM = CPS.EXPENSE_DOC_NUM
+              AND CPS.ORG_ID = HOU.SHORT_CODE
+              AND NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM) = 'BG260801856'
+            GROUP BY NVL(CPS.ATTRIBUTE3, CPS.EXPENSE_DOC_NUM),
+                     PF.ATTRIBUTE2,
+                     HOU.SHORT_CODE,
+                     AI.INVOICE_NUM,
+                     AI.INVOICE_TYPE_LOOKUP_CODE,
+                     AI.ATTRIBUTE12,
+                     AI.INVOICE_DATE
+           HAVING ROUND(SUM(AIP.AMOUNT) / NULLIF(COUNT(DISTINCT CPS.INTERFACE_ID), 0), 2) <>
+                  ROUND(SUM(NVL(CPS.CURRENT_PAY_AMOUNT, 0)) / NULLIF(COUNT(DISTINCT AIP.INVOICE_PAYMENT_ID), 0), 2));
+   ASSERT_TRUE(L_CANDIDATE_1856 = 1, 'BG260801856 candidate expected 1, got: ' || L_CANDIDATE_1856);
+
+   COMMIT;
+   LOG_LINE('SUCCESS: Both BG260802005 and BG260801856 link fixed and verified. COMMITTED.');
+EXCEPTION
+   WHEN OTHERS THEN
+      ROLLBACK;
+      LOG_LINE('FAILED: ' || SQLERRM);
+      RAISE;
+END;
+/
+
+EXIT;
