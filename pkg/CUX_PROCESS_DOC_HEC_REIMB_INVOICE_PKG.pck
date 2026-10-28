@@ -48,6 +48,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V4.1     2026-09-16  liguanhua        对公收款单（ATTRIBUTE1 为对公收款单或发票号以 AR 开头）强制排除 PO 匹配逻辑，即使发票头存在接收起止日期亦直接进入费用报销路径，跳过负数 PO 预检，避免误判为采购接收匹配导致 1042 报错。
    *     V4.2     2026-09-28  liguanhua        应付发票生成接口中 INVOICE_DATE、GOODS_RECEIVED_DATE、INVOICE_RECEIVED_DATE、TERMS_DATE 赋值逻辑与 GL_DATE 对齐取 R_INVOICES_H.GL_DATE。
    *     V4.3     2026-10-09  liguanhua        0金额发票无需传入付款计划，放开前置校验直接生成发票；标准程序自动生成0金额计划行，后置跳过自定义付款计划创建。
+   *     V4.4     2026-10-28  liguanhua        GET_AUTO_RETURN_LINES 增加有效可用量过滤：自动模式排除已被历史/并发单据完全占用的退货候选(QUANTITY - OCC_NEG_QTY <= 0)，避免重叠期间历史退货误计入期望退货数引发 1047 报错。
    *===============================================================*/
 
 /*===============================================================
@@ -1150,7 +1151,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      V1.0      2026-08-19   echizen_hua       Creation
      V3.7      2026-08-20   echizen_hua       自动 RTV 候选永久排除 FINALLY CLOSED
      V3.8      2026-08-21   echizen_hua       按订单日期口径参数只查唯一 RTR/RTV 类型
-      V3.9      2026-08-26   echizen_hua       新增 P_PO_NUMBER 与 P_ITEM_CODE 支持 MATCH_QUANTITY 为空时的自动退货过滤
+     V3.9      2026-08-26   echizen_hua       新增 P_PO_NUMBER 与 P_ITEM_CODE 支持 MATCH_QUANTITY 为空时的自动退货过滤
+     V4.4      2026-10-28   liguanhua         增加有效可用量过滤，跳过已被历史/并发单据完全占用的退货候选
    ===============================================================*/
    PROCEDURE GET_AUTO_RETURN_LINES(P_RETURN_TRANSACTION_TYPE IN  VARCHAR2,
                                    P_PO_NUMBER                IN  VARCHAR2 DEFAULT NULL,
@@ -1164,7 +1166,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                    X_RECEIPT_LINES            OUT T_RECEIPT_LINE_TBL,
                                    X_RETURN_STATUS            OUT VARCHAR2,
                                    X_RETURN_MSG               OUT VARCHAR2) IS
-      L_IDX PLS_INTEGER := 0;
+      L_IDX         PLS_INTEGER := 0;
+      L_OCC_NEG_QTY NUMBER      := 0;
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MSG    := NULL;
@@ -1264,6 +1267,22 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                     BETWEEN P_RECEIVE_START_DATE AND P_RECEIVE_END_DATE
           ORDER BY RT.TRANSACTION_DATE, RT.TRANSACTION_ID, RT.ROWID)
       LOOP
+         -- 2.2 V4.4 2026-10-28 liguanhua: 校验退货事务有效可用量（排除已被历史/并发单据完全占用的退货记录）。
+         --                                若可用量已为0，说明已在前序发票中结清，跳过本条退货候选，避免计入期望退货数引发 1047 报错。
+         L_OCC_NEG_QTY := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_PO_RCV_OCCUPIED_QTY(
+                            P_RCV_TRANSACTION_ID => R.RCV_TRANSACTION_ID,
+                            P_DIRECTION_FLAG     => 'N');
+         IF NVL(R.QUANTITY, 0) - L_OCC_NEG_QTY <= 0 THEN
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               P_MSG => '跳过已无可用净退货量的自动退货候选，RT_ID=' || R.RCV_TRANSACTION_ID ||
+                        '，TRANSACTION_TYPE=' || R.TRANSACTION_TYPE ||
+                        '，QUANTITY=' || R.QUANTITY ||
+                        '，OCC_NEG_QTY=' || L_OCC_NEG_QTY,
+               P_MODULE => 'GET_AUTO_RETURN_LINES',
+               P_PACKAGE_NAME => G_PKG_NAME);
+            CONTINUE;
+         END IF;
+
          -- 3. 每笔退货独立写入集合，保留同一源 RECEIVE 下的多笔同类型退货事务。
          L_IDX := L_IDX + 1;
          X_RECEIPT_LINES(L_IDX).RCV_TRANSACTION_ID    := R.RCV_TRANSACTION_ID;
