@@ -5332,6 +5332,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
        2.00  2017-9-11   paolo JIRA ERP-1250  月末关账检查报表取数逻辑修改
        3.00  2026-09-15  echizen_hua          新增抵充货款检查报表
        3.01  2026-09-16  echizen_hua          优化抵充货款检查报表取数口径，剔除非新费控手工NOPAYMENT发票
+       3.02  2026-10-30  echizen_hua          修复抵充货款检查组织口径错配：通过HR_OPERATING_UNITS将ORG_ID转换为SHORT_CODE
    ==================================================*/
    PROCEDURE CHECK_AP(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                       P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -5344,8 +5345,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
       L_RECORD     TD_RECORD;
       L_START_DATE DATE;
       L_END_DATE   DATE;
+      L_COMPANY_CODE NUMBER; -- 3.02 当前业务实体对应的公司编码 SHORT_CODE
       --新增：抵充货款检查报表游标
-      CURSOR CUR_AP_DEDPAY(P_ORG_ID IN NUMBER) IS
+      --新增：抵充货款检查报表游标
+      -- 3.02 2026-10-30 echizen_hua 修复组织口径错配：CUX中间表ORG_ID存SHORT_CODE，通过HR_OPERATING_UNITS转换
+      CURSOR CUR_AP_DEDPAY(P_ORG_ID IN NUMBER, P_COMPANY_CODE IN NUMBER) IS
          SELECT DECODE(AI.DOC_SEQUENCE_ID, NULL, AI.VOUCHER_NUM, AI.DOC_SEQUENCE_VALUE) VOUCHER_NUM,
                 AI.INVOICE_NUM,
                 TO_CHAR(AI.INVOICE_DATE, 'YYYY/FMMM/FMDD') INVOICE_DATE,
@@ -5368,10 +5372,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
                       FROM CUX_PAYMENT_SCHEDULES CPS,
                            CUX_REIMB_INVOICE_H   RIH
                      WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                       AND CPS.ORG_ID = P_COMPANY_CODE
                        AND CPS.EXPENSE_DOC_NUM = RIH.INVOICE_NUM
                        AND CPS.ORG_ID = RIH.ORG_ID
                        AND RIH.INVOICE_NUM = AI.INVOICE_NUM
-                       AND RIH.ORG_ID = AI.ORG_ID
+                       AND RIH.ORG_ID = P_COMPANY_CODE
                        AND (NVL(RIH.ATTRIBUTE13, '#') <> 'S'
                             OR NVL(RIH.DEDPAY_PAY_STATUS, '#') <> 'SUCCESS'
                             OR AI.PAYMENT_STATUS_FLAG <> 'Y')
@@ -5382,10 +5387,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
                       FROM CUX_PAYMENT_SCHEDULES CPS,
                            CUX_CHECKS_REQUEST_H  CRH
                      WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                       AND CPS.ORG_ID = P_COMPANY_CODE
                        AND CPS.EXPENSE_DOC_NUM = CRH.CHECK_REQUEST_NUMBER
                        AND CPS.ORG_ID = CRH.ORG_ID
                        AND CRH.EMS_CHECK_NUM = AI.INVOICE_NUM
                        AND CRH.SOURCE = 'N_HEC'
+                       AND CRH.ORG_ID = P_COMPANY_CODE
                        AND AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
                        AND AI.PAYMENT_STATUS_FLAG <> 'Y'
                  )
@@ -6309,11 +6316,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
          FOR I IN 1 .. G_ORG_DATA.COUNT
          LOOP
             IF CHECK_AP_FLAG(G_ORG_DATA(I).ORG_ID) THEN
+               -- 1.2.1 获取当前业务实体对应的公司编码 (SHORT_CODE)
+               BEGIN
+                  SELECT CASE WHEN REGEXP_LIKE(HOU.SHORT_CODE, '^[0-9]+$') THEN TO_NUMBER(HOU.SHORT_CODE) END
+                    INTO L_COMPANY_CODE
+                    FROM HR_OPERATING_UNITS HOU
+                   WHERE HOU.ORGANIZATION_ID = G_ORG_DATA(I).ORG_ID;
+               EXCEPTION
+                  WHEN OTHERS THEN
+                     L_COMPANY_CODE := NULL;
+               END;
+
                G_TD_REC_DATA.DELETE;
-               OPEN CUR_AP_DEDPAY(P_ORG_ID => G_ORG_DATA(I).ORG_ID);
-               FETCH CUR_AP_DEDPAY BULK COLLECT
-                  INTO G_TD_REC_DATA;
-               CLOSE CUR_AP_DEDPAY;
+               IF L_COMPANY_CODE IS NOT NULL THEN
+                  OPEN CUR_AP_DEDPAY(P_ORG_ID       => G_ORG_DATA(I).ORG_ID,
+                                     P_COMPANY_CODE => L_COMPANY_CODE);
+                  FETCH CUR_AP_DEDPAY BULK COLLECT
+                     INTO G_TD_REC_DATA;
+                  CLOSE CUR_AP_DEDPAY;
+               END IF;
 
                -- 1.3 汇总表头
                L_RECORD     := NULL;
