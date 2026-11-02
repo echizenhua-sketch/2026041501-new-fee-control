@@ -66,7 +66,7 @@
 | `RECEIPT_NUMBER`、`PROCESS_MESSAGE` | 分别为 `VARCHAR2(30 BYTE)`、`VARCHAR2(4000 BYTE)` | 生成号和可读处理结果；完整消息另写日志 |
 | `CREATION_DATE`、`LAST_UPDATE_DATE`、`CREATED_BY`、`LAST_UPDATED_BY` | 日期及人员字段，非空 | Who 字段和审计 |
 | `CUX_BAD_DEBT_REC_LINE` | `INTERFACE_ID NUMBER` 主键；`OU_CODE`、`SOURCE_REFERENCE` 非空并关联控制表 | 成功单据的完整源行快照；每源行只属于一个业务键 |
-| 明细快照字段 | 保存 `SOURCE_CODE`、`ATTRIBUTE1/2`、币种、日期、期间、科目组合、借贷金额及源行版本字段 | 重跑时按 `INTERFACE_ID` 与当前行双向比较，包含 NULL 差异、行数与字段值；不依赖摘要哈希碰撞假设 |
+| 明细快照字段 | 保存 `SOURCE_CODE`、`ATTRIBUTE1/2`、币种、日期、期间、科目组合、借贷金额、汇率类型与汇率、摘要、源行版本及 GL 导入状态 | 重跑时按 `INTERFACE_ID` 与当前行双向比较，包含 NULL 差异、行数与字段值；不依赖摘要哈希碰撞假设 |
 | `JE_HEADER_ID`、`JE_LINE_NUM`、`PROCESS_GROUP_ID` | `NUMBER`；自动追溯成功的有效行均非空 | 固化源行与凭证明细的已验证关联；不以批次号单独证明 |
 
 - 成功状态、源行快照和新收款在处理事务中一起提交；初始 `N` 控制行可在独立初始化事务预先提交。失败回滚源行快照及 API 写入，再保存错误状态。历史人工确认的凭证证据应单列操作人、时间、依据及审批记录，不能伪造自动追溯字段。
