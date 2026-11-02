@@ -9,7 +9,9 @@
 --      CUX_OPERATING_UNITS(1020942, HR_OPERATING_UNITS.SHORT_CODE)
 --      CUX_GL_PERIOD_NAME(1014418, GL_PERIODS.PERIOD_NAME)
 --      CUX_STANDARD_DATE(1014487)
---   2) RUN_ALONE_FLAG='Y'：并发程序互斥，避免两个请求同时处理同一批单据；
+--   2) RUN_ALONE_FLAG='N'：不使用"独占并发管理器"（会阻塞其它并发请求）；互斥由包内
+--      单据级锁/认领保证。V1.2 起改由控制表行锁实现，本脚本仅为 V1.1 基线，禁止在
+--      V1.2 落地前按可上线状态部署。
 --      包体内另有 ATTRIBUTE3='P' 认领机制做第二道防线。
 --   3) 请求组挂载到 Receivables All(97/222)，与同类 AR 程序保持一致。
 -- ================================================================
@@ -26,6 +28,15 @@ DECLARE
    C_VS_PERIOD    CONSTANT NUMBER := 1014418; -- CUX_GL_PERIOD_NAME
    C_VS_DATE      CONSTANT NUMBER := 1014487; -- CUX_STANDARD_DATE
 BEGIN
+   -- 0 先清理历史请求组单元：必须在删除并发程序之前执行，
+   --   否则旧程序 ID 对应的组单元会变成指向不存在程序的孤儿记录
+   DELETE FROM FND_REQUEST_GROUP_UNITS
+    WHERE REQUEST_UNIT_TYPE = 'P'
+      AND UNIT_APPLICATION_ID = 20003
+      AND REQUEST_UNIT_ID IN (SELECT CONCURRENT_PROGRAM_ID
+                                FROM FND_CONCURRENT_PROGRAMS
+                               WHERE APPLICATION_ID = 20003
+                                 AND CONCURRENT_PROGRAM_NAME = 'CUX_BAD_DEBT_TO_RECEIPT');
    -- 1 并发可执行（PL/SQL 存储过程）
    DELETE FROM FND_EXECUTABLES_TL
     WHERE APPLICATION_ID = 20003
@@ -91,7 +102,7 @@ BEGIN
      (FND_CONCURRENT_PROGRAMS_S.NEXTVAL, 20003, 'CUX_BAD_DEBT_TO_RECEIPT', SYSDATE, -1,
       SYSDATE, -1, -1, 20003, L_EXE_ID,
       'I', '4', 'N', 'I', 'N', 0,
-      'Y', 'Y', 'Y', 'Y', NULL, NULL,
+      'Y', 'Y', 'N', 'Y', NULL, NULL,
       NULL, 'Y', 'N', NULL, NULL, NULL,
       NULL, 'TEXT', 'N', 'Y', 'Y', NULL, NULL,
       NULL, 'N', NULL, NULL, NULL,
@@ -397,10 +408,7 @@ BEGIN
       'HEC Doc Number', 'HEC Doc Number', 'Single document rerun', 'ZHS');
 
    -- 9 请求组授权：Receivables All (97 / 222)
-   DELETE FROM FND_REQUEST_GROUP_UNITS
-    WHERE REQUEST_UNIT_TYPE = 'P'
-      AND UNIT_APPLICATION_ID = 20003
-      AND REQUEST_UNIT_ID = L_CP_ID;
+   --   历史组单元已在步骤 0 按程序名清理，此处直接插入新程序 ID
 
    INSERT INTO FND_REQUEST_GROUP_UNITS
      (APPLICATION_ID, REQUEST_GROUP_ID, REQUEST_UNIT_TYPE, UNIT_APPLICATION_ID, REQUEST_UNIT_ID,
