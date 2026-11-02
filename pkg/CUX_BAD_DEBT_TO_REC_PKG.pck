@@ -103,10 +103,10 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
              OR T.ATTRIBUTE3 IN (C_STATUS_NEW, C_STATUS_ERR)
              OR ( T.ATTRIBUTE3 = C_STATUS_PROC
                   AND ( T.ATTRIBUTE7 IS NULL
-                        OR ( REGEXP_LIKE(T.ATTRIBUTE7,
-                                         '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$')
-                             AND TO_DATE(T.ATTRIBUTE7, 'YYYY-MM-DD HH24:MI:SS') <
-                                 SYSDATE - C_CLAIM_TIMEOUT_HOURS / 24 ) ) ) )
+                       OR ( CASE WHEN REGEXP_LIKE(T.ATTRIBUTE7,
+                                                  '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$')
+                                 THEN TO_DATE(T.ATTRIBUTE7, 'YYYY-MM-DD HH24:MI:SS') END <
+                            SYSDATE - C_CLAIM_TIMEOUT_HOURS / 24 ) ) ) )
        AND ( P_OU_CODE IS NULL OR TO_CHAR(T.OU_CODE) = P_OU_CODE )
        AND ( P_PERIOD_NAME IS NULL OR T.PERIOD_NAME = P_PERIOD_NAME )
        AND ( P_DATE_FROM IS NULL OR T.ACCOUNTING_DATE >= P_DATE_FROM )
@@ -323,7 +323,7 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
                AND CBAU.BANK_ACCOUNT_ID        = CBA.BANK_ACCOUNT_ID
                AND CBA.CURRENCY_CODE           = P_CURRENCY_CODE
                AND TRUNC(SYSDATE) BETWEEN ARMA.START_DATE AND NVL(ARMA.END_DATE, SYSDATE + 1)
-               AND TRUNC(SYSDATE) BETWEEN NVL(CBAU.START_DATE, SYSDATE) AND NVL(CBAU.END_DATE, SYSDATE + 1)
+               AND NVL(CBAU.END_DATE, SYSDATE + 1) > SYSDATE
                AND TRUNC(SYSDATE) BETWEEN NVL(CBA.START_DATE, SYSDATE) AND NVL(CBA.END_DATE, SYSDATE + 1)
              ORDER BY NAME_PRI, PRI_FLAG DESC, ARMA.REMIT_BANK_ACCT_USE_ID DESC)
      WHERE ROWNUM = 1;
@@ -587,10 +587,10 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
              OR T.ATTRIBUTE3 IN (C_STATUS_NEW, C_STATUS_ERR)
              OR ( T.ATTRIBUTE3 = C_STATUS_PROC
                   AND ( T.ATTRIBUTE7 IS NULL
-                        OR ( REGEXP_LIKE(T.ATTRIBUTE7,
-                                         '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$')
-                             AND TO_DATE(T.ATTRIBUTE7, 'YYYY-MM-DD HH24:MI:SS') <
-                                 SYSDATE - C_CLAIM_TIMEOUT_HOURS / 24 ) ) ) );
+                       OR ( CASE WHEN REGEXP_LIKE(T.ATTRIBUTE7,
+                                                  '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$')
+                                 THEN TO_DATE(T.ATTRIBUTE7, 'YYYY-MM-DD HH24:MI:SS') END <
+                            SYSDATE - C_CLAIM_TIMEOUT_HOURS / 24 ) ) ) );
 
     -- 2 返回认领行数，供调用方与分组行数比对
     RETURN SQL%ROWCOUNT;
