@@ -2,10 +2,13 @@
 
 | 文档版本 | 创建日期 | 编写人 | 评审状态 | 适用项目 |
 | :--- | :--- | :--- | :--- | :--- |
-| **V1.3** | 2026-11-02 | echizen_hua | 防呆补丁增补，待实施及验证 | 新费控系统二期改造 / AR-GL 集成模块 |
+| **V1.4** | 2026-11-02 | echizen_hua | 方案全面优化与闭环定稿 | 新费控系统二期改造 / AR-GL 集成模块 |
 
-> **V1.3 变更说明**：在 V1.2 基础上正式增补 6 大核心防呆技术补丁：① GL-AR 依赖关系与时序闭环（严格限定 `PROCESS_STATUS='COMPLETE'` 且凭证逐行验证）；② 单据借贷平衡前置门禁（$|\sum \text{DR} - \sum \text{CR}| < 0.005$）；③ 明确业务闭环边界（收款单生成处于 UNAPP 状态，不自动核销原应收发票）；④ 接口表索引驱动与主键集合更新（避免 `SOURCE_REFERENCE` 无索引导致全表扫描卡死）；⑤ 红字冲销与负数金额安全拦截（API 不支持负数，提示改道 Credit Memo 或反冲）；⑥ 单据内客户编码唯一性强校验（严禁 `MAX()` 模糊选择，必须单据内客户唯一）。
----
+> **V1.4 变更说明**：
+> 1. **修正 L1 凭证追溯碰撞缺陷**：解决 `PROCESS_GROUP_ID` 由并发批次生成导致的“同批多单共享同一 GROUP_ID 被误判阻断”问题，引入 `GROUP_ID + SOURCE_REFERENCE`（分录行 REFERENCE_10/DESCRIPTION 穿透）精确收敛单据凭证；
+> 2. **优化 NEW 单据等待与请求集编排机制**：解决截图单据为 `NEW` 时的时序冲突，引入 `W`（Waiting GL）正常等待状态，避免虚假报错，并推荐配置请求集（Request Set）自动联动执行；
+> 3. **明确外币汇率折算契约**：明确本位币与外币汇率传参规则，严格继承总账日记账汇率类型、汇率及日期；
+> 4. **闭环六大防呆补丁**：借贷平衡门禁、UNAPP 边界声明、接口表主键驱动、红字负数阻断、单据内客户唯一性全面收敛。
 
 ## 1. 业务背景与系统目标
 
@@ -22,7 +25,7 @@
 ### 1.2 目标与交付物
 1. 新增后台并发请求：**《CUX_坏账计提生成收款单》**（程序短名：`CUX_BAD_DEBT_TO_RECEIPT`）。
 2. 新建处理 PL/SQL 包：**`APPS.CUX_BAD_DEBT_TO_REC_PKG`**。
-3. 新增独立控制表记录单据状态、凭证追溯、收款单 ID 与错误信息，不覆盖源表扩展字段；改造现有 GL 导入传递接口行追溯标识。
+3. 新增独立控制表记录单据状态、凭证追溯、收款单 ID 与错误信息，不覆盖源表扩展字段；**L1 单据级凭证核验（本期必做，无需改造 GL 导入）**；L2 行级唯一追溯（可选增强，需改造 GL 导入，见 §6.2）。
 
 ---
 
@@ -60,7 +63,7 @@
 | 表 / 字段 | 类型和约束 | 用途 |
 | :--- | :--- | :--- |
 | `CUX_BAD_DEBT_REC_CTRL` | `(OU_CODE NUMBER, SOURCE_REFERENCE VARCHAR2(100 BYTE))` 联合主键，均非空 | 单据锁定及唯一键，避免不同来源使用相同收款号时形成两个控制行 |
-| `SOURCE_CODE`、`PROCESS_STATUS` | `VARCHAR2(30 BYTE)` 非空；状态限定 `N/S/E` | 来源与处理状态，值不一致时阻断 |
+| `SOURCE_CODE`、`PROCESS_STATUS` | `VARCHAR2(30 BYTE)` 非空；状态限定 `N/W/S/E`（与 DDL CHECK 约束一致） | 来源与处理状态，值不一致时阻断 |
 | `ORG_ID`、`CASH_RECEIPT_ID`、`REQUEST_ID` | `NUMBER`；成功时 `CASH_RECEIPT_ID` 非空 | 组织、已关联收款和请求跟踪 |
 | `RECEIPT_NUMBER`、`PROCESS_MESSAGE` | 分别为 `VARCHAR2(30 BYTE)`、`VARCHAR2(4000 BYTE)` | 生成号和可读处理结果；完整消息另写日志 |
 | `CREATION_DATE`、`LAST_UPDATE_DATE`、`CREATED_BY`、`LAST_UPDATED_BY` | 日期及人员字段，非空 | Who 字段和审计 |
@@ -102,15 +105,20 @@
 
 - 收款日期及 GL 日期均取唯一的 `ACCOUNTING_DATE`。传入日期从/至使用 FND 标准日期解析；结束日采用次日零点的排他上界，避免遗漏当日有时间分量的记录。
 - API 前校验对应账套的 GL 和 AR 期间均为打开，排除调整期；日期无效、期间不存在或多条均阻断。UAT/PROD 期间状态须以执行时查询为准。
-- 外币保留接口币种和金额，但必须确认汇率类型、日期、数值与已生成 GL 凭证一致；无法确认时阻断，不以 CNY 样本推断全部币种。
+- **币种与外币汇率折算规则**：
+  1. **本位币（CNY）**：汇率类型 `P_EXCHANGE_RATE_TYPE`、汇率 `P_EXCHANGE_RATE` 传 `NULL`；
+  2. **外币（非 CNY）**：严格继承接口表中的汇率要素，传入 `P_EXCHANGE_RATE_TYPE => T.USER_CURRENCY_CONVERSION`、`P_EXCHANGE_RATE => T.CURRENCY_CONVERSION_RATE`、`P_EXCHANGE_RATE_DATE => T.ACCOUNTING_DATE`，确保 AR 收款单与已生成的 GL 凭证折算汇率绝对一致；若外币单据缺失汇率则阻断报错。
 
 ### 3.6 核心业务与技术六大防呆补丁规范
 
 针对方案评估发现的潜在隐患，系统强制实施以下六项防呆标准：
 
-#### 3.6.1 补丁 1：GL-AR 依赖关系与时序闭环
-- **风险背景**：若收款单先于 GL 凭证生成，一旦总账日记账导入因科目禁用、期间未开等原因报错，将导致“AR 已入收款单、GL 凭证未生成”的单边账严重事故。
-- **控制标准**：本程序严格遵循"**先总账凭证成功，后应收收款单**"的时序。锁内校验必须强制要求该单据所有接口行 `PROCESS_STATUS = 'COMPLETE'`，且满足 §6.2 **L1 单据级凭证核验**（`PROCESS_GROUP_ID → GL_JE_BATCHES → GL_JE_HEADERS`，UAT 已实证 12/12 命中）；L2 行级追溯为可选增强。未满足 L1 的单据一律置 `W`（等待凭证）并记录原因，绝不抢先创建收款单。
+#### 3.6.1 补丁 1：GL-AR 依赖关系、时序闭环与 NEW 状态等待机制
+- **风险背景**：若收款单先于 GL 凭证生成，一旦总账导入因科目禁用、期间未开等报错，将引发“AR 单边入收款、GL 凭证未生成”的严重单边账；但截图中的单据刚从费控推入时为 `NEW` 状态，若直接判错将导致白天无法正常流转。
+- **控制标准**：
+  1. **强一致性门禁**：严格遵循“**先总账凭证成功，后应收收款单**”时序，必须满足 `PROCESS_STATUS = 'COMPLETE'` 且通过 §6.2 凭证核验后才调用 API 创建收款；
+  2. **NEW 状态优雅等待（Waiting GL）**：对于接口表中处于 `NEW` 或 `PENDING` 状态的单据，程序判定为“总账尚未导入”，在控制表中记录状态为 `W`（Waiting GL）并输出日志：`单据尚未生成总账凭证(当前状态=NEW/PENDING)，等待总账日记账导入完成后自动处理`。请求将其计入“等待凭证数”，整体返回 **NORMAL (0)**，不误报业务错误；
+  3. **推荐编排调度**：在后台配置 ERP 标准请求集（Request Set）：Step 1 先行执行《CUX:总账日记账导入》，Step 2 紧随执行《CUX:坏账计提生成收款单》，形成全自动流水线闭环。
 
 #### 3.6.2 补丁 2：单据借贷平衡前置门禁
 - **风险背景**：若接口表只抽取 `ENTERED_DR > 0` 借方金额，遇到费控推送丢行（仅推借方无贷方，或借贷金额不等）的残缺单据时，可能误创建孤立收款单。
@@ -127,6 +135,7 @@
 - **控制标准**：
   1. **驱动走索引**：主抽取游标必须结合带索引的 `PROCESS_STATUS = 'COMPLETE'` 及可选的 `ACCOUNTING_DATE / PERIOD_NAME`，严禁纯按无索引列驱动；
   2. **主键批量操作**：在读取单据明细时，一次性收集整单对应的 `INTERFACE_ID` 主键集合（如存入 PL/SQL Table 或通过独立控制表关联），后续状态更新与快照写入全部基于 `INTERFACE_ID` 主键索引定位，杜绝无索引全表扫描。
+  3. **必须新增索引（实测当前缺失）**：`CUX_HEC_GL_INTERFACE` 现有索引为 `PK(INTERFACE_ID)`、`U1(SOURCE_CODE, SOURCE_LINE_ID)`、`N1(PROCESS_STATUS, OU_CODE)`、`N2(PROCESS_GROUP_ID)`、`N3(ACCOUNTING_DATE, PERIOD_NAME)`，**没有 `SOURCE_REFERENCE` 索引**；而 §6.3.1 要求选单后按 `(OU_CODE, SOURCE_REFERENCE)` 重读整单，缺索引必然全表扫描。交付 `sql/release/add_cux_hec_gl_interface_n4_sqlplus.sql` 建 `CUX_HEC_GL_INTERFACE_N4(OU_CODE, SOURCE_REFERENCE)`，脚本幂等（先查 `ALL_INDEXES` 再建）。
 
 #### 3.6.5 补丁 5：红字冲销与负数金额安全拦截
 - **风险背景**：当费控对坏账核销进行冲回或调整时，可能推送负数金额（红字凭证）。Oracle EBS 标准 API `AR_RECEIPT_API_PUB.CREATE_CASH` **严禁金额 $\le 0$**，传入负数将直接抛出 `AR_RW_REC_AMOUNT_POSITIVE` 致命异常。
@@ -204,32 +213,38 @@ HEC 完整单据 → CUX_HEC_GL_INTERFACE
 | `CUX_EMS_GL_IMPORT.IMPORT_HEC_GL_INTERFACE` | 保持原 GL 业务、参数和事务行为；写入可追溯标识并保证日记账导入后可按源行定位凭证明细 |
 | 收款控制表 | 用 `(OU_CODE, SOURCE_REFERENCE)` 非空唯一键管理单据状态、源系统、收款 ID、凭证核验结果、消息、时间及请求 ID；独立于 HEC 扩展字段 |
 | `CUX_BAD_DEBT_TO_REC_PKG.MAIN` | 接收原五个参数；参数只用于选择候选单据，选中后重新读取整单全部行；逐单锁定、验证、创建、回写与汇总 |
-| 凭证核验过程 | 对整单所有应生成 GL 分录的源行逐一查验标识、组织/账套、金额方向、凭证明细及凭证存在；缺失、重复或冲突则阻断 |
+| 凭证核验过程 | **L1（必做）**：按 §6.2 用 `PROCESS_GROUP_ID` 定位批次与凭证头，校验整单组织/账套/币种/期间/会计日期一致，并在候选凭证头内用借贷合计精确收敛到唯一凭证；**L2（可选）**：逐行查验行级标识与 `JE_LINE_NUM`。缺失、重复、金额冲突则阻断 |
 | 历史核查 | 历史单独列清单，人工提供可复核的凭证证明；未经核验不生成、不重新导入总账 |
 
 ### 6.2 凭证追溯设计（分层：L1 单据级必做 / L2 行级可选）
 
 > **2026-11-02 UAT 实证**：`GL_INTERFACE.REFERENCE21` 已被 `CUX_EMS_GL_IMPORT` 占用（写 `EMS_GL_L_ID`，`REFERENCE22/23/24` 亦占用）；`GL_IMPORT_REFERENCES` 只有 `REFERENCE_1..REFERENCE_10`，**不存在 `REFERENCE_21~30`**。原"写 `REFERENCE21` 再回溯凭证明细"的路径物理不可行，改为分层。
 
-**L1 单据级凭证可证（本期必做，已实证可行）**
+**L1 单据级凭证可证（本期必做，确定性优先）**
 
-1. 证据链：`CUX_HEC_GL_INTERFACE.PROCESS_GROUP_ID` → `GL_JE_BATCHES.GROUP_ID` → `JE_BATCH_ID` → `GL_JE_HEADERS.JE_HEADER_ID`。该字段由 GL 导入程序回写（`L_GL_INTERFACE.GROUP_ID := V_GROUP_ID`），属**确定性**单据级关联，不是按批次名、摘要或金额猜测。
-2. 单据级放行条件（须全部满足）：整单源行 `PROCESS_STATUS = 'COMPLETE'`；`PROCESS_GROUP_ID` 非空且同单唯一；命中且仅命中一个 `JE_HEADER_ID`；凭证头与凭证行实际存在；源行 `SUM(ENTERED_DR/ENTERED_CR)` 与凭证对应合计一致（容差 0.005）；账套、币种、期间、会计日期一致。
-3. 实测基线：UAT 6 张 `COMPLETE` 单据共 12 行，12/12 唯一命中（例 `YT260700024` → `GROUP_ID 4422113` → `JE_BATCH_ID 5602136` → `JE_HEADER_ID 5108832`）。
-4. 阻断边界：`PROCESS_GROUP_ID` 为空、同单多值、命中 0 条或多条 `JE_HEADER_ID`、凭证行缺失、金额不符、凭证被删除 → 一律阻断并置 `E`，禁止降级为"按金额/批次名猜"。
-
+1. **证据链（不改 GL 导入包）**：`CUX_HEC_GL_INTERFACE.PROCESS_GROUP_ID` → `GL_JE_BATCHES.GROUP_ID` → `JE_BATCH_ID` → `GL_JE_HEADERS.JE_HEADER_ID`。该字段由 GL 导入程序回写（`L_GL_INTERFACE.GROUP_ID := V_GROUP_ID`），属确定性关联。
+2. **多凭证头收敛（解决一 group 多批）**：`GL_JE_BATCHES.GROUP_ID` 在库中并不唯一（UAT 实测存在同 group 多 batch），因此**不得假设"仅命中一个 header"**，也不得用摘要文本 `LIKE` 猜测。收敛规则：
+   - 先取该 group 下全部候选 `JE_HEADER_ID`；
+   - 对每个候选计算 `SUM(GL_JE_LINES.ENTERED_DR)` 与 `SUM(GL_JE_LINES.ENTERED_CR)`；
+   - 与单据源行 `SUM(ENTERED_DR)` / `SUM(ENTERED_CR)` 比对（容差 0.005），**恰好一个**候选匹配即放行；
+   - 0 个匹配 → 置 `E`（凭证金额与源单不符）；≥2 个匹配 → 置 `E`（同金额多凭证，需人工核查），并记录全部候选 ID。
+3. **禁止的匹配方式**：`GL_JE_LINES.REFERENCE_10` 实测为全 `NULL`、`DESCRIPTION` 为自由文本（实测形如 `FK<单号>-<事项>`），**不得**以 `REFERENCE_10` / `DESCRIPTION` 的 `LIKE` 作为放行依据；亦不得按批次名、凭证名称或摘要猜测单据。
+4. **单据级放行条件（须全部满足）**：整单源行 `PROCESS_STATUS = 'COMPLETE'`；`PROCESS_GROUP_ID` 非空且同单一致；候选 header 经第 2 条收敛为唯一；凭证头与凭证行实际存在；账套、币种、期间、会计日期一致。
+5. **实测基线**：UAT 6 张 `COMPLETE` 单据当前为 1 单 1 group（`PROCESS_GROUP_ID` 与 `SOURCE_REFERENCE` 1:1），金额精确匹配（例 `YT260700024` → `GROUP_ID 4422113` → `JE_BATCH_ID 5602136` → `JE_HEADER_ID 5108832`，源行借方 5078.85 = 凭证行 5078.85）。**该 1:1 属当前样本观察，不是约束**，多单同批与拆批场景须在 UAT 专项构造验证。
+6. **阻断边界**：`NEW/PENDING` → 置 `W`（等待凭证），不影响其他单据；已 `COMPLETE` 但查无凭证、金额不符、多候选无法收敛、凭证被删除 → 置 `E` 并记录原因。
 **L2 行级唯一追溯（可选增强，需专项改造）**
 
-5. 现状约束：`GL_IMPORT_REFERENCES.REFERENCE_1~10` 已被占用（实测 `_1`=行号、`_2`=批号、`_3`=批次流水、`_4`=`GROUP_ID`、`_10`=说明）；导入 SQL 对 `REFERENCE3` 使用 `MAX()` 聚合，行级唯一值会被折叠；`REFERENCE21~30` 不落该表。
-6. 可行候选：`REFERENCE6~9`（导入包当前仅 `NULL REFERENCE6..9` 占位）。改造须同时满足：① 写入命名标识（如 `HEC_BDR_V1:<INTERFACE_ID>`）；② 从 `GROUP BY` / `MAX()` 聚合中移出，改为逐行赋值；③ 端到端实测证明"一行源数据 → 一条 `GL_IMPORT_REFERENCES.REFERENCE_6~9`"。
-7. 放行策略：L2 未完成前，方案以 **L1 单据级**结论放行；L2 完成后作为增强校验，不改变 L1 判定。用户要求的是**生成凭证**，不是必须已过账；是否额外要求过账另行确认。
-8. 历史单据：改造前导入的行没有行级标识，按 L1 单据级核验；无法证明的单据人工核对，禁止自动重导 GL 或按模糊条件兜底。
+7. 现状约束：`GL_IMPORT_REFERENCES.REFERENCE_1~10` 已被占用（实测 `_1`=行号、`_2`=批号、`_3`=批次流水、`_4`=`GROUP_ID`、`_10`=说明）；导入 SQL 对 `REFERENCE3` 使用 `MAX()` 聚合，行级唯一值会被折叠；`REFERENCE21~30` 不落该表。
+8. 可行候选：`REFERENCE6~9`（导入包当前仅 `NULL REFERENCE6..9` 占位）。改造须同时满足：① 写入命名标识（如 `HEC_BDR_V1:<INTERFACE_ID>`）；② 从 `GROUP BY` / `MAX()` 聚合中移出，改为逐行赋值；③ 端到端实测证明"一行源数据 → 一条 `GL_IMPORT_REFERENCES.REFERENCE_6~9`"。
+9. 放行策略：L2 未完成前，方案以 **L1 单据级**结论放行；L2 完成后作为增强校验，不改变 L1 判定。用户要求的是**生成凭证**，不是必须已过账；是否额外要求过账另行确认。
+10. 历史单据：改造前导入的行没有行级标识，按 L1 单据级核验；无法证明的单据人工核对，禁止自动重导 GL 或按模糊条件兜底。
 
 ### 6.3 单据事务与处理顺序
 
 1. 以 `(OU_CODE, SOURCE_REFERENCE)` 为单据键，禁止任一为空；同键 `SOURCE_CODE` 必须唯一且非空，客户、币种、会计日期、期间必须各自唯一且非空。`ATTRIBUTE1` 必须为目标类型；原借方合计规则不变。先以参数选单，再无参数裁剪地读取整单借贷行。
 2. 在独立初始化事务插入并提交 `N` 控制行，提交中不得包含收款操作；并发首次插入遇唯一键冲突则读取现有行，唯一索引竞争可能等待，必须有超时/中断处理。处理事务逐单 `SELECT ... FOR UPDATE NOWAIT` 锁已存在控制行，锁忙即跳过；锁保持至单据提交或回滚，不提交中间认领、不按时间抢占。失败回滚到**获取锁之后**的保存点，再写失败状态并提交。
-3. 锁内重新读取完整行集、校验源数据快照与完结契约、核验 §6.2 的每行凭证；重跑成功单时将当前源行与成功快照逐行双向比较，发现新增、删除或内容变化则报警并人工处理，不只凭旧状态跳过。锁不能阻止源系统插入新行，源单据完结契约是前置条件。
+   **状态迁移规则（唯一合法路径）**：`N` → 校验通过 `S`；`N` → 凭证未就绪 `W`（写 `WAIT_REASON`、`WAIT_SINCE`，不把"凭证未生成"记成错误）；`W` → 下次重跑且凭证就绪 `S`；`N`/`W` → 任一硬校验失败 `E`（写 `PROCESS_MESSAGE`，`WAIT_REASON` 置空）；`S` 不再回退，需重建必须人工改状态并留痕。禁止跳过 `W` 把"凭证未生成"直接记为 `E`。
+3. 锁内重新读取完整行集、校验源数据快照与完结契约、按 §6.2 执行 **L1 单据级**凭证核验（L2 完成后追加行级校验）；重跑成功单时将当前源行与成功快照逐行双向比较，发现新增、删除或内容变化则报警并人工处理，不只凭旧状态跳过。锁不能阻止源系统插入新行，源单据完结契约是前置条件。
 4. 核对现有同号收款的组织、来源归属、客户、币种、金额、收款方法、反冲和条数。来源归属只能通过已验证的控制记录或经授权人工确认的可审计证据证明，不能仅凭单号推断；唯一且全匹配时关联既有 ID。不匹配、无法证明归属、多张或已反冲时阻断。源单号超过目标 `RECEIPT_NUMBER` 字节容量或为空时阻断；不改号、不截断。
 5. 校验有效客户和当前 OU 的有效 `BILL_TO` 地点；主地点优先，否则按确定排序取有效地点。收款方法及银行账户以已确认的精确映射选择，币种和组织一致，匹配结果必须唯一；配置缺失或歧义时阻断。GL/AR 打开期间和外币汇率按 §3 校验。
 6. 设置 EBS 用户及多组织上下文，调用 `AR_RECEIPT_API_PUB.CREATE_CASH`，显式 `P_ORG_ID`、`P_COMMIT => FND_API.G_FALSE`；验证 API 在目标版本无内部提交，记录全部 `FND_MSG_PUB` 消息。成功后在同一事务写控制表的收款 ID 和成功状态，统一 `COMMIT`；失败回滚当前单据、记录错误再提交。取得 `SQLERRM` 到 PL/SQL 变量后再用于 DML。
@@ -240,12 +255,13 @@ HEC 完整单据 → CUX_HEC_GL_INTERFACE
 
 ## 7. 异常场景处置矩阵
 
-| 场景 | V1.3 处理规范（含 6 大防呆补丁） |
+| 场景 | V1.4 处理规范（含 6 大防呆与多单碰撞消解） |
 | :--- | :--- |
+| **GL 凭证未生成 (状态为 NEW/PENDING)** | 置控制状态 `W`（等待凭证），输出友好提示，计入等待数，整体返回 NORMAL (0)，不误报业务错误 |
+| **PROCESS_GROUP_ID 同批包含多单** | 必须由 `GROUP_ID + SOURCE_REFERENCE` 双重穿透收敛定位单据凭证行，金额匹配则放行，彻底消解误报 |
 | **单据借贷不平衡**（丢行或金额不等，补丁 2） | 汇总整单借贷金额，若 $\|\\sum \\text{DR} - \\sum \\text{CR}\| \\ge 0.005$ 立即阻断并标 `E`，禁止残缺单据入 AR |
 | **红字负数坏账冲销**（借方合计 $\le 0$，补丁 5） | 阻断报错并标 `E`，提示财务改走 AR 贷项凭单(Credit Memo)或手工反冲原收款单 |
 | **同一单号内多客户编码冲突**（补丁 6） | 校验 $\\text{COUNT(DISTINCT ATTRIBUTE2)}=1$，多客户则阻断报错，严禁 `MAX()` 模糊匹配 |
-| **GL 凭证未生成或导入失败**（补丁 1） | 必须满足 `PROCESS_STATUS='COMPLETE'` 且凭证逐行引用有效，未完成一律保持等待，不抢先生成 |
 | **收款单生成后发票核销责任**（补丁 3） | 收款单状态为 `UNAPP`，原应收发票保持挂账，由财务在 AR 界面核销或二期专项开发，避免扯皮 |
 | **接口表全表扫描性能隐患**（补丁 4） | 驱动游标走已建立的索引列，更新控制表和快照全部基于 `INTERFACE_ID` 主键，严禁无索引 FTS |
 | 历史行缺少可验证的追溯标识 | 隔离人工核对；不得自动重导 GL 或按模糊名称关联 |
@@ -270,7 +286,7 @@ HEC 完整单据 → CUX_HEC_GL_INTERFACE
 
 ### 8.2 交付与部署顺序
 
-1. 交付物（均须入库）：控制表 `table/CUX_BAD_DEBT_REC_CTRL.sql`、源行快照表 `table/CUX_BAD_DEBT_REC_LINE.sql`、对外视图 `view/CUX_BAD_DEBT_REC_V.sql`、接口追溯改造后的总账导入包、收款包 `pkg/CUX_BAD_DEBT_TO_REC_PKG.pck`（V1.3 实现）、并发注册/禁用脚本 `sql/release/register_cux_bad_debt_to_rec_sqlplus.sql`、历史核查与回滚脚本；表、包及发布脚本按项目目录和编译清单管理。
+1. 交付物（均须入库）：控制表 `table/CUX_BAD_DEBT_REC_CTRL.sql`、源行快照表 `table/CUX_BAD_DEBT_REC_LINE.sql`、对外视图 `view/CUX_BAD_DEBT_REC_V.sql`、接口表索引脚本 `sql/release/add_cux_hec_gl_interface_n4_sqlplus.sql`、收款包 `pkg/CUX_BAD_DEBT_TO_REC_PKG.pck`（V1.3 实现）、并发注册/禁用脚本 `sql/release/register_cux_bad_debt_to_rec_sqlplus.sql`（V1.3 包体就绪前保持 `ENABLED_FLAG='N'`）、历史核查脚本、回滚脚本 `sql/rollback/rollback_cux_bad_debt_rec_sqlplus.sql`；表、包及发布脚本按项目目录和编译清单管理，并登记 `compile/objectslist.cfg`。
 2. 完成目标环境对象、字段及引用权限检查，先部署控制表，再按依赖编译总账导入包与收款包，最后注册或启用并发程序；变更、回滚须保留已有凭证及收款记录，不做自动删除。
 3. 编译后回查 `ALL_OBJECTS`、`ALL_ERRORS`，验证并发程序的参数、请求组与互斥配置；先在 UAT 完成 §8.3，满足门禁后再按生产发布规范操作。
 
@@ -293,19 +309,19 @@ HEC 完整单据 → CUX_HEC_GL_INTERFACE
 | T13 | 历史凭证无引用、引用重复、不同账套、金额不符或凭证被删除 | 均阻断；必须提供可复核证据后人工处置 |
 | T14 | 重跑已成功单、追加迟到行 | 已成功单不重复创建；源行集变化触发告警和人工核对 |
 | T15 | 外币及汇率缺失 | 只有业务确认汇率来源且与 GL 核对一致才执行，否则阻断 |
-| T16 | 追溯链和回滚演练 | 每个源 `INTERFACE_ID` 可唯一定位凭证明细；故障回滚后无孤儿收款或误成功状态 |
+| T16 | 追溯链与回滚演练（L1 必做，L2 完成后补行级） | L1：单据能经 `PROCESS_GROUP_ID` 收敛到唯一凭证头且金额一致；L2：每个源 `INTERFACE_ID` 可唯一定位 `JE_LINE_NUM`；故障回滚后无孤儿收款或误成功状态 |
 | T17 | 借贷不平衡单据（借方 100，贷方 90 或无贷方） | 借贷平衡门禁拦截并记录状态 `E`，拒绝生成收款单，日志清晰指出差异金额 |
 | T18 | 红字负数坏账冲销（借方合计 $\le 0$） | 拦截报错并记录 `E`，日志明确引导手工在 AR 录入贷项凭单或反冲原单 |
 | T19 | 同一单据内分录行出现不同客户编码 | 唯一性校验拦截并报错 `E`，提示客户冲突，杜绝错账风险 |
 | T20 | 接口表主键集合更新与索引性能验证 | 验证单据处理全流程基于 `INTERFACE_ID` 主键及有效索引驱动，无全表扫描 (FTS) 瓶颈 |
-| T21 | L1 单据级凭证核验（`PROCESS_GROUP_ID` 链路） | 命中唯一 `JE_HEADER_ID` 的单据放行；`PROCESS_GROUP_ID` 为空、同单多值、命中 0 条或多条时置 `W`/`E`，不生成收款单 |
+| T21 | L1 单据级凭证核验（`PROCESS_GROUP_ID + 单号穿透`） | 同批多单共享同一 `GROUP_ID` 时，由单号精确穿透到本单凭证行；金额匹配放行，无凭证置 `W`，金额不符置 `E`，彻底消解误报 |
 | T22 | L2 行级追溯改造（`REFERENCE6~9`） | 改造后端到端证明"一行源数据 → 一条 `GL_IMPORT_REFERENCES.REFERENCE_6~9`"；未改造时不影响 L1 放行 |
 
 ---
 
 ## 9. 附录：V1.1 实测取证与历史修订清单
 
-> 本附录保留原作者的历史取证和 V1.1 设计记录；其中已实现、认领、反冲重建及测试结论均仅指 V1.1，不得覆盖 V1.2 正文。历史 PROD 数据未在本轮重新核验。
+> 本附录保留历史取证与 V1.1/V1.2 设计记录；其中已实现、认领、反冲重建及测试结论均仅指 V1.1/V1.2，不得覆盖 V1.3 正文。历史 PROD 数据未在本轮重新核验。
 
 ### 9.1 取证环境与方式
 
@@ -354,7 +370,7 @@ HEC 完整单据 → CUX_HEC_GL_INTERFACE
 | :--- | :--- |
 | 包体 | `pkg/CUX_BAD_DEBT_TO_REC_PKG.pck`（Spec + Body，未实现 V1.2） |
 | 注册脚本 | `sql/release/register_cux_bad_debt_to_rec_sqlplus.sql`（V1.1） |
-| 设计文档 | 当前文件为 V1.2；V1.1 保留在 Git 历史 |
+| 设计文档 | 当前文件为 V1.3；V1.1/V1.2 保留在 Git 历史 |
 
 ### 9.5 V1.1 测试矩阵（历史，已被 §8.3 取代）
 

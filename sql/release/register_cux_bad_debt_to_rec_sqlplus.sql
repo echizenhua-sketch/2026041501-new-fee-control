@@ -102,7 +102,7 @@ BEGIN
      (FND_CONCURRENT_PROGRAMS_S.NEXTVAL, 20003, 'CUX_BAD_DEBT_TO_RECEIPT', SYSDATE, -1,
       SYSDATE, -1, -1, 20003, L_EXE_ID,
       'I', '4', 'N', 'I', 'N', 0,
-      'Y', 'Y', 'N', 'Y', NULL, NULL,
+      'N', 'Y', 'N', 'Y', NULL, NULL,
       NULL, 'Y', 'N', NULL, NULL, NULL,
       NULL, 'TEXT', 'N', 'Y', 'Y', NULL, NULL,
       NULL, 'N', NULL, NULL, NULL,
