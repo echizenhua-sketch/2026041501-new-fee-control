@@ -10,9 +10,9 @@
 --      CUX_GL_PERIOD_NAME(1014418, GL_PERIODS.PERIOD_NAME)
 --      CUX_STANDARD_DATE(1014487)
 --   2) RUN_ALONE_FLAG='N'：不使用"独占并发管理器"（会阻塞其它并发请求）；互斥由包内
---      单据级锁/认领保证。V1.2 起改由控制表行锁实现，本脚本仅为 V1.1 基线，禁止在
---      V1.2 落地前按可上线状态部署。
---      包体内另有 ATTRIBUTE3='P' 认领机制做第二道防线。
+--      控制行 FOR UPDATE NOWAIT 保证。
+--   3) 本脚本注册的是 V2.0 包（ATTRIBUTE1/ATTRIBUTE2 驱动、接口表只读），可正常启用。
+--      包体内不写接口表任何字段，状态全部落在独立控制表。
 --   3) 请求组挂载到 Receivables All(97/222)，与同类 AR 程序保持一致。
 -- ================================================================
 SET SERVEROUTPUT ON
@@ -102,7 +102,7 @@ BEGIN
      (FND_CONCURRENT_PROGRAMS_S.NEXTVAL, 20003, 'CUX_BAD_DEBT_TO_RECEIPT', SYSDATE, -1,
       SYSDATE, -1, -1, 20003, L_EXE_ID,
       'I', '4', 'N', 'I', 'N', 0,
-      'N', 'Y', 'N', 'Y', NULL, NULL,
+      'Y', 'Y', 'N', 'Y', NULL, NULL,
       NULL, 'Y', 'N', NULL, NULL, NULL,
       NULL, 'TEXT', 'N', 'Y', 'Y', NULL, NULL,
       NULL, 'N', NULL, NULL, NULL,

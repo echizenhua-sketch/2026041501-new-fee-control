@@ -2,17 +2,16 @@
   Table Name:   CUX_BAD_DEBT_REC_LINE
   Author      :   echizen_hua
   Created     :   2026-11-02
-  Purpose     :   坏账计提生成收款单 - 源行快照表（V1.3 设计契约）
+  Purpose     :   坏账计提生成收款单 - 源行快照表（V2.0）
   Description :
-                 保存成功单据的完整源行快照，用于重跑时与当前接口行逐行双向比较
-                 （新增/删除/字段变化均需告警），并提供 L2 行级凭证追溯落点。
-                 每条 INTERFACE_ID 只允许属于一个 (OU_CODE, SOURCE_REFERENCE) 业务键。
-                 本脚本为首次部署 DDL；执行前须按设计文档 §8.1 核实对象名与权限未被占用。
+                 保存成功单据的源行快照，用于重跑时与当前接口行逐行双向比较
+                 （新增/删除/字段变化均需告警）。每条 INTERFACE_ID 只属于一个业务键。
+                 本方案对 CUX_HEC_GL_INTERFACE 只读，本表为独立留痕。
 
   Update History
   Version    Date         Name             Description
   --------  ----------   ---------------   --------------------
-  V1.0      2026-11-02   echizen_hua       Creation
+  V1.0      2026-11-02   echizen_hua       Creation（V2.0 口径：去除 JE_LINE_NUM）
 ===============================================================*/
 
 CREATE TABLE CUX.CUX_BAD_DEBT_REC_LINE
@@ -33,7 +32,6 @@ CREATE TABLE CUX.CUX_BAD_DEBT_REC_LINE
   USER_CURRENCY_CONVERSION   VARCHAR2(30),
   DESCRIPTION                VARCHAR2(240),
   GL_PROCESS_STATUS          VARCHAR2(30),
-  JE_LINE_NUM                NUMBER,
   SNAPSHOT_DATE              DATE          DEFAULT SYSDATE NOT NULL,
   CREATION_DATE              DATE          DEFAULT SYSDATE NOT NULL,
   CREATED_BY                 NUMBER        DEFAULT -1 NOT NULL,
@@ -56,11 +54,10 @@ COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.PERIOD_NAME IS '会计期间快照';
 COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.CONCATENATED_SEGMENTS IS '科目组合快照';
 COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.ENTERED_DR IS '原币借方金额快照';
 COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.ENTERED_CR IS '原币贷方金额快照，参与借贷平衡校验';
-COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.CURRENCY_CONVERSION_RATE IS '汇率快照，外币单据须与 GL 凭证一致';
+COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.CURRENCY_CONVERSION_RATE IS '汇率快照';
 COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.USER_CURRENCY_CONVERSION IS '汇率类型快照';
 COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.DESCRIPTION IS '行摘要快照';
-COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.GL_PROCESS_STATUS IS 'GL 导入状态快照，应为 COMPLETE';
-COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.JE_LINE_NUM IS 'L2 行级追溯完成后填写的 GL_JE_LINES.JE_LINE_NUM';
+COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.GL_PROCESS_STATUS IS 'GL 导入状态快照（仅留痕，不参与放行判断）';
 COMMENT ON COLUMN CUX.CUX_BAD_DEBT_REC_LINE.SNAPSHOT_DATE IS '快照生成时间';
 
 ALTER TABLE CUX.CUX_BAD_DEBT_REC_LINE ADD CONSTRAINT CUX_BAD_DEBT_REC_LINE_PK PRIMARY KEY (INTERFACE_ID);
@@ -68,3 +65,5 @@ ALTER TABLE CUX.CUX_BAD_DEBT_REC_LINE ADD CONSTRAINT CUX_BAD_DEBT_REC_LINE_PK PR
 CREATE INDEX CUX.CUX_BAD_DEBT_REC_LINE_N1 ON CUX.CUX_BAD_DEBT_REC_LINE(OU_CODE, SOURCE_REFERENCE) TABLESPACE APPS_TS_TX_IDX;
 
 CREATE SYNONYM APPS.CUX_BAD_DEBT_REC_LINE FOR CUX.CUX_BAD_DEBT_REC_LINE;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON CUX.CUX_BAD_DEBT_REC_LINE TO APPS;
