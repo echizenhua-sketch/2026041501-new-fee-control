@@ -7056,32 +7056,37 @@ END CUX_DOC_HEC_PCK;
       L_EMP_NUM     VARCHAR2(100);
       L_CANCEL_DATE DATE;
    BEGIN
-      -- 1.1 解析公司编码，兼容大写与小写字段名
+      -- 1.1 解析公司编码，兼容大写、小写与驼峰字段名
       X_REC.COMPANY_CODE := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'COMPANY_CODE'),
-                                JSON_EXT.GET_STRING(P_JSON_DATA, 'company_code'));
+                            NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'company_code'),
+                                JSON_EXT.GET_STRING(P_JSON_DATA, 'companyCode')));
       -- 1.2 清洗公司编码空白字符
       X_REC.COMPANY_CODE := TRIM(X_REC.COMPANY_CODE);
 
-      -- 2.1 解析发票号，兼容大写与小写字段名
+      -- 2.1 解析发票号，兼容大写、小写与驼峰字段名
       X_REC.INVOICE_NUMBER := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'INVOICE_NUMBER'),
-                                  JSON_EXT.GET_STRING(P_JSON_DATA, 'invoice_number'));
+                              NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'invoice_number'),
+                                  JSON_EXT.GET_STRING(P_JSON_DATA, 'invoiceNumber')));
       -- 2.2 清洗发票号空白字符
       X_REC.INVOICE_NUMBER := TRIM(X_REC.INVOICE_NUMBER);
 
-      -- 3.1 解析员工工号，兼容 employee_number 与 emploee_number 拼写及大小写
+      -- 3.1 解析员工工号，兼容 employee_number 与 emploee_number 拼写、大小写及驼峰
       L_EMP_NUM := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'EMPLOYEE_NUMBER'),
-                       JSON_EXT.GET_STRING(P_JSON_DATA, 'employee_number'));
-      IF L_EMP_NUM IS NULL THEN
-         L_EMP_NUM := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'EMPLOEE_NUMBER'),
-                          JSON_EXT.GET_STRING(P_JSON_DATA, 'emploee_number'));
-      END IF;
+                   NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'employee_number'),
+                   NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'employeeNumber'),
+                   NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'EMPLOEE_NUMBER'),
+                   NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'emploee_number'),
+                       JSON_EXT.GET_STRING(P_JSON_DATA, 'emploeeNumber'))))));
       -- 3.2 清洗员工工号空白字符
       X_REC.EMPLOYEE_NUMBER := TRIM(L_EMP_NUM);
 
-      -- 4.1 解析取消日期，兼容大写与小写字段名
+      -- 4.1 解析取消日期，兼容大写、小写与驼峰字段名
       L_CANCEL_DATE := GET_DATE_VALUE(P_JSON_DATA, 'CANCEL_DATE');
       IF L_CANCEL_DATE IS NULL THEN
          L_CANCEL_DATE := GET_DATE_VALUE(P_JSON_DATA, 'cancel_date');
+      END IF;
+      IF L_CANCEL_DATE IS NULL THEN
+         L_CANCEL_DATE := GET_DATE_VALUE(P_JSON_DATA, 'cancelDate');
       END IF;
       -- 4.2 截断时间保留日期部分
       X_REC.CANCEL_DATE := TRUNC(L_CANCEL_DATE);
@@ -7187,6 +7192,7 @@ END CUX_DOC_HEC_PCK;
      --------  ----------   ---------------   --------------------
      V1.0      2026-09-01   liguanghua        Creation
      V2.0      2026-09-01   liguanghua        从实时取消改为异步接收存表
+     V3.0      2026-11-02   liguanghua        发票存在性校验由标准表改为校验接口表(CUX_REIMB_INVOICE_H/CUX_CHECKS_REQUEST_H)
    ===============================================================*/
    PROCEDURE VALIDATE_AND_SAVE_CANCEL_INVOICE_ROW(P_REC           IN T_CANCEL_INVOICE_REC,
                                                   X_RETURN_STATUS OUT VARCHAR2,
@@ -7198,6 +7204,12 @@ END CUX_DOC_HEC_PCK;
       L_USER_ERR_MSG               VARCHAR2(4000);
       L_INVOICE_ID                 AP_INVOICES_ALL.INVOICE_ID%TYPE;
       L_CANCELLED_DATE             AP_INVOICES_ALL.CANCELLED_DATE%TYPE;
+      L_REIMB_COUNT                PLS_INTEGER := 0;
+      L_CHECK_COUNT                PLS_INTEGER := 0;
+      L_REIMB_CANCEL_COUNT         PLS_INTEGER := 0;
+      L_CHECK_CANCEL_COUNT         PLS_INTEGER := 0;
+      L_IFACE_COUNT                PLS_INTEGER := 0;
+      L_IFACE_CANCELLED_COUNT      PLS_INTEGER := 0;
    BEGIN
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
       X_RETURN_MESG   := NULL;
@@ -7263,7 +7275,42 @@ END CUX_DOC_HEC_PCK;
          RETURN;
       END IF;
 
-      -- 4.1 发票存在性与唯一性前置校验（未匹配/多张直接报错拦截，严禁落表）
+      -- 4.1 发票在接口表（CUX_REIMB_INVOICE_H / CUX_CHECKS_REQUEST_H）中的存在性前置校验
+      SELECT COUNT(*),
+             COUNT(CASE WHEN H.INT_STATUS = 'CANCELLED' THEN 1 END)
+        INTO L_REIMB_COUNT,
+             L_REIMB_CANCEL_COUNT
+        FROM CUX_REIMB_INVOICE_H H
+       WHERE (H.ORG_ID = P_REC.COMPANY_CODE OR H.ORG_ID = TO_CHAR(L_ORG_ID))
+         AND (H.INVOICE_NUM = P_REC.INVOICE_NUMBER OR H.EMS_INVOICE_NUM = P_REC.INVOICE_NUMBER);
+
+      SELECT COUNT(*),
+             COUNT(CASE WHEN H.INT_STATUS = 'CANCELLED' THEN 1 END)
+        INTO L_CHECK_COUNT,
+             L_CHECK_CANCEL_COUNT
+        FROM CUX_CHECKS_REQUEST_H H
+       WHERE (H.ORG_ID = P_REC.COMPANY_CODE OR H.ORG_ID = TO_CHAR(L_ORG_ID))
+         AND (H.EMS_CHECK_NUM = P_REC.INVOICE_NUMBER
+              OR H.CHECK_REQUEST_NUMBER = P_REC.INVOICE_NUMBER
+              OR H.INVOICE_NUM = P_REC.INVOICE_NUMBER);
+
+      L_IFACE_COUNT           := L_REIMB_COUNT + L_CHECK_COUNT;
+      L_IFACE_CANCELLED_COUNT := L_REIMB_CANCEL_COUNT + L_CHECK_CANCEL_COUNT;
+
+      IF L_IFACE_COUNT = 0 THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下不存在;';
+         RETURN;
+      END IF;
+
+      -- 4.2 接口表已取消幂等校验（全量接口行均已取消则直接报错拦截，严禁重复落表）
+      IF L_IFACE_CANCELLED_COUNT > 0 AND L_IFACE_CANCELLED_COUNT = L_IFACE_COUNT THEN
+         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+         X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下已处于取消状态，无需重复取消;';
+         RETURN;
+      END IF;
+
+      -- 4.3 尝试关联 AP 标准发票表（已导入标准表则带出 INVOICE_ID 并校验是否已在标准表取消；未导入则允许通过，INVOICE_ID 保持 NULL）
       BEGIN
          SELECT AI.INVOICE_ID,
                 AI.CANCELLED_DATE
@@ -7272,23 +7319,22 @@ END CUX_DOC_HEC_PCK;
            FROM AP_INVOICES_ALL AI
           WHERE AI.ORG_ID = L_ORG_ID
             AND AI.INVOICE_NUM = P_REC.INVOICE_NUMBER;
+
+         IF L_CANCELLED_DATE IS NOT NULL THEN
+            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+            X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下已处于取消状态，无需重复取消;';
+            RETURN;
+         END IF;
       EXCEPTION
          WHEN NO_DATA_FOUND THEN
-            X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-            X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下不存在;';
-            RETURN;
+            -- 发票尚未导入标准表，允许正常接入接口表
+            L_INVOICE_ID     := NULL;
+            L_CANCELLED_DATE := NULL;
          WHEN TOO_MANY_ROWS THEN
             X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
             X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下匹配到多张发票;';
             RETURN;
       END;
-
-      -- 4.2 已取消幂等校验（已取消直接报错拦截，严禁落表）
-      IF L_CANCELLED_DATE IS NOT NULL THEN
-         X_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
-         X_RETURN_MESG   := '发票【' || P_REC.INVOICE_NUMBER || '】在公司【' || P_REC.COMPANY_CODE || '】下已处于取消状态，无需重复取消;';
-         RETURN;
-      END IF;
 
       -- 5.1 全部前置校验通过：以 NEW 初始状态写入接口表，并带入解析出的 INVOICE_ID, ORG_ID, USER_ID
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;

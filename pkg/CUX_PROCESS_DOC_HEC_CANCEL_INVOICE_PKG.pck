@@ -14,6 +14,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-09-01  liguanghua        Creation: 从实时取消架构升级为异步并发处理包
+   *     V1.1     2026-11-02  liguanghua        兼容未生成AP标准发票的单据：查接口表并直接取消中间表待处理单据
    *===============================================================*/
 
    /*===============================================================
@@ -304,6 +305,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
       L_PAID_COUNT                 PLS_INTEGER := 0;
       L_PERIOD_OPEN_COUNT          PLS_INTEGER := 0;
       L_LOCKED_ID                  NUMBER;
+      L_REIMB_COUNT                PLS_INTEGER := 0;
+      L_CHECK_COUNT                PLS_INTEGER := 0;
       -- 标准 API 返回变量
       L_CANCEL_RESULT              BOOLEAN;
       L_MESSAGE_NAME               VARCHAR2(240);
@@ -397,9 +400,48 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
             AND AI.INVOICE_NUM = P_INT_REC.INVOICE_NUMBER;
       EXCEPTION
          WHEN NO_DATA_FOUND THEN
-            X_RETURN_STATUS := G_STATUS_ERROR;
-            X_RETURN_MESG   := '发票【' || P_INT_REC.INVOICE_NUMBER || '】在公司【' || P_INT_REC.COMPANY_CODE || '】下不存在;';
-            RETURN;
+            -- 5.1 若 AP 标准发票表不存在，回溯校验接口表是否存在
+            SELECT COUNT(*)
+              INTO L_REIMB_COUNT
+              FROM CUX_REIMB_INVOICE_H H
+             WHERE (H.ORG_ID = TO_CHAR(P_INT_REC.COMPANY_CODE) OR H.ORG_ID = TO_CHAR(L_ORG_ID))
+               AND (H.INVOICE_NUM = P_INT_REC.INVOICE_NUMBER OR H.EMS_INVOICE_NUM = P_INT_REC.INVOICE_NUMBER);
+
+            SELECT COUNT(*)
+              INTO L_CHECK_COUNT
+              FROM CUX_CHECKS_REQUEST_H H
+             WHERE (H.ORG_ID = TO_CHAR(P_INT_REC.COMPANY_CODE) OR H.ORG_ID = TO_CHAR(L_ORG_ID))
+               AND (H.EMS_CHECK_NUM = P_INT_REC.INVOICE_NUMBER
+                    OR H.CHECK_REQUEST_NUMBER = P_INT_REC.INVOICE_NUMBER
+                    OR H.INVOICE_NUM = P_INT_REC.INVOICE_NUMBER);
+
+            IF L_REIMB_COUNT + L_CHECK_COUNT = 0 THEN
+               X_RETURN_STATUS := G_STATUS_ERROR;
+               X_RETURN_MESG   := '发票【' || P_INT_REC.INVOICE_NUMBER || '】在公司【' || P_INT_REC.COMPANY_CODE || '】下不存在;';
+               RETURN;
+            ELSE
+               -- 5.2 接口表存在但尚未生成标准 AP 发票：直接更新中间表状态为 CANCELLED 闭环
+               UPDATE EMSTOERP.CUX_REIMB_INVOICE_H CRH
+                  SET CRH.INT_STATUS       = 'CANCELLED',
+                      CRH.INT_MES          = '发票未生成标准AP发票，已直接取消中间表待处理单据',
+                      CRH.LAST_UPDATE_DATE = SYSDATE
+                WHERE (CRH.ORG_ID = TO_CHAR(P_INT_REC.COMPANY_CODE) OR CRH.ORG_ID = TO_CHAR(L_ORG_ID))
+                  AND (CRH.INVOICE_NUM = P_INT_REC.INVOICE_NUMBER OR CRH.EMS_INVOICE_NUM = P_INT_REC.INVOICE_NUMBER);
+
+               UPDATE EMSTOERP.CUX_CHECKS_REQUEST_H CCH
+                  SET CCH.INT_STATUS       = 'CANCELLED',
+                      CCH.INT_MES          = '发票未生成标准AP发票，已直接取消中间表待处理单据',
+                      CCH.LAST_UPDATE_DATE = SYSDATE
+                WHERE (CCH.ORG_ID = TO_CHAR(P_INT_REC.COMPANY_CODE) OR CCH.ORG_ID = TO_CHAR(L_ORG_ID))
+                  AND (CCH.INVOICE_NUM = P_INT_REC.INVOICE_NUMBER
+                       OR CCH.EMS_CHECK_NUM = P_INT_REC.INVOICE_NUMBER
+                       OR CCH.CHECK_REQUEST_NUMBER = P_INT_REC.INVOICE_NUMBER);
+
+               X_RETURN_STATUS := G_STATUS_COMPLETE;
+               X_RETURN_MESG   := '发票【' || P_INT_REC.INVOICE_NUMBER || '】尚未生成标准AP发票，已成功取消中间表待处理单据;';
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(X_RETURN_MESG, L_API_NAME, G_PKG_NAME);
+               RETURN;
+            END IF;
          WHEN TOO_MANY_ROWS THEN
             X_RETURN_STATUS := G_STATUS_ERROR;
             X_RETURN_MESG   := '发票【' || P_INT_REC.INVOICE_NUMBER || '】在公司【' || P_INT_REC.COMPANY_CODE || '】下匹配到多张发票;';
