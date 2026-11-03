@@ -92,6 +92,7 @@ AR 侧该客户的原发票仍挂账未核销，账龄与总账不符。需要�
   1. 关联 `AR_RECEIPT_METHOD_ACCOUNTS_ALL` → `CE_BANK_ACCT_USES_ALL` → `CE_BANK_ACCOUNTS`，币种取 `CE_BANK_ACCOUNTS.CURRENCY_CODE`；
   2. 过滤 `ARMA.ORG_ID` 与 `ARMA` / `CBAU` / `CBA` 有效期（`CE_BANK_ACCT_USES_ALL` 只有 `END_DATE`，无 `START_DATE`）；
   3. 排序：账户名含「应收总账中转」优先 → `PRIMARY_FLAG='Y'` 优先 → `BANK_ACCT_USE_ID DESC`。
+- **有效期比较必须统一按天（`TRUNC`）**：`NVL(CBA.START_DATE, SYSDATE)` 返回带时分秒的 `SYSDATE`，与 `TRUNC(SYSDATE)` 比较会恒为假，导致主数据明明有效却查不到账户。默认值必须写成 `NVL(TRUNC(...), TRUNC(SYSDATE))`。
 
 ### 3.3 客户与收单地点
 - 客户编码取 `ATTRIBUTE2`；校验 `HZ_CUST_ACCOUNTS.STATUS='A'` 且账户唯一。
