@@ -69,6 +69,8 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
   C_STATUS_NEW    CONSTANT VARCHAR2(1)  := 'N';
   C_STATUS_SUCC   CONSTANT VARCHAR2(1)  := 'S';
   C_STATUS_ERR    CONSTANT VARCHAR2(1)  := 'E';
+  -- V2.2：GL 接口表的「已处理完成」状态，只有该状态才允许生成收款单
+  C_GL_STATUS_COMPLETE CONSTANT VARCHAR2(30) := 'COMPLETE';
 
   -- 2 会话上下文
   G_USER_ID    NUMBER := FND_GLOBAL.USER_ID;
@@ -109,6 +111,9 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
            -- 3.5 291103 贷方行成本中心段的去重个数，多值时无法确定唯一事业部
            COUNT(DISTINCT CASE WHEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 3) = '291103'
                                THEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 2) END) AS BIZ_CNT,
+           -- 3.6 V2.2：整单 GL 处理状态。只有全部行都 COMPLETE 才允许生成收款单
+           MAX(NVL(TRIM(T.PROCESS_STATUS), '#'))                     AS GL_PROCESS_STATUS,
+           COUNT(DISTINCT NVL(TRIM(T.PROCESS_STATUS), '#'))          AS GL_STATUS_CNT,
            MAX(T.DESCRIPTION)                                        AS DESCRIPTION,
            COUNT(*)                                                  AS LINE_CNT,
            COUNT(DISTINCT NVL(T.SOURCE_CODE, '#'))                   AS SRC_CNT,
@@ -693,6 +698,108 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
   END SET_CTRL;
 
   /*===============================================================
+    Program Name:   WRITE_BACK_RECEIPT
+    Author      :   echizen_hua
+    Created     :   2026-11-03
+    Purpose     :   把 AR 收款单结果回写到源接口表
+    Parameters  :
+               in     P_OU_CODE          -- 公司简码
+               in     P_SOURCE_REFERENCE -- 费控单据号
+               in     P_CR_ID            -- AR 收款单 ID
+               in     P_RECEIPT_NUMBER   -- AR 收款单号
+    Return      :   无
+    Description :   V2.2 需求变更：接口表不再完全只读，仅回写 CASH_RECEIPT_ID / RECEIPT_NUMBER
+                  两个专用列，其余字段（含 ATTRIBUTE1~15）保持只读。
+                  同一单据的所有源行写相同值，便于 HEC 与财务在接口表直接看到处理结果。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V2.2      2026-11-03   echizen_hua       Creation
+  ===============================================================*/
+  PROCEDURE WRITE_BACK_RECEIPT(P_OU_CODE          IN NUMBER,
+                               P_SOURCE_REFERENCE IN VARCHAR2,
+                               P_CR_ID            IN NUMBER,
+                               P_RECEIPT_NUMBER   IN VARCHAR2) IS
+    L_UPD NUMBER := 0;
+  BEGIN
+    -- 1 仅回写收款单结果两列；不加 PROCESS_STATUS 条件，允许已处理完成的单据补齐结果
+    UPDATE CUX.CUX_HEC_GL_INTERFACE T
+       SET T.CASH_RECEIPT_ID = P_CR_ID,
+           T.RECEIPT_NUMBER  = P_RECEIPT_NUMBER,
+           T.LAST_UPDATE_DATE = SYSDATE,
+           T.LAST_UPDATED_BY  = G_USER_ID
+     WHERE T.OU_CODE          = P_OU_CODE
+       AND T.SOURCE_REFERENCE = P_SOURCE_REFERENCE
+       AND TRIM(T.ATTRIBUTE1) = C_DOC_TYPE;
+
+    L_UPD := SQL%ROWCOUNT;
+    LOG_MSG('接口表回写完成: 单号=' || P_SOURCE_REFERENCE || '，CASH_RECEIPT_ID=' || P_CR_ID ||
+            '，影响行数=' || L_UPD, 'WRITE_BACK_RECEIPT');
+  EXCEPTION
+    WHEN OTHERS THEN
+      -- 回写失败不能让已创建的收款单丢失：记录日志后继续，控制表仍保留收款单关联
+      LOG_MSG('【告警】接口表回写失败: 单号=' || P_SOURCE_REFERENCE || '，' || SQLERRM,
+              'WRITE_BACK_RECEIPT');
+  END WRITE_BACK_RECEIPT;
+
+  /*===============================================================
+    Program Name:   BACKFILL_RECEIPT
+    Author      :   echizen_hua
+    Created     :   2026-11-03
+    Purpose     :   控制行已成功但接口表未回写时补齐
+    Parameters  :
+               in     P_OU_CODE          -- 公司简码
+               in     P_SOURCE_REFERENCE -- 费控单据号
+    Return      :   无
+    Description :   V2.2 控制行 S 短路分支使用：从控制表取 CASH_RECEIPT_ID，
+                  若接口表对应单据的 CASH_RECEIPT_ID 为空则补齐。幂等，可重复执行。
+                  控制行无收款单 ID 时直接返回，不做任何写操作。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V2.2      2026-11-03   echizen_hua       Creation
+  ===============================================================*/
+  PROCEDURE BACKFILL_RECEIPT(P_OU_CODE          IN NUMBER,
+                             P_SOURCE_REFERENCE IN VARCHAR2) IS
+    L_CR_ID          NUMBER;
+    L_RECEIPT_NUMBER VARCHAR2(30);
+    L_NEED_CNT       NUMBER := 0;
+  BEGIN
+    -- 1 取控制表登记的收款单结果
+    SELECT C.CASH_RECEIPT_ID, C.RECEIPT_NUMBER
+      INTO L_CR_ID, L_RECEIPT_NUMBER
+      FROM CUX.CUX_BAD_DEBT_REC_CTRL C
+     WHERE C.OU_CODE          = P_OU_CODE
+       AND C.SOURCE_REFERENCE = P_SOURCE_REFERENCE;
+
+    IF L_CR_ID IS NULL THEN
+      RETURN;
+    END IF;
+
+    -- 2 判断接口表是否仍缺失，缺失才回写，避免每次重跑都 UPDATE
+    SELECT COUNT(*)
+      INTO L_NEED_CNT
+      FROM CUX.CUX_HEC_GL_INTERFACE T
+     WHERE T.OU_CODE          = P_OU_CODE
+       AND T.SOURCE_REFERENCE = P_SOURCE_REFERENCE
+       AND TRIM(T.ATTRIBUTE1) = C_DOC_TYPE
+       AND (T.CASH_RECEIPT_ID IS NULL OR T.CASH_RECEIPT_ID <> L_CR_ID);
+
+    IF L_NEED_CNT > 0 THEN
+      WRITE_BACK_RECEIPT(P_OU_CODE          => P_OU_CODE,
+                         P_SOURCE_REFERENCE => P_SOURCE_REFERENCE,
+                         P_CR_ID            => L_CR_ID,
+                         P_RECEIPT_NUMBER   => NVL(L_RECEIPT_NUMBER, P_SOURCE_REFERENCE));
+    END IF;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      NULL;
+    WHEN OTHERS THEN
+      LOG_MSG('【告警】接口表补写失败: 单号=' || P_SOURCE_REFERENCE || '，' || SQLERRM,
+              'BACKFILL_RECEIPT');
+  END BACKFILL_RECEIPT;
+
+  /*===============================================================
     Program Name:   SNAP_LINES
     Author      :   echizen_hua
     Created     :   2026-11-02
@@ -810,6 +917,18 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
     END IF;
     IF P_DOC.PERIOD_CNT > 1 THEN
       X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 存在多个会计期间，请拆分后重跑';
+      RETURN;
+    END IF;
+
+    -- 1.5 V2.2：GL 处理状态门禁——整单必须全部 COMPLETE 才允许生成收款单
+    --     放在记录级校验之后，保证同一单据状态不一致时给出可读原因而不是静默跳过
+    IF NVL(P_DOC.GL_STATUS_CNT, 0) > 1 THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 各行的 GL 处理状态不一致，无法确定是否已处理完成';
+      RETURN;
+    END IF;
+    IF NVL(P_DOC.GL_PROCESS_STATUS, '#') <> C_GL_STATUS_COMPLETE THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 的 GL 处理状态为 ' ||
+               NVL(P_DOC.GL_PROCESS_STATUS, '(空)') || '，未处理完成(COMPLETE)，本次不生成收款单';
       RETURN;
     END IF;
 
@@ -1152,6 +1271,8 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
           LOG_MSG('控制行缺失跳过: 单号=' || L_DOCS(I).SOURCE_REFERENCE);
           CONTINUE;
         ELSIF L_LOCK = C_STATUS_SUCC THEN
+          -- 4.2.1 V2.2：控制行已成功但接口表可能尚未回写（历史数据/上版遗留），此处补齐
+          BACKFILL_RECEIPT(L_DOCS(I).OU_CODE, L_DOCS(I).SOURCE_REFERENCE);
           L_SKIP_CNT := L_SKIP_CNT + 1;
           LOG_MSG('已成功跳过: 单号=' || L_DOCS(I).SOURCE_REFERENCE);
           COMMIT;
@@ -1176,10 +1297,16 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
                     X_CR_ID  => L_CR_ID,
                     X_ORG_ID => L_ORG_ID);
 
-        -- 4.5 成功：写快照 + 控制行 S + 提交
+        -- 4.5 成功：写快照 + 回写接口表 + 控制行 S + 提交
         IF L_STATUS = C_STATUS_SUCC THEN
+          -- 4.5.1 先落源行快照，保留本次处理时的接口数据
           SNAP_LINES(P_OU_CODE          => L_DOCS(I).OU_CODE,
                      P_SOURCE_REFERENCE => L_DOCS(I).SOURCE_REFERENCE);
+          -- 4.5.2 V2.2：把收款单 ID 与单号回写到接口表专用列（含幂等命中路径，补齐历史缺失）
+          WRITE_BACK_RECEIPT(P_OU_CODE          => L_DOCS(I).OU_CODE,
+                             P_SOURCE_REFERENCE => L_DOCS(I).SOURCE_REFERENCE,
+                             P_CR_ID            => L_CR_ID,
+                             P_RECEIPT_NUMBER   => L_DOCS(I).SOURCE_REFERENCE);
           SET_CTRL(P_OU_CODE          => L_DOCS(I).OU_CODE,
                    P_SOURCE_REFERENCE => L_DOCS(I).SOURCE_REFERENCE,
                    P_STATUS           => C_STATUS_SUCC,

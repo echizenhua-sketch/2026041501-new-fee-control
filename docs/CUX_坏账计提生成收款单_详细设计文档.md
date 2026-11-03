@@ -2,19 +2,24 @@
 
 | 文档版本 | 创建日期 | 编写人 | 评审状态 | 适用项目 |
 | :--- | :--- | :--- | :--- | :--- |
-| **V2.1** | 2026-11-03 | echizen_hua | 修复阻断缺陷，待 UAT 编译验证 | 新费控系统二期改造 / AR-GL 集成模块 |
+| **V2.2** | 2026-11-03 | echizen_hua | 需求变更（回写+状态门禁），UAT 已验证 | 新费控系统二期改造 / AR-GL 集成模块 |
 
+> **V2.2 修订（相对 V2.1）**
+> 1. **结果回写**：`CUX_HEC_GL_INTERFACE` 新增 `CASH_RECEIPT_ID`、`RECEIPT_NUMBER` 两列，收款单生成成功后回写（含幂等命中补齐、控制行 S 短路补写）。不占用 `ATTRIBUTE1~15`。
+> 2. **GL 状态门禁**：只有整单 `PROCESS_STATUS='COMPLETE'` 才生成收款单；`NEW`/`PENDING`/`ERROR` 一律不处理。此项**取代**了 V2.0 的「不依赖凭证、不等待 GL」口径。
+> 3. 其余 V2.1 口径全部保留。
+>
 > **V2.1 修订（相对 V2.0）**
 > 1. **金额口径**：改取 `291103`（中转科目-应收总账中转）贷方合计，并校验借方含 `124101`（坏账准备），拦截方向相反的坏账单据。
 > 2. **弹性域必填**：补齐 `AR_CASH_RECEIPTS` 的 `ATTRIBUTE1`（现金流量）与 `ATTRIBUTE2`（事业部），否则 `CREATE_CASH` 必失败。
 > 3. **强幂等四要素**：同号收款单必须客户/金额/币种/收款方法四要素一致才认定为本单已生成；多张有效同号单直接阻断。
 > 4. **部署说明**：包体纳入 `compile/code/sql/263_pkg_*.pck.sql` 自动编译；回滚脚本移出自动安装目录；SRS 参数 DFF 名与并发程序短名对齐。
 >
-> **V2.0 口径（保留）**
+> **V2.0 口径（部分被 V2.2 取代）**
 > 1. **不修改总账凭证生成的方法和流程**：`CUX_EMS_GL_IMPORT` 及其导入链路零改动。
-> 2. **不依赖凭证**：收款单生成不等待、不校验 GL 凭证，不做任何凭证追溯。
+> 2. ~~不依赖凭证~~ → **V2.2 改为：依赖 GL 导入状态 `COMPLETE`，但仍不做凭证号追溯**。
 > 3. **取数口径**：按 `CUX_HEC_GL_INTERFACE` 的 `ATTRIBUTE1`（单据类型）与 `ATTRIBUTE2`（客户编码）识别坏账单，用**独立包**生成 AR 收款单。
-> 4. **接口表只读**：本方案不写 `CUX_HEC_GL_INTERFACE` 任何字段（含 `ATTRIBUTE3~8`），处理状态与结果写入独立控制表。
+> 4. ~~接口表只读~~ → **V2.2 改为：仅回写新增的 `CASH_RECEIPT_ID`/`RECEIPT_NUMBER` 两列，其余字段只读**。
 >
 > 历史版本 V1.1~V1.4 的凭证门禁与追溯设计已作废，保留在 Git 历史中，不再作为实施依据。
 
@@ -50,7 +55,7 @@ AR 侧该客户的原发票仍挂账未核销，账龄与总账不符。需要�
 
 ## 2. 数据来源与字段口径
 
-### 2.1 源表 `CUX_HEC_GL_INTERFACE`（只读）
+### 2.1 源表 `CUX_HEC_GL_INTERFACE`（读取 + 两列回写）
 
 | 字段 | 用途 | 说明 |
 | :--- | :--- | :--- |
@@ -63,6 +68,9 @@ AR 侧该客户的原发票仍挂账未核销，账龄与总账不符。需要�
 | `ENTERED_DR` | 收款金额来源 | 仅取正借方行，`SUM(ENTERED_DR)` |
 | `ENTERED_CR` | 借贷平衡校验 | 不参与金额，但必须参与平衡校验 |
 | `DESCRIPTION` | 收款单备注 | 可空 |
+| `PROCESS_STATUS` | **GL 处理状态门禁** | 整单必须全部 `COMPLETE` 才生成收款单（V2.2） |
+| `CASH_RECEIPT_ID` | **回写目标列（V2.2 新增）** | 收款单生成成功后写入 AR 收款单 ID |
+| `RECEIPT_NUMBER` | **回写目标列（V2.2 新增）** | 收款单生成成功后写入单号 |
 
 **实测基线（UAT）**：`YT261100001` 共 2 行，`OU_CODE=100`、`CNY`、`2026-11`、`ACCOUNTING_DATE=2026-11-02`、借方 111 / 贷方 111、`ATTRIBUTE1='单项坏账计提、核销'`、`ATTRIBUTE2='000015'`、`PROCESS_STATUS='NEW'`。
 
@@ -148,8 +156,17 @@ AR 侧该客户的原发票仍挂账未核销，账龄与总账不符。需要�
 - 单张单据失败仅回滚自身（`SAVEPOINT`），不影响批次。
 - 状态机：`N`（待处理）→ `S`（成功）/ `E`（失败）；`S` 不再回退；`E` 可重跑。
 
-### 4.2 接口表只读
-本方案对 `CUX_HEC_GL_INTERFACE` **只做 SELECT**，不回写任何字段。上游 HEC 报文可能占用 `ATTRIBUTE3~8`，本方案不依赖也不修改。
+### 4.2 接口表写入范围（V2.2 调整）
+本方案对 `CUX_HEC_GL_INTERFACE` **只做 SELECT，加两列定向回写**：
+- **新增专用列** `CASH_RECEIPT_ID`（NUMBER）、`RECEIPT_NUMBER`（VARCHAR2(30)），仅这两列可写；
+- 其余字段（含 `ATTRIBUTE1~15`、`PROCESS_STATUS`、`PROCESS_MESSAGE`）**保持只读**，上游 HEC 报文占用 `ATTRIBUTE3~8` 不受影响；
+- 回写时机：单据成功生成收款单后（含幂等命中补齐、控制行 S 短路补写），同一单据所有源行写相同值；
+- 回写失败不回滚收款单，仅记告警日志，控制表仍保留收款单关联。
+
+### 4.3 GL 处理状态门禁（V2.2 新增）
+- **只有整单 `PROCESS_STATUS='COMPLETE'` 才允许生成收款单**；`NEW`/`PENDING`/`ERROR` 一律不处理。
+- 判定放在 `PROCESS_DOC` 的 `GL_STATUS_CNT`/`GL_PROCESS_STATUS` 上：整单状态不一致时给出「各行 GL 处理状态不一致」的可读原因；单值但非 `COMPLETE` 时提示「未处理完成(COMPLETE)，本次不生成收款单」。
+- 该门禁替代了 V1.x 的凭证追溯：不解析凭证号，只认 GL 导入程序回写的终态。
 
 ---
 
@@ -219,6 +236,7 @@ AR 侧该客户的原发票仍挂账未核销，账龄与总账不符。需要�
 ## 8. 部署与验收
 
 ### 8.1 部署顺序
+0. **先给 `CUX_HEC_GL_INTERFACE` 加两列**：`sql/release/alter_cux_hec_gl_interface_add_receipt_cols_sqlplus.sql`（自动安装副本 `245_`）。必须早于包编译，否则包体引用 `CASH_RECEIPT_ID`/`RECEIPT_NUMBER` 会编译失败。
 1. 建控制表与快照表 → 建视图 → 建 `CUX_HEC_GL_INTERFACE_N4` 索引。
 2. 编译 `pkg/CUX_BAD_DEBT_TO_REC_PKG.pck`（已复制为 `compile/code/sql/263_pkg_CUX_BAD_DEBT_TO_REC_PKG.pck.sql`，由 `install.cfg` 的 `data` 步骤按文件名升序自动编译；SQLPlus 前设 `NLS_LANG=SIMPLIFIED_CHINESE_CHINA.AL32UTF8`）。
 3. 执行 `sql/release/register_cux_bad_debt_to_rec_sqlplus.sql` 注册并发程序与 5 个形参（自动安装目录副本为 `264_release_register_cux_bad_debt_to_rec_sqlplus.sql`，必须在包编译之后执行）。
@@ -247,10 +265,15 @@ AR 侧该客户的原发票仍挂账未核销，账龄与总账不符。需要�
 | T07 | 无有效 BILL_TO | 置 `E`，提示收单地点缺失 |
 | T08 | 两请求并发 | 控制行锁保证同单只被一个请求处理，另一个跳过 |
 | T09 | 接口表 `ATTRIBUTE3~8` 有值 | 保持原样，本方案不读不写 |
+| T11 | 单据 `PROCESS_STATUS='NEW'` | 置 `E`，原因含「GL 处理状态为 NEW，未处理完成(COMPLETE)，本次不生成收款单」（V2.2） |
+| T12 | 单据 `PROCESS_STATUS='COMPLETE'`，收款单生成成功 | `CUX_HEC_GL_INTERFACE.CASH_RECEIPT_ID`/`RECEIPT_NUMBER` 已回写，同一单据所有行值相同（V2.2） |
+| T13 | 控制行 `S` 但接口表两列为空（历史遗留） | 重跑时走 `BACKFILL_RECEIPT` 补齐回写，不重复建单（V2.2） |
 | T10 | 编译后检查 | `ALL_OBJECTS.STATUS='VALID'`，`ALL_ERRORS` 无记录，并发程序 5 个参数可见 |
 
 ### 8.3 上线前置
 1. PROD `ATTRIBUTE1`/`ATTRIBUTE2` 必须有值（当前 19 行全 NULL，UAT 仅 2 行人工测试数据）。
+2. **V2.2**：`CUX_HEC_GL_INTERFACE` 必须先加 `CASH_RECEIPT_ID`/`RECEIPT_NUMBER` 两列（`245_` 脚本）。
+3. **V2.2**：坏账单必须由 GL 导入程序置为 `PROCESS_STATUS='COMPLETE'` 才会被处理——需确认 GL 导入请求与坏账收款请求的执行先后（建议配置成请求集：先 GL 导入，后坏账收款）。
 2. 各公司收款方法与唯一银行账户、目标中转科目（`291103`）由主数据负责人确认。
 3. `CUX_BUSINESS_CASH_RELATION` 必须覆盖全部坏账单的成本中心段（PROD 现有 1,458 条，覆盖实测 6 个段值）。
 4. UAT 需先打开 2026-11 的 **GL 与 AR** 期间（当前 GL=`F`、AR=`N`）。
@@ -265,3 +288,4 @@ AR 侧该客户的原发票仍挂账未核销，账龄与总账不符。需要�
 | V1.2~V1.4 | 凭证门禁 + `PROCESS_GROUP_ID`/`REFERENCE` 追溯；需求变更为「不改 GL 导入、不依赖凭证」后整体作废 |
 | V2.0 | 按 `ATTRIBUTE1`/`ATTRIBUTE2` 独立生成收款单，接口表只读 |
 | **V2.1** | 修阻断缺陷：金额改取 291103 贷方合计+方向校验、补齐弹性域必填段、幂等升级四要素；发布目录与 SRS 命名修正 |
+| **V2.2** | 需求变更：新增 `CASH_RECEIPT_ID`/`RECEIPT_NUMBER` 两列并回写；增加「整单 `PROCESS_STATUS='COMPLETE'` 才生成收款单」门禁 |
