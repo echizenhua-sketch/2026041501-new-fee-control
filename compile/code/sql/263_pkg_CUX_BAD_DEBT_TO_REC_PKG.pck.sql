@@ -304,7 +304,8 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
   BEGIN
     -- 1 三级排序：账户名含"应收总账中转"优先 -> PRIMARY_FLAG='Y' 优先 -> ID 倒序
     --   注意 CE_BANK_ACCT_USES_ALL 只有 END_DATE，无 START_DATE
-    SELECT T.REMIT_BANK_ACCT_USE_ID
+    --   外层只按列名取值，不加内联视图别名限定，避免 PL/SQL 编译期对别名列解析失败
+    SELECT REMIT_BANK_ACCT_USE_ID
       INTO L_ACCT_USE_ID
       FROM (SELECT ARMA.REMIT_BANK_ACCT_USE_ID,
                    CASE WHEN CBA.BANK_ACCOUNT_NAME LIKE '%应收总账中转%' THEN 1 ELSE 2 END AS NAME_PRI,
@@ -517,7 +518,9 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
       RETURN;
     ELSIF NVL(L_GL_STATUS, 'C') <> 'O' THEN
       X_MSG := 'GL 期间 ' || L_GL_PERIOD || ' 状态为 ' ||
-               DECODE(L_GL_STATUS, 'O', '打开', 'C', '已关闭', 'F', '未来可录入', 'N', '未打开', L_GL_STATUS) ||
+               CASE L_GL_STATUS WHEN 'O' THEN '打开' WHEN 'C' THEN '已关闭'
+                                WHEN 'F' THEN '未来可录入' WHEN 'N' THEN '未打开'
+                                ELSE L_GL_STATUS END ||
                '，入账要求为打开(O)';
       RETURN;
     END IF;
@@ -527,7 +530,9 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
       RETURN;
     ELSIF NVL(L_AR_STATUS, 'C') <> 'O' THEN
       X_MSG := 'AR 期间 ' || L_AR_PERIOD || ' 状态为 ' ||
-               DECODE(L_AR_STATUS, 'O', '打开', 'C', '已关闭', 'F', '未来可录入', 'N', '未打开', L_AR_STATUS) ||
+               CASE L_AR_STATUS WHEN 'O' THEN '打开' WHEN 'C' THEN '已关闭'
+                                WHEN 'F' THEN '未来可录入' WHEN 'N' THEN '未打开'
+                                ELSE L_AR_STATUS END ||
                '，入账要求为打开(O)，请先打开 AR 期间再重跑';
       RETURN;
     END IF;
@@ -985,7 +990,8 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
     -- 9 调用标准 API
     FND_MSG_PUB.INITIALIZE;
     L_COMMENTS := SUBSTRB('费控坏账计提核销-单号:' || P_DOC.SOURCE_REFERENCE ||
-                          NVL2(P_DOC.DESCRIPTION, '-' || P_DOC.DESCRIPTION, ''), 1, 240);
+                          CASE WHEN P_DOC.DESCRIPTION IS NOT NULL THEN '-' || P_DOC.DESCRIPTION ELSE '' END,
+                          1, 240);
 
     AR_RECEIPT_API_PUB.CREATE_CASH(P_API_VERSION                => 1.0,
                                    P_INIT_MSG_LIST              => FND_API.G_TRUE,
