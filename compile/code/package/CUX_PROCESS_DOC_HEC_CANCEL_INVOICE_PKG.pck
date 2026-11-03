@@ -32,11 +32,12 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-09-01  liguanghua        Creation
    ===============================================================*/
-   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
-                                    RETCODE        OUT NOCOPY VARCHAR2,
-                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
-                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y');
+   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF            OUT NOCOPY VARCHAR2,
+                                    RETCODE           OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE    IN VARCHAR2 DEFAULT NULL,
+                                    P_INVOICE_NUM     IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY    IN VARCHAR2 DEFAULT 'Y',
+                                    P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   FREEZE_CANCEL_INVOICE_DATA
@@ -57,12 +58,13 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-09-01  liguanghua        Creation
    ================================================================*/
-   PROCEDURE FREEZE_CANCEL_INVOICE_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
-                                        X_MSG_DATA      OUT NOCOPY VARCHAR2,
-                                        X_LOCK_COUNT    OUT NOCOPY NUMBER,
-                                        P_COMPANY_CODE  IN VARCHAR2 DEFAULT NULL,
-                                        P_INVOICE_NUM   IN VARCHAR2 DEFAULT NULL,
-                                        P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
+   PROCEDURE FREEZE_CANCEL_INVOICE_DATA(X_RETURN_STATUS   OUT NOCOPY VARCHAR2,
+                                        X_MSG_DATA        OUT NOCOPY VARCHAR2,
+                                        X_LOCK_COUNT      OUT NOCOPY NUMBER,
+                                        P_COMPANY_CODE    IN VARCHAR2 DEFAULT NULL,
+                                        P_INVOICE_NUM     IN VARCHAR2 DEFAULT NULL,
+                                        P_ONLY_NEW        IN VARCHAR2 DEFAULT 'N',
+                                        P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL);
 
    /*===============================================================
    *    Program Name:   RELEASE_CANCEL_INVOICE_LOCK
@@ -127,12 +129,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
    *    Program Name:   FREEZE_CANCEL_INVOICE_DATA
    *    Purpose     :   锁定符合条件的发票取消接口记录
    ================================================================*/
-   PROCEDURE FREEZE_CANCEL_INVOICE_DATA(X_RETURN_STATUS OUT NOCOPY VARCHAR2,
-                                        X_MSG_DATA      OUT NOCOPY VARCHAR2,
-                                        X_LOCK_COUNT    OUT NOCOPY NUMBER,
-                                        P_COMPANY_CODE  IN VARCHAR2 DEFAULT NULL,
-                                        P_INVOICE_NUM   IN VARCHAR2 DEFAULT NULL,
-                                        P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N') IS
+   PROCEDURE FREEZE_CANCEL_INVOICE_DATA(X_RETURN_STATUS   OUT NOCOPY VARCHAR2,
+                                        X_MSG_DATA        OUT NOCOPY VARCHAR2,
+                                        X_LOCK_COUNT      OUT NOCOPY NUMBER,
+                                        P_COMPANY_CODE    IN VARCHAR2 DEFAULT NULL,
+                                        P_INVOICE_NUM     IN VARCHAR2 DEFAULT NULL,
+                                        P_ONLY_NEW        IN VARCHAR2 DEFAULT 'N',
+                                        P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL) IS
       L_API_NAME        CONSTANT VARCHAR2(50) := 'FREEZE_CANCEL_INVOICE_DATA';
       L_LOCK_REQUEST_ID NUMBER := GET_CANCEL_INVOICE_LOCK_REQUEST_ID;
       L_ROWID_TBL       DBMS_SQL.VARCHAR2_TABLE;
@@ -146,6 +149,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
            FROM CUX_CANCEL_INVOICE_INTERFACE CII
           WHERE (P_COMPANY_CODE IS NULL OR P_COMPANY_CODE = 'ALL' OR CII.COMPANY_CODE = P_COMPANY_CODE)
             AND (P_INVOICE_NUM IS NULL OR CII.INVOICE_NUMBER = P_INVOICE_NUM)
+            AND (P_EMPLOYEE_NUMBER IS NULL OR P_INVOICE_NUM IS NOT NULL OR CII.EMPLOYEE_NUMBER = P_EMPLOYEE_NUMBER)
             AND ((NVL(P_ONLY_NEW, 'N') = 'Y' AND CII.INT_STATUS = G_STATUS_NEW)
                  OR (NVL(P_ONLY_NEW, 'N') = 'N' AND CII.INT_STATUS IN (G_STATUS_NEW, G_STATUS_ERROR)))
             AND NVL(CII.OBJECT_VERSION_NUMBER, 1) = 1
@@ -158,6 +162,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
          '开始锁定发票取消待处理数据，P_COMPANY_CODE=' || P_COMPANY_CODE ||
          '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+         '，P_EMPLOYEE_NUMBER=' || P_EMPLOYEE_NUMBER ||
          '，P_ONLY_NEW=' || P_ONLY_NEW ||
          '，LOCK_REQUEST_ID=' || L_LOCK_REQUEST_ID,
          L_API_NAME,
@@ -287,10 +292,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
    *    Program Name:   PROCESS_ONE_CANCEL_INVOICE
    *    Purpose     :   处理单张发票取消业务流（前置校验、AP职责初始化、API调用及中间表回写）
    ================================================================*/
-   PROCEDURE PROCESS_ONE_CANCEL_INVOICE(P_INT_REC       IN CUX_CANCEL_INVOICE_INTERFACE%ROWTYPE,
-                                        P_AUTO_UNAPPLY  IN VARCHAR2 DEFAULT 'Y',
-                                        X_RETURN_STATUS OUT NOCOPY VARCHAR2,
-                                        X_RETURN_MESG   OUT NOCOPY VARCHAR2) IS
+   PROCEDURE PROCESS_ONE_CANCEL_INVOICE(P_INT_REC         IN CUX_CANCEL_INVOICE_INTERFACE%ROWTYPE,
+                                        P_AUTO_UNAPPLY    IN VARCHAR2 DEFAULT 'Y',
+                                        P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL,
+                                        X_RETURN_STATUS   OUT NOCOPY VARCHAR2,
+                                        X_RETURN_MESG     OUT NOCOPY VARCHAR2) IS
       L_API_NAME                   CONSTANT VARCHAR2(50) := 'PROCESS_ONE_CANCEL_INVOICE';
       L_ORG_ID                     HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
       L_USER_ID                    NUMBER;
@@ -376,17 +382,21 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
          END;
       END IF;
 
-      -- 2. 解析员工工号对应当前有效 EBS USER_ID（严格校验，禁止系统用户兜底）
-      L_USER_ID := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_USER_ID(
-                      P_USER_CODE => P_INT_REC.EMPLOYEE_NUMBER,
-                      X_ERROR_MSG => L_USER_ERR_MSG);
+      -- 2. 解析员工工号对应当前有效 EBS USER_ID（优先取传入参数工号，未传时取接口表工号；严格校验，禁止系统用户兜底）
+      DECLARE
+         L_EMP_NUM VARCHAR2(100) := NVL(TRIM(P_EMPLOYEE_NUMBER), TRIM(P_INT_REC.EMPLOYEE_NUMBER));
+      BEGIN
+         L_USER_ID := CUX_PROCESS_DOC_HEC_UTIL_PKG.GET_USER_ID(
+                         P_USER_CODE => L_EMP_NUM,
+                         X_ERROR_MSG => L_USER_ERR_MSG);
 
-      IF L_USER_ID IS NULL THEN
-         X_RETURN_STATUS := G_STATUS_ERROR;
-         X_RETURN_MESG   := '员工工号【' || P_INT_REC.EMPLOYEE_NUMBER || '】无法匹配当前有效 EBS 用户：' ||
-                            NVL(L_USER_ERR_MSG, '未找到对应人员或当前有效 FND_USER') || ';';
-         RETURN;
-      END IF;
+         IF L_USER_ID IS NULL THEN
+            X_RETURN_STATUS := G_STATUS_ERROR;
+            X_RETURN_MESG   := '员工工号【' || L_EMP_NUM || '】无法匹配当前有效 EBS 用户：' ||
+                               NVL(L_USER_ERR_MSG, '未找到对应人员或当前有效 FND_USER') || ';';
+            RETURN;
+         END IF;
+      END;
 
       -- 3. 预置当前用户上下文并初始化 AP 职责
       FND_GLOBAL.APPS_INITIALIZE(USER_ID      => L_USER_ID,
@@ -735,11 +745,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
    *    Program Name:   PROCESS_CANCEL_INVOICE
    *    Purpose     :   处理 HEC 发票取消接口表数据的主并发入口
    ================================================================*/
-   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
-                                    RETCODE        OUT NOCOPY VARCHAR2,
-                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
-                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y') IS
+   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF            OUT NOCOPY VARCHAR2,
+                                    RETCODE           OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE    IN VARCHAR2 DEFAULT NULL,
+                                    P_INVOICE_NUM     IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY    IN VARCHAR2 DEFAULT 'Y',
+                                    P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL) IS
       L_API_NAME        CONSTANT VARCHAR2(50) := 'PROCESS_CANCEL_INVOICE';
       L_LOCK_REQUEST_ID NUMBER := GET_CANCEL_INVOICE_LOCK_REQUEST_ID;
       L_LOCK_STATUS     VARCHAR2(30);
@@ -771,12 +782,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
 
       -- 1. 第一步：锁定待处理数据
       FREEZE_CANCEL_INVOICE_DATA(
-         X_RETURN_STATUS => L_LOCK_STATUS,
-         X_MSG_DATA      => L_LOCK_MSG,
-         X_LOCK_COUNT    => L_LOCK_COUNT,
-         P_COMPANY_CODE  => P_COMPANY_CODE,
-         P_INVOICE_NUM   => P_INVOICE_NUM,
-         P_ONLY_NEW      => 'N');
+         X_RETURN_STATUS   => L_LOCK_STATUS,
+         X_MSG_DATA        => L_LOCK_MSG,
+         X_LOCK_COUNT      => L_LOCK_COUNT,
+         P_COMPANY_CODE    => P_COMPANY_CODE,
+         P_INVOICE_NUM     => P_INVOICE_NUM,
+         P_ONLY_NEW        => 'N',
+         P_EMPLOYEE_NUMBER => P_EMPLOYEE_NUMBER);
 
       IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
          RETCODE := '2';
@@ -799,10 +811,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
 
          BEGIN
             PROCESS_ONE_CANCEL_INVOICE(
-               P_INT_REC       => REC,
-               P_AUTO_UNAPPLY  => NVL(P_AUTO_UNAPPLY, 'Y'),
-               X_RETURN_STATUS => L_ROW_STATUS,
-               X_RETURN_MESG   => L_ROW_MESG);
+               P_INT_REC         => REC,
+               P_AUTO_UNAPPLY    => NVL(P_AUTO_UNAPPLY, 'Y'),
+               P_EMPLOYEE_NUMBER => P_EMPLOYEE_NUMBER,
+               X_RETURN_STATUS   => L_ROW_STATUS,
+               X_RETURN_MESG     => L_ROW_MESG);
 
             IF L_ROW_STATUS = G_STATUS_COMPLETE THEN
                COMMIT;

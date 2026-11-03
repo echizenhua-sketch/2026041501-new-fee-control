@@ -148,6 +148,30 @@ BEGIN
       TOKEN                         => NULL,
       CD_PARAMETER                  => NULL
    );
+
+   -- 6.2 添加参数 40: 取消人员工号 (P_EMPLOYEE_NUMBER)
+   LOG('正在添加参数 40: 取消人员工号 (P_EMPLOYEE_NUMBER)');
+   FND_PROGRAM.PARAMETER(
+      PROGRAM_SHORT_NAME            => L_PROG_NAME,
+      APPLICATION                   => L_APP_SHORT_NAME,
+      SEQUENCE                      => 40,
+      PARAMETER                     => 'P_EMPLOYEE_NUMBER',
+      DESCRIPTION                   => '取消经办人员工号(可选，留空使用接口表工号)',
+      ENABLED                       => 'Y',
+      VALUE_SET                     => '100 Characters',
+      DEFAULT_TYPE                  => NULL,
+      DEFAULT_VALUE                 => NULL,
+      REQUIRED                      => 'N',
+      ENABLE_SECURITY               => 'N',
+      RANGE                         => NULL,
+      DISPLAY                       => 'Y',
+      DISPLAY_SIZE                  => 30,
+      DESCRIPTION_SIZE              => 50,
+      CONCATENATED_DESCRIPTION_SIZE => 50,
+      PROMPT                        => '取消人员工号',
+      TOKEN                         => NULL,
+      CD_PARAMETER                  => NULL
+   );
    LOG('并发程序参数添加完成');
 
    -- 7. 挂载到请求组 (REQUEST GROUPS)
@@ -156,9 +180,17 @@ BEGIN
       UNION ALL
       SELECT 'CUX_US_AP_All_Reports' AS GRP_NAME, 'SQLAP' AS GRP_APP FROM DUAL
       UNION ALL
+      SELECT '150_应付请求' AS GRP_NAME, 'SQLAP' AS GRP_APP FROM DUAL
+      UNION ALL
       SELECT 'CUX_US_FIN_All_Reports' AS GRP_NAME, 'CUX' AS GRP_APP FROM DUAL
       UNION ALL
       SELECT 'CUX_ALL' AS GRP_NAME, 'CUX' AS GRP_APP FROM DUAL
+      UNION ALL
+      SELECT 'All Reports' AS GRP_NAME, 'MFG' AS GRP_APP FROM DUAL
+      UNION ALL
+      SELECT 'All Reports' AS GRP_NAME, 'CUN' AS GRP_APP FROM DUAL
+      UNION ALL
+      SELECT 'GL Concurrent Program Group' AS GRP_NAME, 'SQLGL' AS GRP_APP FROM DUAL
    ) LOOP
       -- 检查请求组是否存在
       SELECT COUNT(1)

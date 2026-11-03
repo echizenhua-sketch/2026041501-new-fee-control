@@ -218,11 +218,12 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-09-01   liguanghua        Creation
    ===============================================================*/
-   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
-                                    RETCODE        OUT NOCOPY VARCHAR2,
-                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
-                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y');
+   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF            OUT NOCOPY VARCHAR2,
+                                    RETCODE           OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE    IN VARCHAR2 DEFAULT NULL,
+                                    P_INVOICE_NUM     IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY    IN VARCHAR2 DEFAULT 'Y',
+                                    P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL);
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /
@@ -475,15 +476,16 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      V1.0      2026-09-01   liguanghua        Creation
      V1.1      2026-09-22   liguanghua        改为动态调用解耦，避免未安装取消模块时门面包编译报错
    ===============================================================*/
-   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
-                                    RETCODE        OUT NOCOPY VARCHAR2,
-                                    P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
-                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y') IS
+   PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF            OUT NOCOPY VARCHAR2,
+                                    RETCODE           OUT NOCOPY VARCHAR2,
+                                    P_COMPANY_CODE    IN VARCHAR2 DEFAULT NULL,
+                                    P_INVOICE_NUM     IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY    IN VARCHAR2 DEFAULT 'Y',
+                                    P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL) IS
    BEGIN
       -- 1. 采用动态调用解耦发票取消包依赖，在未安装该模块的环境保持门面包编译有效。
-      EXECUTE IMMEDIATE 'BEGIN CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE(:1, :2, :3, :4, :5); END;'
-         USING OUT ERRBUF, OUT RETCODE, IN P_COMPANY_CODE, IN P_INVOICE_NUM, IN NVL(P_AUTO_UNAPPLY, 'Y');
+      EXECUTE IMMEDIATE 'BEGIN CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE(:1, :2, :3, :4, :5, :6); END;'
+         USING OUT ERRBUF, OUT RETCODE, IN P_COMPANY_CODE, IN P_INVOICE_NUM, IN NVL(P_AUTO_UNAPPLY, 'Y'), IN P_EMPLOYEE_NUMBER;
    EXCEPTION
       -- 2. 捕获动态调用异常，若包未安装或执行出错返回明确提示。
       WHEN OTHERS THEN
