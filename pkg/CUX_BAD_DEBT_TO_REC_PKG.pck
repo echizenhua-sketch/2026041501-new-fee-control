@@ -1,8 +1,10 @@
 -- ############################################################################
--- 《CUX_坏账计提生成收款单》V2.0
+-- 《CUX_坏账计提生成收款单》V2.1
 -- 口径：按 CUX_HEC_GL_INTERFACE 的 ATTRIBUTE1（单据类型）+ ATTRIBUTE2（客户编码）
 --       用独立包生成 AR 收款单；不修改 GL 导入、不依赖凭证、接口表只读。
 -- 状态与结果写独立控制表 CUX_BAD_DEBT_REC_CTRL（N/S/E）。
+-- V2.1 变更：①金额改取 291103 贷方合计并做科目方向校验；②补齐 AR 收款单弹性域
+--           ATTRIBUTE1(现金流量)/ATTRIBUTE2(事业部)；③幂等升级为四要素比对。
 -- ############################################################################
 CREATE OR REPLACE PACKAGE APPS.CUX_BAD_DEBT_TO_REC_PKG IS
 /*===============================================================
@@ -21,6 +23,9 @@ CREATE OR REPLACE PACKAGE APPS.CUX_BAD_DEBT_TO_REC_PKG IS
   V1.0      2026-11-02   echizen_hua       Creation（接口表驱动，回写 ATTRIBUTE3~8）
   V2.0      2026-11-02   echizen_hua       按最终口径重写：接口表只读、状态写独立控制表、
                                            去除凭证门禁与追溯、保留期间/幂等/主数据等防呆
+  V2.1      2026-11-03   echizen_hua       ①收款金额改取 291103 贷方合计并校验借贷方向；
+                                           ②补齐 AR 收款单弹性域 ATTRIBUTE1/ATTRIBUTE2；
+                                           ③幂等升级为客户/金额/币种/收款方法四要素比对
 ===============================================================*/
 
   /*===============================================================
@@ -73,6 +78,8 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
 
   -- 3 候选单据游标：按 ATTRIBUTE1 过滤，按 (OU_CODE, SOURCE_REFERENCE) 聚合
   --   注意：不在此过滤 ENTERED_DR，贷方行必须参与借贷平衡校验
+  --   V2.1：增加科目段解析。坏账核销的标准方向为 借 124101(坏账准备) / 贷 291103(应收总账中转)，
+  --         收款金额改取「贷方科目段=291103 的合计」，并据此识别方向相反的单据。
   CURSOR CUR_DOC(P_OU_CODE          VARCHAR2,
                  P_PERIOD_NAME      VARCHAR2,
                  P_DATE_FROM        DATE,
@@ -86,6 +93,22 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
            MAX(T.PERIOD_NAME)                                        AS PERIOD_NAME,
            SUM(CASE WHEN NVL(T.ENTERED_DR, 0) > 0 THEN T.ENTERED_DR ELSE 0 END) AS SUM_DR,
            SUM(NVL(T.ENTERED_CR, 0))                                 AS SUM_CR,
+           -- 3.1 贷方科目段=291103（中转科目-应收总账中转）的合计，作为收款金额唯一来源
+           SUM(CASE WHEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 3) = '291103'
+                    THEN NVL(T.ENTERED_CR, 0) ELSE 0 END)            AS SUM_CR_291103,
+           -- 3.2 贷方存在非 291103 科目的行数，用于识别贷方方向不唯一的单据
+           COUNT(CASE WHEN NVL(T.ENTERED_CR, 0) <> 0
+                       AND NVL(REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 3), '#') <> '291103'
+                      THEN 1 END)                                    AS CR_OTHER_CNT,
+           -- 3.3 借方科目段=124101（坏账准备:应收帐款）的合计，用于方向校验留痕
+           SUM(CASE WHEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 3) = '124101'
+                    THEN NVL(T.ENTERED_DR, 0) ELSE 0 END)            AS SUM_DR_124101,
+           -- 3.4 取 291103 贷方行的成本中心段（第 2 段），用于反查事业部
+           MAX(CASE WHEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 3) = '291103'
+                    THEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 2) END) AS BIZ_SUBJECT,
+           -- 3.5 291103 贷方行成本中心段的去重个数，多值时无法确定唯一事业部
+           COUNT(DISTINCT CASE WHEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 3) = '291103'
+                               THEN REGEXP_SUBSTR(T.CONCATENATED_SEGMENTS, '[^.]+', 1, 2) END) AS BIZ_CNT,
            MAX(T.DESCRIPTION)                                        AS DESCRIPTION,
            COUNT(*)                                                  AS LINE_CNT,
            COUNT(DISTINCT NVL(T.SOURCE_CODE, '#'))                   AS SRC_CNT,
@@ -313,6 +336,57 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
       X_MSG := '银行账户解析异常: ' || SQLERRM;
       RETURN NULL;
   END GET_REMIT_BANK_ACCT_ID;
+
+  /*===============================================================
+    Program Name:   GET_CUST_ACCOUNT_ID
+    Author      :   echizen_hua
+    Created     :   2026-11-03
+    Purpose     :   按客户编码取唯一有效的客户账户 ID
+    Parameters  :
+               in     P_CUSTOMER_NUMBER -- 客户编码 (HZ_CUST_ACCOUNTS.ACCOUNT_NUMBER)
+               out    X_MSG             -- 错误信息
+    Return      :   NUMBER，失败返回 NULL
+    Description :   收款单幂等四要素比对的客户维度使用 PAY_FROM_CUSTOMER(=CUST_ACCOUNT_ID)，
+                  与 CREATE_CASH 内部按客户编码解析出的账户保持一致。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V2.1      2026-11-03   echizen_hua       Creation
+  ===============================================================*/
+  FUNCTION GET_CUST_ACCOUNT_ID(P_CUSTOMER_NUMBER IN VARCHAR2,
+                               X_MSG             OUT VARCHAR2) RETURN NUMBER IS
+    L_CA_ID     NUMBER;
+    L_CA_CNT    NUMBER := 0;
+    L_CA_STATUS VARCHAR2(30);
+  BEGIN
+    -- 1 客户存在性、唯一性与有效性校验
+    SELECT COUNT(*), MAX(CA.STATUS) INTO L_CA_CNT, L_CA_STATUS
+      FROM HZ_CUST_ACCOUNTS CA
+     WHERE CA.ACCOUNT_NUMBER = P_CUSTOMER_NUMBER;
+
+    IF L_CA_CNT = 0 THEN
+      X_MSG := '客户编码 ' || P_CUSTOMER_NUMBER || ' 在 HZ_CUST_ACCOUNTS 中不存在';
+      RETURN NULL;
+    ELSIF L_CA_CNT > 1 THEN
+      X_MSG := '客户编码 ' || P_CUSTOMER_NUMBER || ' 存在多个客户账户，无法确定唯一客户';
+      RETURN NULL;
+    ELSIF NVL(L_CA_STATUS, 'X') <> 'A' THEN
+      X_MSG := '客户编码 ' || P_CUSTOMER_NUMBER || ' 状态非有效 (STATUS=' || L_CA_STATUS || ')';
+      RETURN NULL;
+    END IF;
+
+    -- 2 取唯一客户账户 ID
+    SELECT CA.CUST_ACCOUNT_ID
+      INTO L_CA_ID
+      FROM HZ_CUST_ACCOUNTS CA
+     WHERE CA.ACCOUNT_NUMBER = P_CUSTOMER_NUMBER;
+
+    RETURN L_CA_ID;
+  EXCEPTION
+    WHEN OTHERS THEN
+      X_MSG := '获取客户账户 ID 异常: ' || SQLERRM;
+      RETURN NULL;
+  END GET_CUST_ACCOUNT_ID;
 
   /*===============================================================
     Program Name:   GET_BILL_TO_SITE
@@ -674,11 +748,17 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
     L_RECEIPT_METHOD_ID  NUMBER;
     L_REMIT_BANK_ACCT_ID NUMBER;
     L_SITE_USE_ID        NUMBER;
+    L_CUST_ACCOUNT_ID    NUMBER;   -- V2.1：客户账户 ID，用于幂等四要素中的客户维度
     L_PERIOD_STATUS      VARCHAR2(3);
     L_AMOUNT             NUMBER;
     L_CR_CNT_ALL         NUMBER := 0;
     L_CR_CNT_ACTIVE      NUMBER := 0;
     L_ACTIVE_CR_ID       NUMBER;
+    L_ACTIVE_AMOUNT      NUMBER;   -- V2.1：同号单金额
+    L_ACTIVE_CURR        VARCHAR2(15); -- V2.1：同号单币种
+    L_ACTIVE_METHOD_ID   NUMBER;   -- V2.1：同号单收款方法
+    L_ACTIVE_CUST_ID     NUMBER;   -- V2.1：同号单客户
+    L_BUSINESS_DIVISION  VARCHAR2(30); -- V2.1：事业部（AR 收款单弹性域 Division）
     L_API_STATUS         VARCHAR2(10);
     L_API_MSG_COUNT      NUMBER;
     L_API_MSG_DATA       VARCHAR2(4000);
@@ -725,12 +805,30 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
     END IF;
 
     -- 2 金额与借贷平衡
-    L_AMOUNT := NVL(P_DOC.SUM_DR, 0);
-    IF L_AMOUNT <= 0 THEN
-      X_MSG := '红字坏账冲回单据不允许生成收款单（借方合计=' || L_AMOUNT ||
-               '），请在 AR 手工录入贷项凭单(Credit Memo)或反冲原收款单';
+    --   2.1 V2.1：收款金额改取「贷方科目段=291103（中转科目-应收总账中转）」的合计。
+    --       原口径取正借方合计，遇到 PROD YT260800021 这类反向单据（借 291103 / 贷 124101）
+    --       会生成方向错误的收款单；改为按贷方科目取数后，反向单据的 SUM_CR_291103 为 0 自然被拦截。
+    L_AMOUNT := NVL(P_DOC.SUM_CR_291103, 0);
+    --   2.2 贷方存在非 291103 科目：说明单据贷方方向不唯一，不能按单张收款单承载
+    IF NVL(P_DOC.CR_OTHER_CNT, 0) > 0 THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 贷方存在非应收总账中转(291103)科目，' ||
+               '无法确定收款金额，请核对分录方向';
       RETURN;
     END IF;
+    --   2.3 借方必须包含坏账准备(124101)，方向不符直接阻断并记录实际科目组合
+    IF NVL(P_DOC.SUM_DR_124101, 0) <= 0 THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 借方未找到坏账准备(124101)科目' ||
+               '(借方合计=' || P_DOC.SUM_DR || '，其中 124101 合计=' || NVL(P_DOC.SUM_DR_124101, 0) ||
+               ')，分录方向可能与坏账核销相反，拒绝生成收款单';
+      RETURN;
+    END IF;
+    --   2.4 贷方 291103 合计必须大于 0；≤0 视为红字冲回
+    IF L_AMOUNT <= 0 THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 贷方应收总账中转(291103)合计=' || L_AMOUNT ||
+               '，红字冲回或方向相反，不允许生成收款单，请改走 AR 贷项凭单(Credit Memo)或反冲原收款单';
+      RETURN;
+    END IF;
+    --   2.5 借贷平衡门禁：借方合计与贷方合计必须一致，可拦截 HEC 丢行导致的残缺单据
     IF ABS(NVL(P_DOC.SUM_DR, 0) - NVL(P_DOC.SUM_CR, 0)) > C_AMT_TOLERANCE THEN
       X_MSG := '单据借贷不平(借方总额=' || P_DOC.SUM_DR || ', 贷方总额=' || P_DOC.SUM_CR ||
                ')，拒绝生成收款单';
@@ -752,35 +850,14 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
       RETURN;
     END IF;
 
-    -- 5 幂等与反冲
-    BEGIN
-      SELECT COUNT(*),
-             COUNT(CASE WHEN CR.REVERSAL_DATE IS NULL THEN 1 END),
-             MAX(CASE WHEN CR.REVERSAL_DATE IS NULL THEN CR.CASH_RECEIPT_ID END)
-        INTO L_CR_CNT_ALL, L_CR_CNT_ACTIVE, L_ACTIVE_CR_ID
-        FROM AR_CASH_RECEIPTS_ALL CR
-       WHERE CR.RECEIPT_NUMBER = P_DOC.SOURCE_REFERENCE
-         AND CR.ORG_ID         = X_ORG_ID;
-    EXCEPTION
-      WHEN OTHERS THEN
-        X_MSG := '收款单幂等检查异常: ' || SQLERRM;
-        RETURN;
-    END;
-
-    IF L_CR_CNT_ACTIVE > 0 THEN
-      X_STATUS := C_STATUS_SUCC;
-      X_CR_ID  := L_ACTIVE_CR_ID;
-      X_MSG    := '收款单已存在，已补齐关联 (CASH_RECEIPT_ID=' || L_ACTIVE_CR_ID || ')';
-      LOG_MSG('单据 ' || P_DOC.SOURCE_REFERENCE || ' ' || X_MSG, 'PROCESS_DOC');
+    -- 5 客户、收单地点、收款方法与银行账户
+    --   先解析主数据再做强幂等比对，因为四要素比对需要客户账户 ID 与收款方法 ID
+    L_CUST_ACCOUNT_ID := GET_CUST_ACCOUNT_ID(P_CUSTOMER_NUMBER => P_DOC.CUSTOMER_NUMBER,
+                                             X_MSG             => X_MSG);
+    IF L_CUST_ACCOUNT_ID IS NULL THEN
       RETURN;
     END IF;
 
-    IF L_CR_CNT_ALL > 0 THEN
-      LOG_MSG('【告警】单据 ' || P_DOC.SOURCE_REFERENCE || ' 存在 ' || L_CR_CNT_ALL ||
-              ' 张已反冲的同号收款单，本次将重新生成', 'PROCESS_DOC');
-    END IF;
-
-    -- 6 客户与收单地点
     L_SITE_USE_ID := GET_BILL_TO_SITE(P_CUSTOMER_NUMBER => P_DOC.CUSTOMER_NUMBER,
                                       P_ORG_ID          => X_ORG_ID,
                                       X_MSG             => X_MSG);
@@ -788,7 +865,6 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
       RETURN;
     END IF;
 
-    -- 7 收款方法与银行账户
     L_RECEIPT_METHOD_ID := GET_RECEIPT_METHOD_ID(TO_CHAR(P_DOC.OU_CODE), X_MSG);
     IF L_RECEIPT_METHOD_ID IS NULL THEN
       RETURN;
@@ -801,6 +877,103 @@ CREATE OR REPLACE PACKAGE BODY APPS.CUX_BAD_DEBT_TO_REC_PKG IS
     IF L_REMIT_BANK_ACCT_ID IS NULL THEN
       RETURN;
     END IF;
+
+    -- 6 幂等与反冲（V2.1：强幂等四要素）
+    --   同号收款单必须与当前单据在「客户/金额/币种/收款方法」四要素上完全一致才认定为本单已生成，
+    --   否则一律置 E 阻断，避免把无关手工单误判为本单成功。
+    BEGIN
+      SELECT COUNT(*),
+             COUNT(CASE WHEN CR.REVERSAL_DATE IS NULL AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID') THEN 1 END),
+             MAX(CASE WHEN CR.REVERSAL_DATE IS NULL AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                      THEN CR.CASH_RECEIPT_ID END),
+             MAX(CASE WHEN CR.REVERSAL_DATE IS NULL AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                      THEN CR.AMOUNT END),
+             MAX(CASE WHEN CR.REVERSAL_DATE IS NULL AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                      THEN CR.CURRENCY_CODE END),
+             MAX(CASE WHEN CR.REVERSAL_DATE IS NULL AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                      THEN CR.RECEIPT_METHOD_ID END),
+             MAX(CASE WHEN CR.REVERSAL_DATE IS NULL AND NVL(CR.STATUS, '#') NOT IN ('REV', 'VOID')
+                      THEN CR.PAY_FROM_CUSTOMER END)
+        INTO L_CR_CNT_ALL, L_CR_CNT_ACTIVE, L_ACTIVE_CR_ID,
+             L_ACTIVE_AMOUNT, L_ACTIVE_CURR, L_ACTIVE_METHOD_ID, L_ACTIVE_CUST_ID
+        FROM AR_CASH_RECEIPTS_ALL CR
+       WHERE CR.RECEIPT_NUMBER = P_DOC.SOURCE_REFERENCE
+         AND CR.ORG_ID         = X_ORG_ID;
+    EXCEPTION
+      WHEN OTHERS THEN
+        X_MSG := '收款单幂等检查异常: ' || SQLERRM;
+        RETURN;
+    END;
+
+    --   6.1 存在多张未反冲同号单：严重冲突，禁止任取一张置成功
+    IF L_CR_CNT_ACTIVE > 1 THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 存在 ' || L_CR_CNT_ACTIVE ||
+               ' 张未反冲同号收款单，无法确定关联对象，请先人工核对 AR 数据';
+      RETURN;
+    END IF;
+
+    --   6.2 存在唯一未反冲同号单：必须通过四要素核验才认定为本单已生成
+    IF L_CR_CNT_ACTIVE = 1 THEN
+      IF L_ACTIVE_AMOUNT IS NULL OR L_ACTIVE_CURR IS NULL OR
+         L_ACTIVE_METHOD_ID IS NULL OR L_ACTIVE_CUST_ID IS NULL OR
+         ABS(L_ACTIVE_AMOUNT - L_AMOUNT) > C_AMT_TOLERANCE OR
+         L_ACTIVE_CURR <> P_DOC.CURRENCY_CODE OR
+         L_ACTIVE_METHOD_ID <> L_RECEIPT_METHOD_ID OR
+         L_ACTIVE_CUST_ID <> L_CUST_ACCOUNT_ID THEN
+        X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 存在同号收款单 CASH_RECEIPT_ID=' ||
+                 L_ACTIVE_CR_ID || '，但四要素与当前单据不一致' ||
+                 '(收款单: 客户=' || L_ACTIVE_CUST_ID || ',金额=' || L_ACTIVE_AMOUNT ||
+                 ',币种=' || L_ACTIVE_CURR || ',方法=' || L_ACTIVE_METHOD_ID ||
+                 '；当前单据: 客户=' || L_CUST_ACCOUNT_ID || ',金额=' || L_AMOUNT ||
+                 ',币种=' || P_DOC.CURRENCY_CODE || ',方法=' || L_RECEIPT_METHOD_ID ||
+                 ')，请人工核对，禁止自动关联';
+        RETURN;
+      END IF;
+
+      X_STATUS := C_STATUS_SUCC;
+      X_CR_ID  := L_ACTIVE_CR_ID;
+      X_MSG    := '收款单已存在且四要素一致，已补齐关联 (CASH_RECEIPT_ID=' || L_ACTIVE_CR_ID || ')';
+      LOG_MSG('单据 ' || P_DOC.SOURCE_REFERENCE || ' ' || X_MSG, 'PROCESS_DOC');
+      RETURN;
+    END IF;
+
+    --   6.3 仅存在已反冲同号单：告警后重新生成
+    IF L_CR_CNT_ALL > 0 THEN
+      LOG_MSG('【告警】单据 ' || P_DOC.SOURCE_REFERENCE || ' 存在 ' || L_CR_CNT_ALL ||
+              ' 张已反冲/作废的同号收款单，本次将重新生成', 'PROCESS_DOC');
+    END IF;
+
+    -- 7 收款单描述性弹性域必填段
+    --   AR_CASH_RECEIPTS 的 Global Data Elements 下 ATTRIBUTE1(Cash)/ATTRIBUTE2(Division) REQUIRED_FLAG='Y'，
+    --   不赋值会被 AR_RECEIPT_API_PUB 的 Validate_Desc_Flexfield 直接拒绝（AR_RAPI_DESC_FLEX_INVALID）。
+    --   口径：ATTRIBUTE1 固定 '0'（现金流量，与已验证范本 CUX_REIMB_PAY_TO_REC_PKG 一致）；
+    --         ATTRIBUTE2 按 291103 贷方行的成本中心段（第 2 段）反查 CUX_BUSINESS_CASH_RELATION。
+    --   291103 贷方行成本中心段必须唯一，否则无法确定单一事业部
+    IF NVL(P_DOC.BIZ_CNT, 0) > 1 THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 贷方 291103 存在多个成本中心段(' ||
+               P_DOC.BIZ_CNT || ' 个)，无法确定唯一事业部，请拆分后重跑';
+      RETURN;
+    END IF;
+
+    L_ATTRIBUTE_REC.ATTRIBUTE1 := '0'; -- 现金流量
+    BEGIN
+      SELECT CBC.BUSINESS_CASH
+        INTO L_BUSINESS_DIVISION
+        FROM CUX_BUSINESS_CASH_RELATION CBC
+       WHERE CBC.BUSINESS_SUBJECT = P_DOC.BIZ_SUBJECT;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        L_BUSINESS_DIVISION := NULL;
+      WHEN OTHERS THEN
+        L_BUSINESS_DIVISION := NULL;
+    END;
+
+    IF L_BUSINESS_DIVISION IS NULL THEN
+      X_MSG := '单据 ' || P_DOC.SOURCE_REFERENCE || ' 的成本中心段 ' || NVL(P_DOC.BIZ_SUBJECT, '(空)') ||
+               ' 在 CUX_BUSINESS_CASH_RELATION 中没有维护事业部映射，无法填写收款单弹性域 Division';
+      RETURN;
+    END IF;
+    L_ATTRIBUTE_REC.ATTRIBUTE2 := L_BUSINESS_DIVISION; -- 事业部
 
     -- 8 AR 上下文
     FND_GLOBAL.APPS_INITIALIZE(USER_ID      => G_USER_ID,

@@ -31,6 +31,8 @@
 25. `230_release_comment_cux_account_cash_relation_attr1_sqlplus.sql` 维护 `CUX_ACCOUNT_CASH_RELATION.ATTRIBUTE1` 字段备注为“费控费用编码”。
 26. `240_release_alter_cux_account_cash_relation_unique_indexes_attr1_sqlplus.sql` 调整 `CUX_ACCOUNT_CASH_RELATION` 费用编码相关唯一索引。
 27. `sql/release/fix_payment_confirm_acl_20260617_sqlplus.sql` 需要 SYS/DBA 用户执行，不纳入本目录的 APPS 自动安装步骤。
+28. 坏账收款（V2.1）执行顺序：`259_table_CUX_BAD_DEBT_REC_CTRL.sql` → `260_table_CUX_BAD_DEBT_REC_LINE.sql` → `261_view_CUX_BAD_DEBT_REC_V.sql` → `262_release_add_cux_hec_gl_interface_n4_sqlplus.sql` → `263_pkg_CUX_BAD_DEBT_TO_REC_PKG.pck.sql` → `264_release_register_cux_bad_debt_to_rec_sqlplus.sql`。包必须先于注册脚本编译，否则并发程序指向的 `CUX_BAD_DEBT_TO_REC_PKG.MAIN` 不存在。
+29. `sql/rollback/rollback_cux_bad_debt_rec_sqlplus.sql` **禁止**复制到本目录：本目录 `*.sql` 会被 `install.cfg` 按文件名升序自动执行，回滚脚本含 `DROP TABLE/VIEW`，误放会导致安装结束后对象被删除。
 
 ## 范围边界
 
