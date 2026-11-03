@@ -24,7 +24,7 @@ DECLARE
    L_PROG_NAME          VARCHAR2(50)  := 'CUXPROCESSDOCHECCANCELINVOICE';
    L_PROG_USER_NAME     VARCHAR2(240) := 'CUX_HEC发票取消处理程序';
    L_PROG_DESC          VARCHAR2(240) := 'CUX: HEC发票取消异步处理并发程序';
-   L_EXEC_FILE          VARCHAR2(240) := 'CUX_PROCESS_DOC_HEC_PCK.PROCESS_CANCEL_INVOICE';
+   L_EXEC_FILE          VARCHAR2(240) := 'CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE';
    L_APP_SHORT_NAME     VARCHAR2(30)  := 'CUX';
    L_CNT                NUMBER;
 
@@ -121,6 +121,30 @@ BEGIN
       DESCRIPTION_SIZE              => 50,
       CONCATENATED_DESCRIPTION_SIZE => 50,
       PROMPT                        => '发票编号',
+      TOKEN                         => NULL,
+      CD_PARAMETER                  => NULL
+   );
+
+   -- 6.1 添加参数 30: 是否自动撤销核销 (P_AUTO_UNAPPLY)
+   LOG('正在添加参数 30: 是否自动撤销核销 (P_AUTO_UNAPPLY)');
+   FND_PROGRAM.PARAMETER(
+      PROGRAM_SHORT_NAME            => L_PROG_NAME,
+      APPLICATION                   => L_APP_SHORT_NAME,
+      SEQUENCE                      => 30,
+      PARAMETER                     => 'P_AUTO_UNAPPLY',
+      DESCRIPTION                   => '存在预付款核销时是否自动撤销核销(默认是)',
+      ENABLED                       => 'Y',
+      VALUE_SET                     => 'AP_SRS_YES_NO_MAND',
+      DEFAULT_TYPE                  => 'Constant',
+      DEFAULT_VALUE                 => 'Y',
+      REQUIRED                      => 'Y',
+      ENABLE_SECURITY               => 'N',
+      RANGE                         => NULL,
+      DISPLAY                       => 'Y',
+      DISPLAY_SIZE                  => 10,
+      DESCRIPTION_SIZE              => 50,
+      CONCATENATED_DESCRIPTION_SIZE => 50,
+      PROMPT                        => '是否自动撤销核销',
       TOKEN                         => NULL,
       CD_PARAMETER                  => NULL
    );
