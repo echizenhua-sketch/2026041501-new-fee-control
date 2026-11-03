@@ -21,6 +21,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    *     V2.8     2026-07-15  liguanhua        阶段二：应付发票业务流下沉 REIMB_INVOICE_PKG，入口保留兼容包装
    *     V2.9     2026-07-15  liguanhua        阶段三：删除无调用的 FREEZE/PROCESS_ONE/UPDATE/RELEASE 兼容包装
    *     V3.0     2026-07-15  liguanhua        阶段三：删除入口包剩余无调用 UTIL/付款计划/GET_PREPAY_REMAIN 兼容方法
+   *     V3.1     2026-09-22  liguanhua        PROCESS_CANCEL_INVOICE 改为动态调用解耦，防止未发布模块阻断门面包
+   *     V3.2     2026-10-13  echizen_hua      恢复包头遗漏的 PROCESS_CREDIT_ZERO_PAYMENT 声明
       *===============================================================*/
 
    /*===============================================================
@@ -192,7 +194,13 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-06-29   echizen_hua       Creation
      V1.1      2026-06-29   echizen_hua       支持批量处理未完成反冲发票，付款日期改取反冲发票 GL_DATE
+     V1.2      2026-10-13   echizen_hua       恢复包头声明，修复立即并发程序启动报错
    ===============================================================*/
+   PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
+                                         RETCODE        OUT NOCOPY VARCHAR2,
+                                         P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
+                                         P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
+
    /*===============================================================
      Program Name:   PROCESS_CANCEL_INVOICE
      Author      :   liguanghua
@@ -213,7 +221,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
    PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
                                     RETCODE        OUT NOCOPY VARCHAR2,
                                     P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
+                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y');
 
 END CUX_PROCESS_DOC_HEC_PCK;
 /
@@ -452,18 +461,34 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PCK" IS
      Program Name:   PROCESS_CANCEL_INVOICE
      Author      :   liguanghua
      Created     :   2026-09-01
-     Purpose     :   并发程序入口包装，转发到 CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG
+     Purpose     :   处理 HEC 发票取消接口表数据，异步调用 EBS 标准 API 取消发票
+     Parameters  :
+                  out    ERRBUF          -- 并发程序错误信息
+                  out    RETCODE         -- 并发程序返回状态，0成功，1警告，2错误
+                  in     P_COMPANY_CODE  -- 公司编码，可为空，传 ALL 等同为空；对应 HR_OPERATING_UNITS.SHORT_CODE
+                  in     P_INVOICE_NUM   -- 发票号码，传入时只处理单张发票取消
+     Return      :   无
+     Description :   入口方法，采用动态调用解耦，避免未发布发票取消模块的环境门面包编译失效
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-09-01   liguanghua        Creation
+     V1.1      2026-09-22   liguanghua        改为动态调用解耦，避免未安装取消模块时门面包编译报错
    ===============================================================*/
    PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
                                     RETCODE        OUT NOCOPY VARCHAR2,
                                     P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL) IS
+                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y') IS
    BEGIN
-      CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE(
-         ERRBUF         => ERRBUF,
-         RETCODE        => RETCODE,
-         P_COMPANY_CODE => P_COMPANY_CODE,
-         P_INVOICE_NUM  => P_INVOICE_NUM);
+      -- 1. 采用动态调用解耦发票取消包依赖，在未安装该模块的环境保持门面包编译有效。
+      EXECUTE IMMEDIATE 'BEGIN CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG.PROCESS_CANCEL_INVOICE(:1, :2, :3, :4, :5); END;'
+         USING OUT ERRBUF, OUT RETCODE, IN P_COMPANY_CODE, IN P_INVOICE_NUM, IN NVL(P_AUTO_UNAPPLY, 'Y');
+   EXCEPTION
+      -- 2. 捕获动态调用异常，若包未安装或执行出错返回明确提示。
+      WHEN OTHERS THEN
+         ERRBUF  := 'CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG 未安装或执行异常: ' || SQLERRM;
+         RETCODE := '2';
    END PROCESS_CANCEL_INVOICE;
 
 END CUX_PROCESS_DOC_HEC_PCK;

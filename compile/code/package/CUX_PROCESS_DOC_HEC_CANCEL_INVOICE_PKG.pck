@@ -35,7 +35,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" IS
    PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
                                     RETCODE        OUT NOCOPY VARCHAR2,
                                     P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL);
+                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y');
 
    /*===============================================================
    *    Program Name:   FREEZE_CANCEL_INVOICE_DATA
@@ -287,6 +288,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
    *    Purpose     :   处理单张发票取消业务流（前置校验、AP职责初始化、API调用及中间表回写）
    ================================================================*/
    PROCEDURE PROCESS_ONE_CANCEL_INVOICE(P_INT_REC       IN CUX_CANCEL_INVOICE_INTERFACE%ROWTYPE,
+                                        P_AUTO_UNAPPLY  IN VARCHAR2 DEFAULT 'Y',
                                         X_RETURN_STATUS OUT NOCOPY VARCHAR2,
                                         X_RETURN_MESG   OUT NOCOPY VARCHAR2) IS
       L_API_NAME                   CONSTANT VARCHAR2(50) := 'PROCESS_ONE_CANCEL_INVOICE';
@@ -304,7 +306,32 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
       L_PREPAY_APPLY_COUNT         PLS_INTEGER := 0;
       L_PAID_COUNT                 PLS_INTEGER := 0;
       L_PERIOD_OPEN_COUNT          PLS_INTEGER := 0;
+      L_PERIOD_NAME                GL_PERIOD_STATUSES.PERIOD_NAME%TYPE;
+      L_UNAPPLY_RES                BOOLEAN;
+      L_UNAPPLY_API_MSG            VARCHAR2(4000);
+      L_TOTAL_UNAPPLIED            NUMBER := 0;
+      L_AUTO_UNAPPLY               VARCHAR2(10) := NVL(P_AUTO_UNAPPLY, 'Y');
       L_LOCKED_ID                  NUMBER;
+
+      -- 游标：扫描待取消发票上所有未冲销的预付款核销分布行
+      CURSOR CUR_PREPAY_APPLY_DISTS(P_STD_INV_ID IN NUMBER) IS
+         SELECT AID.INVOICE_DISTRIBUTION_ID,
+                ABS(AID.AMOUNT) AS APPLIED_AMOUNT,
+                AID.INVOICE_LINE_NUMBER AS STD_LINE_NUM,
+                AID2.INVOICE_LINE_NUMBER AS PREPAY_LINE_NUM,
+                AI2.INVOICE_ID AS PREPAY_INVOICE_ID,
+                AI2.INVOICE_NUM AS PREPAY_INVOICE_NUM
+           FROM AP_INVOICE_DISTRIBUTIONS_ALL AID,
+                AP_INVOICE_DISTRIBUTIONS_ALL AID2,
+                AP_INVOICES_ALL AI2
+          WHERE AID.INVOICE_ID = P_STD_INV_ID
+            AND AID.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+            AND NVL(AID.REVERSAL_FLAG, 'N') != 'Y'
+            AND AID.AMOUNT < 0
+            AND AID.PREPAY_DISTRIBUTION_ID = AID2.INVOICE_DISTRIBUTION_ID
+            AND AID2.INVOICE_ID = AI2.INVOICE_ID
+            AND AI2.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
+          ORDER BY AID.INVOICE_DISTRIBUTION_ID;
       L_REIMB_COUNT                PLS_INTEGER := 0;
       L_CHECK_COUNT                PLS_INTEGER := 0;
       -- 标准 API 返回变量
@@ -456,44 +483,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
          RETURN;
       END IF;
 
-      -- 6.2 付款状态校验：检查发票是否已付款
-      IF L_AMOUNT_PAID <> 0 OR L_PAY_STATUS_FLAG IN ('Y', 'P') THEN
-         X_RETURN_STATUS := G_STATUS_ERROR;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】已付款(已付金额=' || L_AMOUNT_PAID || ')，禁止直接取消，请先作废付款;';
-         RETURN;
-      END IF;
-
-      -- 6.3 深度付款校验：检查是否存在未冲销付款记录
-      SELECT COUNT(*)
-        INTO L_PAID_COUNT
-        FROM AP_INVOICE_PAYMENTS_ALL AIP
-       WHERE AIP.INVOICE_ID = L_INVOICE_ID
-         AND NVL(AIP.REVERSAL_FLAG, 'N') <> 'Y';
-
-      IF L_PAID_COUNT > 0 THEN
-         X_RETURN_STATUS := G_STATUS_ERROR;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在未冲销的付款记录，禁止直接取消;';
-         RETURN;
-      END IF;
-
-      -- 6.4 预付款核销校验：检查是否存在未解除的预付款核销行
-      SELECT COUNT(*)
-        INTO L_PREPAY_APPLY_COUNT
-        FROM AP_INVOICE_LINES_ALL AIL
-       WHERE AIL.INVOICE_ID = L_INVOICE_ID
-         AND AIL.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
-         AND NVL(AIL.AMOUNT, 0) <> 0
-         AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y';
-
-      IF L_PREPAY_APPLY_COUNT > 0 THEN
-         X_RETURN_STATUS := G_STATUS_ERROR;
-         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在预付款核销记录，禁止直接取消，请先在费控取消预付款核销;';
-         RETURN;
-      END IF;
-
-      -- 6.5 会计期间状态校验：检查取消日期所属期间是否处于 OPEN 状态
-      SELECT COUNT(*)
-        INTO L_PERIOD_OPEN_COUNT
+      -- 6.2 会计期间状态校验：提前检查取消日期所属期间是否处于 OPEN 状态（撤销核销与取消发票均需此期间打开）
+      SELECT COUNT(*),
+             MAX(GPS.PERIOD_NAME)
+        INTO L_PERIOD_OPEN_COUNT,
+             L_PERIOD_NAME
         FROM GL_PERIOD_STATUSES GPS
        WHERE GPS.APPLICATION_ID = 200
          AND GPS.SET_OF_BOOKS_ID = L_SOB_ID
@@ -504,6 +498,151 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
       IF L_PERIOD_OPEN_COUNT = 0 THEN
          X_RETURN_STATUS := G_STATUS_ERROR;
          X_RETURN_MESG   := '取消日期【' || TO_CHAR(L_CANCEL_DATE, 'YYYY-MM-DD') || '】所属会计期间在 AP 账套中未打开或已关闭，无法执行取消;';
+         RETURN;
+      END IF;
+
+      -- 6.3 预付款核销校验与自动撤销核销处理
+      SELECT COUNT(*)
+        INTO L_PREPAY_APPLY_COUNT
+        FROM AP_INVOICE_LINES_ALL AIL
+       WHERE AIL.INVOICE_ID = L_INVOICE_ID
+         AND AIL.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+         AND NVL(AIL.AMOUNT, 0) <> 0
+         AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y';
+
+      IF L_PREPAY_APPLY_COUNT > 0 THEN
+         -- 6.3.1 若配置为不自动撤销核销，则按业务红线严格阻断拦截
+         IF NVL(L_AUTO_UNAPPLY, 'Y') <> 'Y' THEN
+            X_RETURN_STATUS := G_STATUS_ERROR;
+            X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在预付款核销记录，禁止直接取消，请先在费控取消预付款核销;';
+            RETURN;
+         ELSE
+            -- 6.3.2 若开启自动撤销核销，循环调用 AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 逐行撤销核销
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               '发票【' || L_INVOICE_NUM || '】存在' || L_PREPAY_APPLY_COUNT || '行预付款核销，开始执行自动撤销核销...',
+               L_API_NAME, G_PKG_NAME);
+
+            L_TOTAL_UNAPPLIED := 0;
+            FOR R_DIST IN CUR_PREPAY_APPLY_DISTS(L_INVOICE_ID) LOOP
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  '调用 AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE：预付款发票=' || R_DIST.PREPAY_INVOICE_NUM ||
+                  '，标准发票行=' || R_DIST.STD_LINE_NUM ||
+                  '，预付行=' || R_DIST.PREPAY_LINE_NUM ||
+                  '，核销金额=' || R_DIST.APPLIED_AMOUNT,
+                  L_API_NAME, G_PKG_NAME);
+
+               L_UNAPPLY_RES := AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE(
+                                   P_PREPAY_INVOICE_ID => R_DIST.PREPAY_INVOICE_ID,
+                                   P_PREPAY_LINE_NUM   => R_DIST.PREPAY_LINE_NUM,
+                                   P_INVOICE_ID        => L_INVOICE_ID,
+                                   P_LINE_NUM          => R_DIST.STD_LINE_NUM,
+                                   P_UNAPPLY_AMOUNT    => R_DIST.APPLIED_AMOUNT,
+                                   P_GL_DATE           => L_CANCEL_DATE,
+                                   P_PERIOD_NAME       => L_PERIOD_NAME,
+                                   P_PREPAY_INCLUDED   => 'Y',
+                                   P_USER_ID           => L_USER_ID,
+                                   P_LAST_UPDATE_LOGIN => NVL(FND_GLOBAL.LOGIN_ID, -1),
+                                   P_CALLING_SEQUENCE  => G_PKG_NAME || '.' || L_API_NAME,
+                                   P_ERROR_MESSAGE     => L_UNAPPLY_API_MSG);
+
+               IF NOT L_UNAPPLY_RES THEN
+                  X_RETURN_STATUS := G_STATUS_ERROR;
+                  X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】自动撤销预付款【' ||
+                                     R_DIST.PREPAY_INVOICE_NUM || '】核销失败：' ||
+                                     NVL(L_UNAPPLY_API_MSG, 'AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE返回错误') || ';';
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(X_RETURN_MESG, L_API_NAME, G_PKG_NAME);
+                  RETURN;
+               END IF;
+
+               L_TOTAL_UNAPPLIED := L_TOTAL_UNAPPLIED + R_DIST.APPLIED_AMOUNT;
+            END LOOP;
+
+            -- 6.3.3 撤销核销成功后，手动同步回减标准发票已付金额（因标准 API 不自动维护发票头及付款计划已付金额）
+            IF L_TOTAL_UNAPPLIED > 0 THEN
+               UPDATE AP_INVOICES_ALL
+                  SET AMOUNT_PAID         = AMOUNT_PAID - L_TOTAL_UNAPPLIED,
+                      PAYMENT_STATUS_FLAG = CASE
+                        WHEN (AMOUNT_PAID - L_TOTAL_UNAPPLIED) >= INVOICE_AMOUNT THEN 'Y'
+                        WHEN (AMOUNT_PAID - L_TOTAL_UNAPPLIED) > 0 THEN 'P'
+                        ELSE 'N'
+                      END,
+                      LAST_UPDATE_DATE    = SYSDATE,
+                      LAST_UPDATED_BY     = L_USER_ID,
+                      LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+                WHERE INVOICE_ID = L_INVOICE_ID;
+
+               -- 6.3.4 同步按付款计划行恢复 AMOUNT_REMAINING 余额
+               FOR R_PAY_SCHEDULE IN (
+                  SELECT APS.PAYMENT_NUM,
+                         APS.GROSS_AMOUNT,
+                         NVL(APS.AMOUNT_REMAINING, 0) AS AMOUNT_REMAINING
+                    FROM AP_PAYMENT_SCHEDULES_ALL APS
+                   WHERE APS.INVOICE_ID = L_INVOICE_ID
+                     AND NVL(APS.AMOUNT_REMAINING, 0) < APS.GROSS_AMOUNT
+                   ORDER BY APS.GROSS_AMOUNT DESC, APS.PAYMENT_NUM ASC
+               ) LOOP
+                  IF L_TOTAL_UNAPPLIED > 0 THEN
+                     DECLARE
+                        L_CAN_ADD NUMBER := R_PAY_SCHEDULE.GROSS_AMOUNT - R_PAY_SCHEDULE.AMOUNT_REMAINING;
+                        L_ACTUAL_ADD NUMBER := LEAST(L_TOTAL_UNAPPLIED, L_CAN_ADD);
+                     BEGIN
+                        UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                           SET APS.AMOUNT_REMAINING    = APS.AMOUNT_REMAINING + L_ACTUAL_ADD,
+                               APS.PAYMENT_STATUS_FLAG = CASE
+                                 WHEN (APS.AMOUNT_REMAINING + L_ACTUAL_ADD) >= APS.GROSS_AMOUNT THEN 'N'
+                                 WHEN (APS.AMOUNT_REMAINING + L_ACTUAL_ADD) > 0 THEN 'P'
+                                 ELSE 'Y'
+                               END,
+                               APS.LAST_UPDATE_DATE    = SYSDATE,
+                               APS.LAST_UPDATED_BY     = L_USER_ID,
+                               APS.LAST_UPDATE_LOGIN   = NVL(FND_GLOBAL.LOGIN_ID, -1)
+                         WHERE APS.INVOICE_ID = L_INVOICE_ID
+                           AND APS.PAYMENT_NUM = R_PAY_SCHEDULE.PAYMENT_NUM;
+
+                        L_TOTAL_UNAPPLIED := L_TOTAL_UNAPPLIED - L_ACTUAL_ADD;
+                     END;
+                  END IF;
+               END LOOP;
+
+               -- 6.3.5 同步更新预付款核销中间表状态（若存在）
+               UPDATE EMSTOERP.CUX_ERP_PREPAY_NUM_APPLY
+                  SET INT_STATUS       = 'CANCELLED',
+                      INT_MES          = '随发票取消自动联动撤销预付款核销',
+                      LAST_UPDATE_DATE = SYSDATE
+                WHERE APPLY_NUM = L_INVOICE_NUM
+                  AND INT_STATUS = 'COMPLETE';
+
+               -- 6.3.6 重新查询发票头已付金额与付款状态，用于后续付款严格校验
+               SELECT NVL(AI.AMOUNT_PAID, 0), AI.PAYMENT_STATUS_FLAG
+                 INTO L_AMOUNT_PAID, L_PAY_STATUS_FLAG
+                 FROM AP_INVOICES_ALL AI
+                WHERE AI.INVOICE_ID = L_INVOICE_ID;
+
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+                  '发票【' || L_INVOICE_NUM || '】预付款核销已全部自动撤销并恢复发票状态，最新已付金额=' ||
+                  L_AMOUNT_PAID || '，付款状态=' || L_PAY_STATUS_FLAG || '，继续执行发票取消',
+                  L_API_NAME, G_PKG_NAME);
+            END IF;
+         END IF;
+      END IF;
+
+      -- 6.4 付款状态校验：检查发票是否有未作废的实际银行付款（核销撤销后剩余的付款金额）
+      IF L_AMOUNT_PAID <> 0 OR L_PAY_STATUS_FLAG IN ('Y', 'P') THEN
+         X_RETURN_STATUS := G_STATUS_ERROR;
+         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在未作废的银行付款(已付金额=' || L_AMOUNT_PAID || ')，禁止直接取消，请先作废付款;';
+         RETURN;
+      END IF;
+
+      -- 6.5 深度付款校验：检查是否存在未冲销付款记录
+      SELECT COUNT(*)
+        INTO L_PAID_COUNT
+        FROM AP_INVOICE_PAYMENTS_ALL AIP
+       WHERE AIP.INVOICE_ID = L_INVOICE_ID
+         AND NVL(AIP.REVERSAL_FLAG, 'N') <> 'Y';
+
+      IF L_PAID_COUNT > 0 THEN
+         X_RETURN_STATUS := G_STATUS_ERROR;
+         X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在未冲销的付款记录，禁止直接取消;';
          RETURN;
       END IF;
 
@@ -599,7 +738,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
    PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF         OUT NOCOPY VARCHAR2,
                                     RETCODE        OUT NOCOPY VARCHAR2,
                                     P_COMPANY_CODE IN VARCHAR2 DEFAULT NULL,
-                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL) IS
+                                    P_INVOICE_NUM  IN VARCHAR2 DEFAULT NULL,
+                                    P_AUTO_UNAPPLY IN VARCHAR2 DEFAULT 'Y') IS
       L_API_NAME        CONSTANT VARCHAR2(50) := 'PROCESS_CANCEL_INVOICE';
       L_LOCK_REQUEST_ID NUMBER := GET_CANCEL_INVOICE_LOCK_REQUEST_ID;
       L_LOCK_STATUS     VARCHAR2(30);
@@ -660,6 +800,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
          BEGIN
             PROCESS_ONE_CANCEL_INVOICE(
                P_INT_REC       => REC,
+               P_AUTO_UNAPPLY  => NVL(P_AUTO_UNAPPLY, 'Y'),
                X_RETURN_STATUS => L_ROW_STATUS,
                X_RETURN_MESG   => L_ROW_MESG);
 

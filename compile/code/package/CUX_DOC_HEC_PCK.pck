@@ -816,6 +816,11 @@ END CUX_DOC_HEC_PCK;
          RETURN NULL;
       END IF;
 
+      -- 兼容 ISO 8601 格式如 2026-10-30T10:54:22Z
+      IF INSTR(L_DATE_TEXT, 'T') > 0 THEN
+         L_DATE_TEXT := REPLACE(REPLACE(SUBSTR(L_DATE_TEXT, 1, 19), 'T', ' '), 'Z', '');
+      END IF;
+
       BEGIN
          RETURN TO_DATE(L_DATE_TEXT, 'FXYYYY-MM-DD HH24:MI:SS');
       EXCEPTION
@@ -7056,10 +7061,13 @@ END CUX_DOC_HEC_PCK;
       L_EMP_NUM     VARCHAR2(100);
       L_CANCEL_DATE DATE;
    BEGIN
-      -- 1.1 解析公司编码，兼容大写、小写与驼峰字段名
+      -- 1.1 解析公司编码，兼容大写、小写与驼峰字段名及数字格式
       X_REC.COMPANY_CODE := NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'COMPANY_CODE'),
                             NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'company_code'),
-                                JSON_EXT.GET_STRING(P_JSON_DATA, 'companyCode')));
+                            NVL(JSON_EXT.GET_STRING(P_JSON_DATA, 'companyCode'),
+                            NVL(TO_CHAR(JSON_EXT.GET_NUMBER(P_JSON_DATA, 'COMPANY_CODE')),
+                            NVL(TO_CHAR(JSON_EXT.GET_NUMBER(P_JSON_DATA, 'company_code')),
+                                TO_CHAR(JSON_EXT.GET_NUMBER(P_JSON_DATA, 'companyCode')))))));
       -- 1.2 清洗公司编码空白字符
       X_REC.COMPANY_CODE := TRIM(X_REC.COMPANY_CODE);
 
