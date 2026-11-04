@@ -112,6 +112,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.6.1    2026-08-26   echizen_hua       预付抵充生成收款单备注去掉预付二字，统一为'抵充货款：'
   REM 1.6.2    2026-09-23   echizen_hua       优化金额一致性闸门错误提示：细化发票付款计划暂挂/冻结(HOLD_FLAG=Y)原因与金额明细，消除模糊的超额报错
   REM 1.6.3    2026-09-24   echizen_hua       修复 CPS 计划抵充金额游标重复累加已被解冻更新行替代的历史初始冻结行 Bug，排除接口 ERROR 行
+  REM 1.6.4    2026-11-04   echizen_hua       收款日期与发票/记账日期对齐：应付/预付两条路径 P_RECEIPT_DATE 统一改取 GL_DATE（虚拟支付日期仍取 CPS.DUE_DATE）
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -1198,6 +1199,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   --- Update History    ：   2026-08-19 V1.5.1 公司预校验异常消息入FND消息栈
   ---                        2026-08-25 V1.6 增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   ---                        2026-09-24 V1.6.3 修复 CPS 计划抵充金额游标重复累加已被解冻更新行替代的历史初始冻结行 Bug，排除接口 ERROR 行
+  ---                        2026-11-04 V1.6.4 收款日期改取 RIH.GL_DATE，与 P_GL_DATE 对齐
   -----------------------------------------------------------------------
   PROCEDURE PROCESS_REQUEST(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                             P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -1937,7 +1939,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                                            P_RECEIPT_NUMBER             => L_RECEIPT_NUMBER,
                                            P_CURRENCY_CODE              => T_DATA(IDX).ENTERED_CURRENCY_CODE,
                                            P_AMOUNT                     => L_THIS_REC_AMOUNT,
-                                           P_RECEIPT_DATE               => T_DATA(IDX).INVOICE_DATE,
+          -- 4.9.3.1 V1.6.4 收款日期与发票/记账日期对齐：P_RECEIPT_DATE 改取 RIH.GL_DATE，
+          --         与 P_GL_DATE 同源，避免费控 INVOICE_DATE 跨月导致收款日期晚于记账日期；
+          --         虚拟支付日期仍取 CPS.DUE_DATE，三者口径互不替代。
+                                           P_RECEIPT_DATE               => T_DATA(IDX).GL_DATE,
                                            P_GL_DATE                    => T_DATA(IDX).GL_DATE,
                                            P_CUSTOMER_NUMBER            => L_CUSTOMER_CODE,
                                            P_CUSTOMER_SITE_USE_ID       => L_SITE_USE_ID,
@@ -2139,6 +2144,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   V1.6      2026-08-25   echizen_hua      增加从映射表 CUX_VENDOR_CUSTOMER_MAP 按供应商名称兜底获取唯一客户编码逻辑
   V1.6.1    2026-08-26   echizen_hua      预付抵充生成收款单备注去掉预付二字，统一为'抵充货款：'
   V1.6.3    2026-09-24   echizen_hua      修复 CPS 计划抵充金额游标重复累加已被解冻更新行替代的历史初始冻结行 Bug，排除接口 ERROR 行
+  V1.6.4    2026-11-04   echizen_hua      收款日期改取 CRH.GL_DATE，与应付路径口径统一
   ---------------------------------------------------------------
   与应付路径的差异（依据方案文档第8章，均经PROD/UAT实测）：
   1) CPS.EXPENSE_DOC_NUM存CHECK_REQUEST_NUMBER，经CRH取EMS_CHECK_NUM定位AP预付发票；
@@ -2636,7 +2642,10 @@ END CUX_REIMB_PAY_TO_REC_PKG;
                                          P_RECEIPT_NUMBER             => L_RECEIPT_NUMBER,
                                          P_CURRENCY_CODE              => T_DATA(IDX).CURRENCY_CODE,
                                          P_AMOUNT                     => T_DATA(IDX).SCHEDULE_PAY_AMOUNT,
-                                         P_RECEIPT_DATE               => T_DATA(IDX).CHECK_DATE,
+          -- 3.13.1 V1.6.4 收款日期与发票/记账日期对齐：P_RECEIPT_DATE 改取 CRH.GL_DATE，
+          --        与 P_GL_DATE 同源（PROD 近 180 天 CHECK_DATE 与 GL_DATE 恒等，行为不变），
+          --        与应付路径保持同一口径。
+                                         P_RECEIPT_DATE               => T_DATA(IDX).GL_DATE,
                                          P_GL_DATE                    => T_DATA(IDX).GL_DATE,
                                          P_CUSTOMER_NUMBER            => L_CUSTOMER_CODE,
                                          P_CUSTOMER_SITE_USE_ID       => L_SITE_USE_ID,
