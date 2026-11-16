@@ -433,6 +433,35 @@
      V6.0      2026-09-01    echizen_hua      明细表增量状态流转改造：每次调用先增量刷新入表(不存在则插入，状态NEW)，仅抽取状态为NEW的分录并回写为SUCCESS，支持手工置为NEW后重新抽取。
    ===============================================================*/
    FUNCTION GET_BAL_JE_LINES(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
+
+   /*===============================================================
+     Program Name:   GET_AP_PERIOD_INFO
+     Author      :   echizen_hua
+     Created     :   2026-11-16
+     Purpose     :   获取ERP应付期间信息
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
+                                               - operateDate / P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
+                                                                 默认为1990-01-01 00:00:00（可选）
+                                               - companyCode / P_COMPANY_CODE: 公司编码（可选）
+                                               - periodName / P_PERIOD_NAME: 应付期间，如 2026-11（可选）
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
+                                            - RETURN_STATUS: 返回状态
+                                            - RETURN_DATA: JSON格式的ERP应付期间数据
+                                              JSON数组元素包含字段：
+                                              companyCode, periodName, periodStatus,
+                                              updatedBy, lastUpdateDate
+     Description:
+                   从 HR_OPERATING_UNITS、FND_FLEX_VALUES(ALPHA_GL_COM)、
+                   GL_PERIOD_STATUSES(APPLICATION_ID=200, 非调整期) 及 FND_USER
+                   查询公司应付期间开关状态信息，按增量更新日期及可选公司/期间过滤，
+                   分批组装 JSON 数组返回。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-11-16   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_AP_PERIOD_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
 /
 
@@ -4688,6 +4717,226 @@ END CUX_DATABASE_HEC_PKG_V2;
          -- 29 返回处理结果
          RETURN L_CUX_REQUEST_RES_TBL;
    END GET_BAL_JE_LINES;
+
+   /*===============================================================
+     Program Name:   GET_AP_PERIOD_INFO
+     Author      :   echizen_hua
+     Created     :   2026-11-16
+     Purpose     :   获取ERP应付期间信息
+     Parameters  :
+                   in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
+                                               - operateDate / P_OPERATE_DATE: 增量同步日期(YYYY-MM-DD HH24:MI:SS)
+                                               - companyCode / P_COMPANY_CODE: 公司编码（可选）
+                                               - periodName / P_PERIOD_NAME: 应付期间（可选）
+     Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
+     Description:
+                   查询 HR_OPERATING_UNITS 关联 ALPHA_GL_COM 值集(1015871) 有效业务实体下的
+                   AP 应付期间(GL_PERIOD_STATUSES.APPLICATION_ID=200, ADJUSTMENT_PERIOD_FLAG='N')，
+                   CLOSING_STATUS='O' 返回 'Y'，其余返回 'N'；返回更新人账号与最后更新日期，
+                   并按 LAST_UPDATE_DATE >= I_OPERATE_DATE 增量过滤。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-11-16   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION GET_AP_PERIOD_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
+      L_API_NAME            VARCHAR2(30) := 'GET_AP_PERIOD_INFO';
+      L_RETURN_STATUS       VARCHAR2(30) := FND_API.G_RET_STS_SUCCESS;
+      L_RETURN_MESG         VARCHAR2(2000);
+      L_CUX_REQUEST_RES_TBL CUX_REQUEST_RES_TBL := CUX_REQUEST_RES_TBL();
+      L_CUX_ERP_2_HEC_LOG   CUX_ERP_2_HEC_LOG%ROWTYPE;
+      L_RETURN_INFO_CLOB    CLOB;
+      L_JSON_BUFFER         VARCHAR2(32767);
+      L_PERIOD_JSON         VARCHAR2(32767);
+      L_JSON_DATA           JSON;
+      L_OPERATE_DATE        DATE;
+      L_COMPANY_CODE        VARCHAR2(50);
+      L_PERIOD_NAME         VARCHAR2(50);
+      L_TOTAL_COUNT         PLS_INTEGER := 0;
+      L_IS_FIRST_RECORD     BOOLEAN := TRUE;
+
+      CURSOR CUR_AP_PERIOD_INFO(I_OPERATE_DATE IN DATE,
+                                I_COMPANY_CODE IN VARCHAR2,
+                                I_PERIOD_NAME  IN VARCHAR2) IS
+         SELECT HOU.SHORT_CODE COMPANY_CODE,
+                GPS.PERIOD_NAME PERIOD_NAME,
+                CASE
+                   WHEN GPS.CLOSING_STATUS = 'O' THEN
+                    'Y'
+                   ELSE
+                    'N'
+                END PERIOD_STATUS,
+                FU.USER_NAME UPDATED_BY,
+                TO_CHAR(GPS.LAST_UPDATE_DATE, 'YYYY-MM-DD HH24:MI:SS') LAST_UPDATE_DATE
+           FROM HR_OPERATING_UNITS HOU
+           JOIN FND_FLEX_VALUES FFV
+             ON HOU.SHORT_CODE = FFV.FLEX_VALUE
+            AND FFV.FLEX_VALUE_SET_ID = 1015871
+           JOIN GL_PERIOD_STATUSES GPS
+             ON GPS.SET_OF_BOOKS_ID = HOU.SET_OF_BOOKS_ID
+           LEFT JOIN FND_USER FU
+             ON FU.USER_ID = GPS.LAST_UPDATED_BY
+          WHERE GPS.APPLICATION_ID = 200
+            AND NVL(GPS.ADJUSTMENT_PERIOD_FLAG, 'N') = 'N'
+            AND TRUNC(SYSDATE) BETWEEN NVL(HOU.DATE_FROM, TRUNC(SYSDATE)) AND
+                NVL(HOU.DATE_TO, TRUNC(SYSDATE) + 1)
+            AND NVL(FFV.ENABLED_FLAG, 'N') = 'Y'
+            AND (I_COMPANY_CODE IS NULL OR HOU.SHORT_CODE = I_COMPANY_CODE)
+            AND (I_PERIOD_NAME IS NULL OR GPS.PERIOD_NAME = I_PERIOD_NAME)
+            AND (GPS.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
+                 FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE)
+          ORDER BY HOU.SHORT_CODE,
+                   GPS.PERIOD_YEAR,
+                   GPS.PERIOD_NUM;
+
+      TYPE T_AP_PERIOD_INFO_TAB IS TABLE OF CUR_AP_PERIOD_INFO%ROWTYPE INDEX BY PLS_INTEGER;
+      L_AP_PERIOD_INFO_TAB T_AP_PERIOD_INFO_TAB;
+
+   -- 1 开始主流程
+   BEGIN
+      L_CUX_REQUEST_RES_TBL.EXTEND;
+
+      -- 2 记录处理节点日志
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 开始处理');
+
+      -- 3 初始化接口调用日志
+      INIT_LOG_REC(P_API_NAME    => L_API_NAME,
+                   P_REQ_MSG     => P_REQUEST_DATA,
+                   P_SOURCE_CODE => 'GET_AP_PERIOD_INFO',
+                   P_LOG_REC     => L_CUX_ERP_2_HEC_LOG);
+
+      -- 4 校验请求报文为空
+      IF P_REQUEST_DATA IS NULL THEN
+
+         -- 5 设置返回状态
+         L_RETURN_STATUS := FND_API.G_RET_STS_ERROR;
+
+         -- 6 设置返回消息
+         L_RETURN_MESG := '数据为空!';
+
+         -- 7 记录处理节点日志
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 请求数据为空');
+
+         -- 8 抛出业务异常
+         RAISE FND_API.G_EXC_ERROR;
+      END IF;
+
+      -- 9 解析增量同步时间（优先 operateDate，兼容 P_OPERATE_DATE，未传默认 1990-01-01）
+      L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
+
+      -- 10 解析可选过滤参数（公司编码、应付期间），兼容驼峰与 P_ 前缀命名
+      L_JSON_DATA    := JSON(P_REQUEST_DATA);
+      L_COMPANY_CODE := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'companyCode'));
+      IF L_COMPANY_CODE IS NULL THEN
+         L_COMPANY_CODE := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'P_COMPANY_CODE'));
+      END IF;
+
+      L_PERIOD_NAME := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'periodName'));
+      IF L_PERIOD_NAME IS NULL THEN
+         L_PERIOD_NAME := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'P_PERIOD_NAME'));
+      END IF;
+
+      -- 11 记录关键入参日志，便于排查增量范围
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
+                                TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS') ||
+                                ', 公司编码=' || NVL(L_COMPANY_CODE, 'ALL') ||
+                                ', 应付期间=' || NVL(L_PERIOD_NAME, 'ALL'));
+
+      -- 12 创建返回数据临时CLOB并写入JSON数组开始标记
+      DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
+
+      OPEN CUR_AP_PERIOD_INFO(L_OPERATE_DATE, L_COMPANY_CODE, L_PERIOD_NAME);
+
+      -- 13 循环分批提取业务数据
+      LOOP
+         FETCH CUR_AP_PERIOD_INFO BULK COLLECT
+            INTO L_AP_PERIOD_INFO_TAB LIMIT G_FETCH_LIMIT;
+         EXIT WHEN L_AP_PERIOD_INFO_TAB.COUNT = 0;
+
+         -- 14 逐条拼装期间JSON对象
+         FOR I IN 1 .. L_AP_PERIOD_INFO_TAB.COUNT
+         LOOP
+            L_JSON_BUFFER := NULL;
+
+            IF L_IS_FIRST_RECORD THEN
+               L_IS_FIRST_RECORD := FALSE;
+            ELSE
+               L_JSON_BUFFER := ',';
+            END IF;
+
+            -- 14.1 按接口契约拼装字段：公司编号/应付期间/期间状态/更新人账号/更新日期
+            L_PERIOD_JSON := '{' || '\"companyCode\":' ||
+                             JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).COMPANY_CODE) ||
+                             ',\"periodName\":' ||
+                             JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).PERIOD_NAME) ||
+                             ',\"periodStatus\":' ||
+                             JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).PERIOD_STATUS) ||
+                             ',\"updatedBy\":' ||
+                             JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).UPDATED_BY) ||
+                             ',\"lastUpdateDate\":' ||
+                             JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).LAST_UPDATE_DATE) || '}';
+
+            L_JSON_BUFFER := L_JSON_BUFFER || L_PERIOD_JSON;
+            L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
+
+            -- 14.2 分段追加写入CLOB
+            APPEND_BUFFER(P_TARGET_CLOB => L_RETURN_INFO_CLOB, P_BUFFER => L_JSON_BUFFER);
+
+            -- 14.3 按固定间隔输出处理进度日志
+            IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
+               CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
+                                         L_TOTAL_COUNT || ' 条应付期间记录');
+            END IF;
+         END LOOP;
+      END LOOP;
+
+      -- 15 关闭业务数据游标并补全JSON数组结束标记
+      CLOSE CUR_AP_PERIOD_INFO;
+      DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, ']');
+
+      -- 16 统一回写成功状态与返回报文
+      HANDLE_SUCCESS(P_LOG_REC     => L_CUX_ERP_2_HEC_LOG,
+                     P_RETURN_DATA => L_RETURN_INFO_CLOB,
+                     P_RESULT_TBL  => L_CUX_REQUEST_RES_TBL);
+
+      -- 17 记录完成日志并返回结果
+      CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 处理完成，总记录数=' || L_TOTAL_COUNT);
+      RETURN L_CUX_REQUEST_RES_TBL;
+
+      -- 18 进入异常处理流程
+   EXCEPTION
+      WHEN FND_API.G_EXC_ERROR THEN
+         -- 19 异常时确保关闭游标
+         IF CUR_AP_PERIOD_INFO%ISOPEN THEN
+            CLOSE CUR_AP_PERIOD_INFO;
+         END IF;
+
+         -- 20 统一回写业务异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+         RETURN L_CUX_REQUEST_RES_TBL;
+      WHEN OTHERS THEN
+         -- 21 异常时确保关闭游标
+         IF CUR_AP_PERIOD_INFO%ISOPEN THEN
+            CLOSE CUR_AP_PERIOD_INFO;
+         END IF;
+
+         -- 22 构建系统异常消息并记录日志
+         L_RETURN_STATUS := FND_API.G_RET_STS_UNEXP_ERROR;
+         L_RETURN_MESG   := BUILD_ERROR_MSG(L_API_NAME);
+         CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 异常=' ||
+                                   REPLACE_LINE_FEED(L_RETURN_MESG));
+
+         -- 23 统一回写系统异常结果
+         HANDLE_EXCEPTION(P_LOG_REC       => L_CUX_ERP_2_HEC_LOG,
+                          P_RETURN_STATUS => L_RETURN_STATUS,
+                          P_RETURN_MESG   => L_RETURN_MESG,
+                          P_RESULT_TBL    => L_CUX_REQUEST_RES_TBL);
+         RETURN L_CUX_REQUEST_RES_TBL;
+   END GET_AP_PERIOD_INFO;
 
 END CUX_DATABASE_HEC_PKG_V2;
 /
