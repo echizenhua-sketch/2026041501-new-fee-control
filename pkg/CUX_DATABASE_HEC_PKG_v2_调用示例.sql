@@ -565,3 +565,38 @@ END;
   }
 ]
 */
+
+/*===============================================================
+  1. GET_AP_PERIOD_INFO 使用例子
+===============================================================*/
+DECLARE
+   RESULT         CUX_REQUEST_RES_TBL;
+   P_REQUEST_DATA CLOB;
+BEGIN
+   P_REQUEST_DATA := TO_CLOB(q'~
+{
+  "operateDate": "2026-11-01 00:00:00",
+  "companyCode": "100",
+  "periodName": "2026-11"
+}
+~');
+
+   RESULT := CUX_DATABASE_HEC_PKG_V2.GET_AP_PERIOD_INFO(P_REQUEST_DATA => P_REQUEST_DATA);
+END;
+/
+
+/*===============================================================
+  2. GET_AP_PERIOD_INFO 返回结果报文 JSON 格式
+===============================================================*/
+/* 成功时 RETURN_DATA JSON 格式 */
+/*
+[
+  {
+    "companyCode": "100",
+    "periodName": "2026-11",
+    "periodStatus": "Y",
+    "updatedBy": "AF_FA_ZENGZITONG",
+    "lastUpdateDate": "2026-11-09 09:37:11"
+  }
+]
+*/
