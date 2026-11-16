@@ -4866,15 +4866,15 @@ END CUX_DATABASE_HEC_PKG_V2;
             END IF;
 
             -- 14.1 按接口契约拼装字段：公司编号/应付期间/期间状态/更新人账号/更新日期
-            L_PERIOD_JSON := '{' || '\"companyCode\":' ||
+            L_PERIOD_JSON := '{' || '"companyCode":' ||
                              JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).COMPANY_CODE) ||
-                             ',\"periodName\":' ||
+                             ',"periodName":' ||
                              JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).PERIOD_NAME) ||
-                             ',\"periodStatus\":' ||
+                             ',"periodStatus":' ||
                              JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).PERIOD_STATUS) ||
-                             ',\"updatedBy\":' ||
+                             ',"updatedBy":' ||
                              JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).UPDATED_BY) ||
-                             ',\"lastUpdateDate\":' ||
+                             ',"lastUpdateDate":' ||
                              JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).LAST_UPDATE_DATE) || '}';
 
             L_JSON_BUFFER := L_JSON_BUFFER || L_PERIOD_JSON;
