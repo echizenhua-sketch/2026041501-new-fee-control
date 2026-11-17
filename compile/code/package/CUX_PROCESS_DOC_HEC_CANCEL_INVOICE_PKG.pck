@@ -15,6 +15,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-09-01  liguanghua        Creation: 从实时取消架构升级为异步并发处理包
    *     V1.1     2026-11-02  liguanghua        兼容未生成AP标准发票的单据：查接口表并直接取消中间表待处理单据
+   *     V1.2     2026-11-17  liguanghua        存在预付款核销记录时，先调用 CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.PROCESS_PREPAY_UNAPPLY 撤销核销
    *===============================================================*/
 
    /*===============================================================
@@ -290,13 +291,35 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
 
    /*===============================================================
    *    Program Name:   PROCESS_ONE_CANCEL_INVOICE
+   *    Author      :   liguanghua
+   *    Date        :   2026-09-01
    *    Purpose     :   处理单张发票取消业务流（前置校验、AP职责初始化、API调用及中间表回写）
+   *    Parameters  :
+   *                 in     P_INT_REC              -- 取消接口表行记录
+   *                 in     P_AUTO_UNAPPLY         -- 残留预付核销时是否直接自动撤销（Y/N）
+   *                 in     P_EMPLOYEE_NUMBER      -- 外部传入取消经办员工工号
+   *                 out    X_RETURN_STATUS        -- 返回状态
+   *                 out    X_RETURN_MESG          -- 返回消息
+   *                 in     P_UNAPPLY_CALLED_FLAG  -- 是否已前置调用撤销核销程序（Y/N）
+   *                 in     P_UNAPPLY_RETCODE      -- 前置撤销核销程序返回码
+   *                 in     P_UNAPPLY_ERRBUF       -- 前置撤销核销程序返回消息
+   *    Return      :   无
+   *    Description :   对单条待取消发票记录执行组织解析、用户初始化、期间校验、
+   *                    核销与付款校验、标准取消 API 调用及接口表回写。
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-09-01  liguanghua       Creation
+   *     V1.2     2026-11-17  liguanghua       增加前置调用撤销核销结果透传与阻断提示明细
    ================================================================*/
-   PROCEDURE PROCESS_ONE_CANCEL_INVOICE(P_INT_REC         IN CUX_CANCEL_INVOICE_INTERFACE%ROWTYPE,
-                                        P_AUTO_UNAPPLY    IN VARCHAR2 DEFAULT 'Y',
-                                        P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL,
-                                        X_RETURN_STATUS   OUT NOCOPY VARCHAR2,
-                                        X_RETURN_MESG     OUT NOCOPY VARCHAR2) IS
+   PROCEDURE PROCESS_ONE_CANCEL_INVOICE(P_INT_REC             IN CUX_CANCEL_INVOICE_INTERFACE%ROWTYPE,
+                                        P_AUTO_UNAPPLY        IN VARCHAR2 DEFAULT 'Y',
+                                        P_EMPLOYEE_NUMBER     IN VARCHAR2 DEFAULT NULL,
+                                        X_RETURN_STATUS       OUT NOCOPY VARCHAR2,
+                                        X_RETURN_MESG         OUT NOCOPY VARCHAR2,
+                                        P_UNAPPLY_CALLED_FLAG IN VARCHAR2 DEFAULT 'N',
+                                        P_UNAPPLY_RETCODE     IN VARCHAR2 DEFAULT NULL,
+                                        P_UNAPPLY_ERRBUF      IN VARCHAR2 DEFAULT NULL) IS
       L_API_NAME                   CONSTANT VARCHAR2(50) := 'PROCESS_ONE_CANCEL_INVOICE';
       L_ORG_ID                     HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
       L_USER_ID                    NUMBER;
@@ -524,7 +547,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
          -- 6.3.1 若配置为不自动撤销核销，则按业务红线严格阻断拦截
          IF NVL(L_AUTO_UNAPPLY, 'Y') <> 'Y' THEN
             X_RETURN_STATUS := G_STATUS_ERROR;
-            X_RETURN_MESG   := '发票【' || L_INVOICE_NUM || '】存在预付款核销记录，禁止直接取消，请先在费控取消预付款核销;';
+            IF NVL(P_UNAPPLY_CALLED_FLAG, 'N') = 'Y' THEN
+               IF NVL(P_UNAPPLY_RETCODE, '0') <> '0' THEN
+                  X_RETURN_MESG := '发票【' || L_INVOICE_NUM || '】存在预付款核销记录，先调用撤销核销程序(CUX_HEC撤销费用发票核销)失败：' ||
+                                   NVL(P_UNAPPLY_ERRBUF, '返回错误') || ';';
+               ELSE
+                  X_RETURN_MESG := '发票【' || L_INVOICE_NUM || '】存在预付款核销记录，已调用撤销核销程序(CUX_HEC撤销费用发票核销)但仍未全部撤销核销（' ||
+                                   NVL(P_UNAPPLY_ERRBUF, '接口无待处理撤销记录') || '），禁止直接取消，请先在费控发起或确认取消预付款核销;';
+               END IF;
+            ELSE
+               X_RETURN_MESG := '发票【' || L_INVOICE_NUM || '】存在预付款核销记录，禁止直接取消，请先在费控取消预付款核销;';
+            END IF;
             RETURN;
          ELSE
             -- 6.3.2 若开启自动撤销核销，循环调用 AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 逐行撤销核销
@@ -743,7 +776,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
 
    /*===============================================================
    *    Program Name:   PROCESS_CANCEL_INVOICE
+   *    Author      :   liguanghua
+   *    Date        :   2026-09-01
    *    Purpose     :   处理 HEC 发票取消接口表数据的主并发入口
+   *    Parameters  :
+   *                 out    ERRBUF             -- 并发程序返回消息
+   *                 out    RETCODE            -- 并发程序返回码（0成功/1警告/2错误）
+   *                 in     P_COMPANY_CODE     -- 公司编码（可选，ALL 等同全部）
+   *                 in     P_INVOICE_NUM      -- 发票编号（可选）
+   *                 in     P_AUTO_UNAPPLY     -- 残留核销时是否直接自动撤销（Y/N）
+   *                 in     P_EMPLOYEE_NUMBER  -- 取消人员工号（可选）
+   *    Return      :   无
+   *    Description :   锁定接口表待处理数据，若发票存在预付款核销记录则先调用
+   *                    CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.PROCESS_PREPAY_UNAPPLY
+   *                    处理撤销核销接口表，再按单行保存点执行发票取消。
+   *    Update History
+   *    Version    Date         Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-09-01  liguanghua       Creation
+   *     V1.2     2026-11-17  liguanghua       存在预付款核销记录时先于单行保存点调用撤销核销处理方法
    ================================================================*/
    PROCEDURE PROCESS_CANCEL_INVOICE(ERRBUF            OUT NOCOPY VARCHAR2,
                                     RETCODE           OUT NOCOPY VARCHAR2,
@@ -751,17 +802,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
                                     P_INVOICE_NUM     IN VARCHAR2 DEFAULT NULL,
                                     P_AUTO_UNAPPLY    IN VARCHAR2 DEFAULT 'Y',
                                     P_EMPLOYEE_NUMBER IN VARCHAR2 DEFAULT NULL) IS
-      L_API_NAME        CONSTANT VARCHAR2(50) := 'PROCESS_CANCEL_INVOICE';
-      L_LOCK_REQUEST_ID NUMBER := GET_CANCEL_INVOICE_LOCK_REQUEST_ID;
-      L_LOCK_STATUS     VARCHAR2(30);
-      L_LOCK_MSG        VARCHAR2(4000);
-      L_LOCK_COUNT      NUMBER := 0;
-      L_TOTAL_COUNT     NUMBER := 0;
-      L_SUCCESS_COUNT   NUMBER := 0;
-      L_FAIL_COUNT      NUMBER := 0;
-      L_ROW_STATUS      VARCHAR2(30);
-      L_ROW_MESG        VARCHAR2(4000);
-      L_NORMAL_FLAG     VARCHAR2(1) := 'Y';
+      L_API_NAME             CONSTANT VARCHAR2(50) := 'PROCESS_CANCEL_INVOICE';
+      L_LOCK_REQUEST_ID      NUMBER := GET_CANCEL_INVOICE_LOCK_REQUEST_ID;
+      L_LOCK_STATUS          VARCHAR2(30);
+      L_LOCK_MSG             VARCHAR2(4000);
+      L_LOCK_COUNT           NUMBER := 0;
+      L_TOTAL_COUNT          NUMBER := 0;
+      L_SUCCESS_COUNT        NUMBER := 0;
+      L_FAIL_COUNT           NUMBER := 0;
+      L_ROW_STATUS           VARCHAR2(30);
+      L_ROW_MESG             VARCHAR2(4000);
+      L_NORMAL_FLAG          VARCHAR2(1) := 'Y';
+      L_PRECHECK_ORG_ID      HR_OPERATING_UNITS.ORGANIZATION_ID%TYPE;
+      L_UNAPPLY_COMPANY_CODE HR_OPERATING_UNITS.SHORT_CODE%TYPE;
+      L_PREPAY_PRECHECK_CNT  PLS_INTEGER := 0;
+      L_UNAPPLY_CALLED_FLAG  VARCHAR2(1) := 'N';
+      L_UNAPPLY_RETCODE      VARCHAR2(30);
+      L_UNAPPLY_ERRBUF       VARCHAR2(4000);
 
       -- 游标：扫描当前并发请求锁定的发票取消记录
       CURSOR CUR_LOCKED_CANCEL IS
@@ -776,7 +833,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
 
       CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
          '=== 开始执行发票异步取消并发程序，P_COMPANY_CODE=' || P_COMPANY_CODE ||
-         '，P_INVOICE_NUM=' || P_INVOICE_NUM || '，REQUEST_ID=' || L_LOCK_REQUEST_ID || ' ===',
+         '，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+         '，P_AUTO_UNAPPLY=' || P_AUTO_UNAPPLY ||
+         '，REQUEST_ID=' || L_LOCK_REQUEST_ID || ' ===',
          L_API_NAME,
          G_PKG_NAME);
 
@@ -803,19 +862,104 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CANCEL_INVOICE_PKG" I
 
       -- 2. 第二步：循环遍历已锁定的发票取消记录
       FOR REC IN CUR_LOCKED_CANCEL LOOP
-         L_TOTAL_COUNT := L_TOTAL_COUNT + 1;
-         L_ROW_STATUS  := G_STATUS_COMPLETE;
-         L_ROW_MESG    := NULL;
+         L_TOTAL_COUNT          := L_TOTAL_COUNT + 1;
+         L_ROW_STATUS           := G_STATUS_COMPLETE;
+         L_ROW_MESG             := NULL;
+         L_PRECHECK_ORG_ID      := NULL;
+         L_UNAPPLY_COMPANY_CODE := NULL;
+         L_PREPAY_PRECHECK_CNT  := 0;
+         L_UNAPPLY_CALLED_FLAG  := 'N';
+         L_UNAPPLY_RETCODE      := NULL;
+         L_UNAPPLY_ERRBUF       := NULL;
+
+         -- 2.1 解析当前取消记录的 ORG_ID 与公司编码，用于前置检查是否存在预付款核销记录
+         BEGIN
+            IF REC.ORG_ID IS NOT NULL THEN
+               L_PRECHECK_ORG_ID := REC.ORG_ID;
+               IF REC.COMPANY_CODE IS NOT NULL THEN
+                  L_UNAPPLY_COMPANY_CODE := TRIM(REC.COMPANY_CODE);
+               ELSE
+                  SELECT HOU.SHORT_CODE
+                    INTO L_UNAPPLY_COMPANY_CODE
+                    FROM HR_OPERATING_UNITS HOU
+                   WHERE HOU.ORGANIZATION_ID = L_PRECHECK_ORG_ID;
+               END IF;
+            ELSIF REC.COMPANY_CODE IS NOT NULL THEN
+               L_UNAPPLY_COMPANY_CODE := TRIM(REC.COMPANY_CODE);
+               SELECT HOU.ORGANIZATION_ID
+                 INTO L_PRECHECK_ORG_ID
+                 FROM HR_OPERATING_UNITS HOU
+                WHERE HOU.SHORT_CODE = L_UNAPPLY_COMPANY_CODE
+                  AND TRUNC(SYSDATE) BETWEEN NVL(TRUNC(HOU.DATE_FROM), TRUNC(SYSDATE))
+                                         AND NVL(TRUNC(HOU.DATE_TO), TRUNC(SYSDATE));
+            END IF;
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_PRECHECK_ORG_ID := NULL;
+         END;
+
+         -- 2.2 预检查 AP 标准发票是否存在未冲销的预付款核销行
+         IF L_PRECHECK_ORG_ID IS NOT NULL AND REC.INVOICE_NUMBER IS NOT NULL THEN
+            BEGIN
+               SELECT COUNT(*)
+                 INTO L_PREPAY_PRECHECK_CNT
+                 FROM AP_INVOICES_ALL AI,
+                      AP_INVOICE_LINES_ALL AIL
+                WHERE AI.ORG_ID = L_PRECHECK_ORG_ID
+                  AND AI.INVOICE_NUM = REC.INVOICE_NUMBER
+                  AND AI.CANCELLED_DATE IS NULL
+                  AND AIL.INVOICE_ID = AI.INVOICE_ID
+                  AND AIL.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+                  AND NVL(AIL.AMOUNT, 0) <> 0
+                  AND NVL(AIL.CANCELLED_FLAG, 'N') <> 'Y';
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_PREPAY_PRECHECK_CNT := 0;
+            END;
+         END IF;
+
+         -- 2.3 若存在预付款核销记录，先于 SAVEPOINT 调用 CUX_HEC撤销费用发票核销 对应方法处理撤销核销接口表
+         --     （撤销核销方法内部含 COMMIT/ROLLBACK，必须在建立单行 SAVEPOINT 前执行完毕）
+         IF L_PREPAY_PRECHECK_CNT > 0 AND L_UNAPPLY_COMPANY_CODE IS NOT NULL THEN
+            L_UNAPPLY_CALLED_FLAG := 'Y';
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               '发票【' || REC.INVOICE_NUMBER || '】存在' || L_PREPAY_PRECHECK_CNT ||
+               '行预付款核销记录，先调用 CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.PROCESS_PREPAY_UNAPPLY 撤销核销，COMPANY_CODE=' ||
+               L_UNAPPLY_COMPANY_CODE,
+               L_API_NAME,
+               G_PKG_NAME);
+
+            BEGIN
+               CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.PROCESS_PREPAY_UNAPPLY(
+                  ERRBUF         => L_UNAPPLY_ERRBUF,
+                  RETCODE        => L_UNAPPLY_RETCODE,
+                  P_COMPANY_CODE => L_UNAPPLY_COMPANY_CODE,
+                  P_APPLY_NUM    => REC.INVOICE_NUMBER);
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_UNAPPLY_RETCODE := '2';
+                  L_UNAPPLY_ERRBUF  := '调用 CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG.PROCESS_PREPAY_UNAPPLY 异常：' || SQLERRM;
+            END;
+
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+               '发票【' || REC.INVOICE_NUMBER || '】前置撤销核销执行完成，RETCODE=' ||
+               NVL(L_UNAPPLY_RETCODE, 'NULL') || '，ERRBUF=' || L_UNAPPLY_ERRBUF,
+               L_API_NAME,
+               G_PKG_NAME);
+         END IF;
 
          SAVEPOINT SP_CANCEL_ONE_ROW;
 
          BEGIN
             PROCESS_ONE_CANCEL_INVOICE(
-               P_INT_REC         => REC,
-               P_AUTO_UNAPPLY    => NVL(P_AUTO_UNAPPLY, 'Y'),
-               P_EMPLOYEE_NUMBER => P_EMPLOYEE_NUMBER,
-               X_RETURN_STATUS   => L_ROW_STATUS,
-               X_RETURN_MESG     => L_ROW_MESG);
+               P_INT_REC             => REC,
+               P_AUTO_UNAPPLY        => NVL(P_AUTO_UNAPPLY, 'Y'),
+               P_EMPLOYEE_NUMBER     => P_EMPLOYEE_NUMBER,
+               X_RETURN_STATUS       => L_ROW_STATUS,
+               X_RETURN_MESG         => L_ROW_MESG,
+               P_UNAPPLY_CALLED_FLAG => L_UNAPPLY_CALLED_FLAG,
+               P_UNAPPLY_RETCODE     => L_UNAPPLY_RETCODE,
+               P_UNAPPLY_ERRBUF      => L_UNAPPLY_ERRBUF);
 
             IF L_ROW_STATUS = G_STATUS_COMPLETE THEN
                COMMIT;
