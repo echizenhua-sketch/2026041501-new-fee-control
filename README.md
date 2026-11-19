@@ -462,7 +462,7 @@ pkg/CUX_DATABASE_HEC_PKG_V2.pck
 | `GET_BACKUP_SEGMENT(P_REQUEST_DATA)` | Function | 查询备用段档案，按最近更新时间增量返回 JSON |
 | `GET_PRODUCT_LINE(P_REQUEST_DATA)` | Function | 查询产品线档案，按最近更新时间增量返回 JSON |
 | `GET_VENDOR_INFO(P_REQUEST_DATA)` | Function | 查询供应商主信息和银行账户信息，返回供应商 JSON，银行账户为嵌套数组 |
-| `GET_VENDOR_SITE_INFO(P_REQUEST_DATA)` | Function | 查询供应商地点层信息，包含供应商地点、组织、科目组合等信息 |
+| `GET_VENDOR_SITE_INFO(P_REQUEST_DATA)` | Function | 查询供应商地点层信息，包含供应商地点、组织、科目组合等信息，支持按增量日期及可选 `vendorId`（精确）、`address`（模糊）过滤 |
 | `GET_COMPANY_INFO(P_REQUEST_DATA)` | Function | 查询公司信息，包含公司编码、法人、币种、地址、启用状态等 |
 | `GET_RATE_INFO(P_REQUEST_DATA)` | Function | 查询企业汇率信息，返回币种、汇率、汇率日期和账套信息 |
 | `GET_ACCOUNT_INFO(P_REQUEST_DATA)` | Function | 查询科目信息，返回科目编码、名称、类型、余额方向、辅助核算、启用状态等 |
