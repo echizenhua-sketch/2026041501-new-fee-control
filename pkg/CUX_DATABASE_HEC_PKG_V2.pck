@@ -276,6 +276,7 @@
                                               - operateDate / P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                 默认为1990-01-01 00:00:00（可选）
                                               - vendorId / P_VENDOR_ID: 供应商ID，对应 APL.VENDOR_ID，精确匹配（可选）
+                                              - vendorNumber / P_VENDOR_NUMBER: 供应商编码，对应 APL.SEGMENT1，精确匹配（可选）
                                               - address / P_ADDRESS: 供应商地址，对应 APS.ADDRESS_LINE1，模糊匹配（可选）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
@@ -290,8 +291,8 @@
                                               phone, emailAddress
      Description:
                    根据供应商、供应商地点、组织和科目组合信息查询供应商地点层数据，
-                   按 P_OPERATE_DATE 做增量过滤，并支持按可选参数 vendorId（精确）
-                   和 address（模糊）组合过滤返回 JSON 数组。
+                   按 P_OPERATE_DATE 做增量过滤，并支持按可选参数 vendorId（精确）、
+                   vendorNumber（精确）和 address（模糊）组合过滤返回 JSON 数组。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -300,6 +301,7 @@
      V1.2      2026-07-09    echizen_hua      供应商地点失效日期兼容 PO_VENDOR_SITES_ALL。
      V1.3      2026-07-09    echizen_hua      PO_VENDOR_SITES_ALL 失效日期参与增量过滤。
      V1.4      2026-11-19    echizen_hua      新增可选参数 vendorId/P_VENDOR_ID（精确）与 address/P_ADDRESS（模糊）。
+     V1.5      2026-11-19    echizen_hua      新增可选参数 vendorNumber/P_VENDOR_NUMBER（精确匹配 APL.SEGMENT1）。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 
@@ -2937,11 +2939,12 @@ END CUX_DATABASE_HEC_PKG_V2;
                    in   P_REQUEST_DATA      -- JSON 请求报文，支持以下可选字段：
                                                - operateDate / P_OPERATE_DATE: 增量同步日期(YYYY-MM-DD HH24:MI:SS)
                                                - vendorId / P_VENDOR_ID: 供应商ID（精确匹配 APL.VENDOR_ID）
+                                               - vendorNumber / P_VENDOR_NUMBER: 供应商编码（精确匹配 APL.SEGMENT1）
                                                - address / P_ADDRESS: 供应商地址（模糊匹配 APS.ADDRESS_LINE1）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    通过供应商、供应商地点、经营组织和科目组合组装供应商地点层 JSON 数组，
-                   支持增量日期及可选供应商ID、供应商地址组合过滤，布尔字段按 JSON 原生布尔输出。
+                   支持增量日期及可选供应商ID、供应商编码、供应商地址组合过滤，布尔字段按 JSON 原生布尔输出。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -2950,6 +2953,7 @@ END CUX_DATABASE_HEC_PKG_V2;
      V1.2      2026-07-09    echizen_hua      供应商地点失效日期兼容 PO_VENDOR_SITES_ALL。
      V1.3      2026-07-09    echizen_hua      PO_VENDOR_SITES_ALL 失效日期参与增量过滤。
      V1.4      2026-11-19    echizen_hua      新增可选参数 vendorId/P_VENDOR_ID（精确）与 address/P_ADDRESS（模糊）。
+     V1.5      2026-11-19    echizen_hua      新增可选参数 vendorNumber/P_VENDOR_NUMBER（精确匹配 APL.SEGMENT1）。
    ===============================================================*/
    FUNCTION GET_VENDOR_SITE_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_VENDOR_SITE_INFO';
@@ -2964,12 +2968,14 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_OPERATE_DATE        DATE;
       L_VENDOR_ID_TEXT      VARCHAR2(100);
       L_VENDOR_ID           NUMBER;
+      L_VENDOR_NUMBER       VARCHAR2(100);
       L_ADDRESS             VARCHAR2(500);
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
-      CURSOR CUR_VENDOR_SITE_INFO(I_OPERATE_DATE IN DATE,
-                                  I_VENDOR_ID    IN NUMBER,
-                                  I_ADDRESS      IN VARCHAR2) IS
+      CURSOR CUR_VENDOR_SITE_INFO(I_OPERATE_DATE  IN DATE,
+                                  I_VENDOR_ID     IN NUMBER,
+                                  I_VENDOR_NUMBER IN VARCHAR2,
+                                  I_ADDRESS       IN VARCHAR2) IS
          SELECT NULL ID,
                 APS.VENDOR_SITE_ID VENDOR_SITE_ID,
                 APS.VENDOR_SITE_CODE VENDOR_SITE_CODE,
@@ -3010,6 +3016,8 @@ END CUX_DATABASE_HEC_PKG_V2;
             AND NVL(HOU.SHORT_CODE, '#') <> '20'
             -- 1.2 按可选供应商ID(APL.VENDOR_ID)精确过滤
             AND (I_VENDOR_ID IS NULL OR APL.VENDOR_ID = I_VENDOR_ID)
+            -- 1.2.1 按可选供应商编码(APL.SEGMENT1)精确过滤
+            AND (I_VENDOR_NUMBER IS NULL OR APL.SEGMENT1 = I_VENDOR_NUMBER)
             -- 1.3 按可选供应商地址(APS.ADDRESS_LINE1)模糊过滤
             AND (I_ADDRESS IS NULL OR APS.ADDRESS_LINE1 LIKE '%' || I_ADDRESS || '%')
             -- 1.4 PO 供应商地点失效日期非空时，也作为供应商地点接口增量触发条件
@@ -3091,6 +3099,29 @@ END CUX_DATABASE_HEC_PKG_V2;
          L_VENDOR_ID := TO_NUMBER(L_VENDOR_ID_TEXT);
       END IF;
 
+      -- 9.2.1 解析可选供应商编码（对应 APL.SEGMENT1，兼容字符串与数字，精确匹配）
+      L_VENDOR_NUMBER := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'vendorNumber'));
+      IF L_VENDOR_NUMBER IS NULL THEN
+         BEGIN
+            L_VENDOR_NUMBER := TO_CHAR(JSON_EXT.GET_NUMBER(L_JSON_DATA, 'vendorNumber'));
+         EXCEPTION
+            WHEN OTHERS THEN
+               L_VENDOR_NUMBER := NULL;
+         END;
+      END IF;
+
+      IF L_VENDOR_NUMBER IS NULL THEN
+         L_VENDOR_NUMBER := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'P_VENDOR_NUMBER'));
+         IF L_VENDOR_NUMBER IS NULL THEN
+            BEGIN
+               L_VENDOR_NUMBER := TO_CHAR(JSON_EXT.GET_NUMBER(L_JSON_DATA, 'P_VENDOR_NUMBER'));
+            EXCEPTION
+               WHEN OTHERS THEN
+                  L_VENDOR_NUMBER := NULL;
+            END;
+         END IF;
+      END IF;
+
       -- 9.3 解析可选供应商地址（对应 APS.ADDRESS_LINE1，支持模糊匹配）
       L_ADDRESS := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'address'));
       IF L_ADDRESS IS NULL THEN
@@ -3101,6 +3132,7 @@ END CUX_DATABASE_HEC_PKG_V2;
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS') ||
                                 ', 供应商ID=' || NVL(TO_CHAR(L_VENDOR_ID), 'ALL') ||
+                                ', 供应商编码=' || NVL(L_VENDOR_NUMBER, 'ALL') ||
                                 ', 供应商地址=' || NVL(L_ADDRESS, 'ALL'));
 
       -- 10.1 记录公司编码过滤口径
@@ -3111,9 +3143,10 @@ END CUX_DATABASE_HEC_PKG_V2;
 
       -- 12 写入JSON数组开始标记
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
-      OPEN CUR_VENDOR_SITE_INFO(I_OPERATE_DATE => L_OPERATE_DATE,
-                                I_VENDOR_ID    => L_VENDOR_ID,
-                                I_ADDRESS      => L_ADDRESS);
+      OPEN CUR_VENDOR_SITE_INFO(I_OPERATE_DATE  => L_OPERATE_DATE,
+                                I_VENDOR_ID     => L_VENDOR_ID,
+                                I_VENDOR_NUMBER => L_VENDOR_NUMBER,
+                                I_ADDRESS       => L_ADDRESS);
 
       -- 13 循环处理业务数据
       LOOP

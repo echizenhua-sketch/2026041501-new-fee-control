@@ -296,15 +296,18 @@ END;
   1. GET_VENDOR_SITE_INFO 使用例子
 
   请求参数说明（P_REQUEST_DATA，JSON 对象，以下字段均为可选）：
-  - operateDate / P_OPERATE_DATE : String，否，增量同步操作日期，
-                                   格式 YYYY-MM-DD HH24:MI:SS，
-                                   未传时默认 1990-01-01 00:00:00
-  - vendorId    / P_VENDOR_ID    : String/Number，否，供应商ID，
-                                   对应 AP_SUPPLIERS.VENDOR_ID，精确匹配（=），
-                                   未传或为空时不限制供应商ID
-  - address     / P_ADDRESS      : String，否，供应商地址，
-                                   对应 AP_SUPPLIER_SITES_ALL.ADDRESS_LINE1，
-                                   模糊匹配（LIKE '%address%'），未传或为空时不限制地址
+  - operateDate  / P_OPERATE_DATE  : String，否，增量同步操作日期，
+                                     格式 YYYY-MM-DD HH24:MI:SS，
+                                     未传时默认 1990-01-01 00:00:00
+  - vendorId     / P_VENDOR_ID     : String/Number，否，供应商ID，
+                                     对应 AP_SUPPLIERS.VENDOR_ID，精确匹配（=），
+                                     未传或为空时不限制供应商ID
+  - vendorNumber / P_VENDOR_NUMBER : String/Number，否，供应商编码，
+                                     对应 AP_SUPPLIERS.SEGMENT1，精确匹配（=），
+                                     未传或为空时不限制供应商编码
+  - address      / P_ADDRESS       : String，否，供应商地址，
+                                     对应 AP_SUPPLIER_SITES_ALL.ADDRESS_LINE1，
+                                     模糊匹配（LIKE '%address%'），未传或为空时不限制地址
 ===============================================================*/
 DECLARE
    RESULT         CUX_REQUEST_RES_TBL;
@@ -314,12 +317,13 @@ BEGIN
 {
   "operateDate": "2020-10-16 11:47:06",
   "vendorId": "437994",
+  "vendorNumber": "108732",
   "address": "广州"
 }
 ~');
 
    /* 仅按增量日期查询时，可只传 operateDate / P_OPERATE_DATE；
-      与 vendorId、address 同时传入时按 AND 关系组合过滤。 */
+      与 vendorId、vendorNumber、address 同时传入时按 AND 关系组合过滤。 */
    RESULT := CUX_DATABASE_HEC_PKG_V2.GET_VENDOR_SITE_INFO(P_REQUEST_DATA => P_REQUEST_DATA);
    DBMS_OUTPUT.PUT_LINE('RETURN_STATUS=' || RESULT(1).RETURN_STATUS);
    DBMS_OUTPUT.PUT_LINE('RETURN_DATA=' || RESULT(1).RETURN_DATA);
