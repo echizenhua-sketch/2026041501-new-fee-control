@@ -585,7 +585,7 @@ END;
 */
 
 /*===============================================================
-  1. GET_AP_PERIOD_INFO 使用例子（ERP 应付期间信息查询）
+  1. GET_AP_PERIOD_INFO 使用例子（ERP 应付/总账期间信息查询）
 
   请求参数说明（P_REQUEST_DATA，JSON 对象，以下字段均为可选）：
   - operateDate / P_OPERATE_DATE : String，否，增量同步操作日期，
@@ -596,9 +596,13 @@ END;
   - companyCode / P_COMPANY_CODE : String，否，公司编号，
                                    对应 HR_OPERATING_UNITS.SHORT_CODE（如 "100"），
                                    未传或为空时返回全部有效公司
-  - periodName  / P_PERIOD_NAME  : String，否，应付期间，
+  - periodName  / P_PERIOD_NAME  : String，否，会计期间，
                                    对应 GL_PERIOD_STATUSES.PERIOD_NAME（如 "2026-11"），
-                                   未传或为空时返回全部符合条件的应付期间
+                                   未传或为空时返回全部符合条件的期间
+  - moduleCode  / P_MODULE_CODE  : String，否，模块编码，
+                                   支持 "AP"（应付，APPLICATION_ID=200）或
+                                   "GL"（总账，APPLICATION_ID=101），不区分大小写；
+                                   未传或为空时同时返回 AP 与 GL 两个模块的期间
 ===============================================================*/
 DECLARE
    RESULT         CUX_REQUEST_RES_TBL;
@@ -608,7 +612,8 @@ BEGIN
 {
   "operateDate": "2026-11-01 00:00:00",
   "companyCode": "100",
-  "periodName": "2026-11"
+  "periodName": "2026-11",
+  "moduleCode": "GL"
 }
 ~');
 
@@ -628,9 +633,11 @@ END;
   RETURN_DATA 数组元素输出字段说明：
   - companyCode    : String，必填，公司编号（对应 HR_OPERATING_UNITS.SHORT_CODE，
                      且落在有效值集 ALPHA_GL_COM/1015871 内）
-  - periodName     : String，必填，应付期间（对应 GL_PERIOD_STATUSES.PERIOD_NAME，
-                     限定 APPLICATION_ID=200 且 ADJUSTMENT_PERIOD_FLAG='N'，如 "2026-11"）
-  - periodStatus   : String，必填，期间状态（对应应付期间是否打开：
+  - moduleCode     : String，必填，模块编码（"AP"=应付/APPLICATION_ID=200，
+                     "GL"=总账/APPLICATION_ID=101）
+  - periodName     : String，必填，会计期间（对应 GL_PERIOD_STATUSES.PERIOD_NAME，
+                     限定 APPLICATION_ID IN (200, 101) 且 ADJUSTMENT_PERIOD_FLAG='N'，如 "2026-11"）
+  - periodStatus   : String，必填，期间状态（对应期间是否打开：
                      CLOSING_STATUS='O' 返回 "Y"，其余 C/N/F/P 等返回 "N"）
   - updatedBy      : String，非必填，更新人账号（对应 FND_USER.USER_NAME，如 "AF_FA_ZENGZITONG"）
   - lastUpdateDate : String，非必填，更新日期（对应 GL_PERIOD_STATUSES.LAST_UPDATE_DATE，
@@ -641,7 +648,16 @@ END;
 [
   {
     "companyCode": "100",                  // 公司编号（String，必填）
-    "periodName": "2026-11",               // 应付期间（String，必填）
+    "moduleCode": "AP",                    // 模块编码：AP=应付，GL=总账（String，必填）
+    "periodName": "2026-11",               // 会计期间（String，必填）
+    "periodStatus": "Y",                   // 期间状态：打开为 Y，否则为 N（String，必填）
+    "updatedBy": "AF_FA_ZENGZITONG",       // 更新人账号（String，非必填）
+    "lastUpdateDate": "2026-11-09 09:37:11"// 更新日期，格式 YYYY-MM-DD HH24:MI:SS（String，非必填）
+  },
+  {
+    "companyCode": "100",                  // 公司编号（String，必填）
+    "moduleCode": "GL",                    // 模块编码：AP=应付，GL=总账（String，必填）
+    "periodName": "2026-11",               // 会计期间（String，必填）
     "periodStatus": "Y",                   // 期间状态：打开为 Y，否则为 N（String，必填）
     "updatedBy": "AF_FA_ZENGZITONG",       // 更新人账号（String，非必填）
     "lastUpdateDate": "2026-11-09 09:37:11"// 更新日期，格式 YYYY-MM-DD HH24:MI:SS（String，非必填）
