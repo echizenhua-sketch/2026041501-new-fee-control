@@ -444,28 +444,30 @@
      Program Name:   GET_AP_PERIOD_INFO
      Author      :   echizen_hua
      Created     :   2026-11-16
-     Purpose     :   获取ERP应付期间信息
+     Purpose     :   获取ERP应付/总账期间信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                                - operateDate / P_OPERATE_DATE: 查询操作日期(YYYY-MM-DD HH24:MI:SS)，
                                                                  默认为1990-01-01 00:00:00（可选）
                                                - companyCode / P_COMPANY_CODE: 公司编码（可选）
-                                               - periodName / P_PERIOD_NAME: 应付期间，如 2026-11（可选）
+                                               - periodName / P_PERIOD_NAME: 会计期间，如 2026-11（可选）
+                                               - moduleCode / P_MODULE_CODE: 模块编码，支持 AP / GL（可选，不传返回全部）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表，包含：
                                             - RETURN_STATUS: 返回状态
-                                            - RETURN_DATA: JSON格式的ERP应付期间数据
+                                            - RETURN_DATA: JSON格式的ERP应付/总账期间数据
                                               JSON数组元素包含字段：
-                                              companyCode, periodName, periodStatus,
+                                              companyCode, moduleCode, periodName, periodStatus,
                                               updatedBy, lastUpdateDate
      Description:
                    从 HR_OPERATING_UNITS、FND_FLEX_VALUES(ALPHA_GL_COM)、
-                   GL_PERIOD_STATUSES(APPLICATION_ID=200, 非调整期) 及 FND_USER
-                   查询公司应付期间开关状态信息，按增量更新日期及可选公司/期间过滤，
+                   GL_PERIOD_STATUSES(APPLICATION_ID IN (200, 101), 非调整期) 及 FND_USER
+                   查询公司应付(AP)与总账(GL)期间开关状态信息，按增量更新日期及可选公司/期间/模块过滤，
                    分批组装 JSON 数组返回。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-11-16   echizen_hua       Creation
+     V1.1      2026-11-26   echizen_hua       新增总账(GL, APPLICATION_ID=101)期间查询；返回字段增加 moduleCode(AP/GL)，入参支持可选 moduleCode/P_MODULE_CODE 过滤
    ===============================================================*/
    FUNCTION GET_AP_PERIOD_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL;
 END CUX_DATABASE_HEC_PKG_V2;
@@ -4819,22 +4821,24 @@ END CUX_DATABASE_HEC_PKG_V2;
      Program Name:   GET_AP_PERIOD_INFO
      Author      :   echizen_hua
      Created     :   2026-11-16
-     Purpose     :   获取ERP应付期间信息
+     Purpose     :   获取ERP应付/总账期间信息
      Parameters  :
                    in   P_REQUEST_DATA      -- JSON 格式请求数据，包含以下字段：
                                                - operateDate / P_OPERATE_DATE: 增量同步日期(YYYY-MM-DD HH24:MI:SS)
                                                - companyCode / P_COMPANY_CODE: 公司编码（可选）
-                                               - periodName / P_PERIOD_NAME: 应付期间（可选）
+                                               - periodName / P_PERIOD_NAME: 会计期间（可选）
+                                               - moduleCode / P_MODULE_CODE: 模块编码，支持 AP / GL（可选）
      Return     :   CUX_REQUEST_RES_TBL    -- 返回结果表
      Description:
                    查询 HR_OPERATING_UNITS 关联 ALPHA_GL_COM 值集(1015871) 有效业务实体下的
-                   AP 应付期间(GL_PERIOD_STATUSES.APPLICATION_ID=200, ADJUSTMENT_PERIOD_FLAG='N')，
-                   CLOSING_STATUS='O' 返回 'Y'，其余返回 'N'；返回更新人账号与最后更新日期，
-                   并按 LAST_UPDATE_DATE >= I_OPERATE_DATE 增量过滤。
+                   AP 应付期间(APPLICATION_ID=200) 与 GL 总账期间(APPLICATION_ID=101, ADJUSTMENT_PERIOD_FLAG='N')，
+                   返回 moduleCode('AP'/'GL')，CLOSING_STATUS='O' 返回 'Y'，其余返回 'N'；
+                   返回更新人账号与最后更新日期，并按 LAST_UPDATE_DATE >= I_OPERATE_DATE 增量过滤。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
      V1.0      2026-11-16   echizen_hua       Creation
+     V1.1      2026-11-26   echizen_hua       新增总账(GL, APPLICATION_ID=101)期间查询；返回字段增加 moduleCode(AP/GL)，入参支持可选 moduleCode/P_MODULE_CODE 过滤
    ===============================================================*/
    FUNCTION GET_AP_PERIOD_INFO(P_REQUEST_DATA IN CLOB) RETURN CUX_REQUEST_RES_TBL IS
       L_API_NAME            VARCHAR2(30) := 'GET_AP_PERIOD_INFO';
@@ -4849,13 +4853,21 @@ END CUX_DATABASE_HEC_PKG_V2;
       L_OPERATE_DATE        DATE;
       L_COMPANY_CODE        VARCHAR2(50);
       L_PERIOD_NAME         VARCHAR2(50);
+      L_MODULE_CODE         VARCHAR2(20);
       L_TOTAL_COUNT         PLS_INTEGER := 0;
       L_IS_FIRST_RECORD     BOOLEAN := TRUE;
 
       CURSOR CUR_AP_PERIOD_INFO(I_OPERATE_DATE IN DATE,
                                 I_COMPANY_CODE IN VARCHAR2,
-                                I_PERIOD_NAME  IN VARCHAR2) IS
+                                I_PERIOD_NAME  IN VARCHAR2,
+                                I_MODULE_CODE  IN VARCHAR2) IS
          SELECT HOU.SHORT_CODE COMPANY_CODE,
+                CASE GPS.APPLICATION_ID
+                   WHEN 200 THEN
+                    'AP'
+                   WHEN 101 THEN
+                    'GL'
+                END MODULE_CODE,
                 GPS.PERIOD_NAME PERIOD_NAME,
                 CASE
                    WHEN GPS.CLOSING_STATUS = 'O' THEN
@@ -4873,18 +4885,22 @@ END CUX_DATABASE_HEC_PKG_V2;
              ON GPS.SET_OF_BOOKS_ID = HOU.SET_OF_BOOKS_ID
            LEFT JOIN FND_USER FU
              ON FU.USER_ID = GPS.LAST_UPDATED_BY
-          WHERE GPS.APPLICATION_ID = 200
+          WHERE GPS.APPLICATION_ID IN (200, 101)
             AND NVL(GPS.ADJUSTMENT_PERIOD_FLAG, 'N') = 'N'
             AND TRUNC(SYSDATE) BETWEEN NVL(HOU.DATE_FROM, TRUNC(SYSDATE)) AND
                 NVL(HOU.DATE_TO, TRUNC(SYSDATE) + 1)
             AND NVL(FFV.ENABLED_FLAG, 'N') = 'Y'
             AND (I_COMPANY_CODE IS NULL OR HOU.SHORT_CODE = I_COMPANY_CODE)
             AND (I_PERIOD_NAME IS NULL OR GPS.PERIOD_NAME = I_PERIOD_NAME)
+            AND (I_MODULE_CODE IS NULL OR
+                 (I_MODULE_CODE = 'AP' AND GPS.APPLICATION_ID = 200) OR
+                 (I_MODULE_CODE = 'GL' AND GPS.APPLICATION_ID = 101))
             AND (GPS.LAST_UPDATE_DATE >= I_OPERATE_DATE OR
                  FFV.LAST_UPDATE_DATE >= I_OPERATE_DATE)
           ORDER BY HOU.SHORT_CODE,
                    GPS.PERIOD_YEAR,
-                   GPS.PERIOD_NUM;
+                   GPS.PERIOD_NUM,
+                   MODULE_CODE;
 
       TYPE T_AP_PERIOD_INFO_TAB IS TABLE OF CUR_AP_PERIOD_INFO%ROWTYPE INDEX BY PLS_INTEGER;
       L_AP_PERIOD_INFO_TAB T_AP_PERIOD_INFO_TAB;
@@ -4921,7 +4937,7 @@ END CUX_DATABASE_HEC_PKG_V2;
       -- 9 解析增量同步时间（优先 operateDate，兼容 P_OPERATE_DATE，未传默认 1990-01-01）
       L_OPERATE_DATE := GET_OPERATE_DATE(P_REQUEST_DATA);
 
-      -- 10 解析可选过滤参数（公司编码、应付期间），兼容驼峰与 P_ 前缀命名
+      -- 10 解析可选过滤参数（公司编码、会计期间、模块编码），兼容驼峰与 P_ 前缀命名
       L_JSON_DATA    := JSON(P_REQUEST_DATA);
       L_COMPANY_CODE := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'companyCode'));
       IF L_COMPANY_CODE IS NULL THEN
@@ -4933,17 +4949,23 @@ END CUX_DATABASE_HEC_PKG_V2;
          L_PERIOD_NAME := TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'P_PERIOD_NAME'));
       END IF;
 
+      L_MODULE_CODE := UPPER(TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'moduleCode')));
+      IF L_MODULE_CODE IS NULL THEN
+         L_MODULE_CODE := UPPER(TRIM(JSON_EXT.GET_STRING(L_JSON_DATA, 'P_MODULE_CODE')));
+      END IF;
+
       -- 11 记录关键入参日志，便于排查增量范围
       CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 操作日期=' ||
                                 TO_CHAR(L_OPERATE_DATE, 'YYYY-MM-DD HH24:MI:SS') ||
                                 ', 公司编码=' || NVL(L_COMPANY_CODE, 'ALL') ||
-                                ', 应付期间=' || NVL(L_PERIOD_NAME, 'ALL'));
+                                ', 期间=' || NVL(L_PERIOD_NAME, 'ALL') ||
+                                ', 模块=' || NVL(L_MODULE_CODE, 'ALL'));
 
       -- 12 创建返回数据临时CLOB并写入JSON数组开始标记
       DBMS_LOB.CREATETEMPORARY(L_RETURN_INFO_CLOB, TRUE);
       DBMS_LOB.WRITEAPPEND(L_RETURN_INFO_CLOB, 1, '[');
 
-      OPEN CUR_AP_PERIOD_INFO(L_OPERATE_DATE, L_COMPANY_CODE, L_PERIOD_NAME);
+      OPEN CUR_AP_PERIOD_INFO(L_OPERATE_DATE, L_COMPANY_CODE, L_PERIOD_NAME, L_MODULE_CODE);
 
       -- 13 循环分批提取业务数据
       LOOP
@@ -4962,9 +4984,11 @@ END CUX_DATABASE_HEC_PKG_V2;
                L_JSON_BUFFER := ',';
             END IF;
 
-            -- 14.1 按接口契约拼装字段：公司编号/应付期间/期间状态/更新人账号/更新日期
+            -- 14.1 按接口契约拼装字段：公司编号/模块编码/会计期间/期间状态/更新人账号/更新日期
             L_PERIOD_JSON := '{' || '"companyCode":' ||
                              JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).COMPANY_CODE) ||
+                             ',"moduleCode":' ||
+                             JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).MODULE_CODE) ||
                              ',"periodName":' ||
                              JSON_STRING_OR_NULL(L_AP_PERIOD_INFO_TAB(I).PERIOD_NAME) ||
                              ',"periodStatus":' ||
@@ -4983,7 +5007,7 @@ END CUX_DATABASE_HEC_PKG_V2;
             -- 14.3 按固定间隔输出处理进度日志
             IF MOD(L_TOTAL_COUNT, G_LOG_INTERVAL) = 0 THEN
                CUX_ERP_2_HEC_PUB.PUT_LOG(G_PKG_NAME || '.' || L_API_NAME || ' 已处理 ' ||
-                                         L_TOTAL_COUNT || ' 条应付期间记录');
+                                         L_TOTAL_COUNT || ' 条应付/总账期间记录');
             END IF;
          END LOOP;
       END LOOP;

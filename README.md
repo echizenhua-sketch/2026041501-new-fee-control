@@ -467,7 +467,7 @@ pkg/CUX_DATABASE_HEC_PKG_V2.pck
 | `GET_RATE_INFO(P_REQUEST_DATA)` | Function | 查询企业汇率信息，返回币种、汇率、汇率日期和账套信息 |
 | `GET_ACCOUNT_INFO(P_REQUEST_DATA)` | Function | 查询科目信息，返回科目编码、名称、类型、余额方向、辅助核算、启用状态等 |
 | `GET_BAL_JE_LINES(P_REQUEST_DATA)` | Function | 获取并增量推送总账日记账明细行 |
-| `GET_AP_PERIOD_INFO(P_REQUEST_DATA)` | Function | 查询各公司 AP 应付期间开关状态、更新人及更新日期，按增量日期及可选公司/期间返回 JSON |
+| `GET_AP_PERIOD_INFO(P_REQUEST_DATA)` | Function | 查询各公司 AP 应付与 GL 总账期间开关状态、模块编码（`moduleCode`）、更新人及更新日期，按增量日期及可选公司/期间/模块返回 JSON |
 
 主要私有处理链路：
 
