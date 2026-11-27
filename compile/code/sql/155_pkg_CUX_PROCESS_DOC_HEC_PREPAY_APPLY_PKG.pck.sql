@@ -14,6 +14,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出预付款核销流程。
+   *     V1.1     2026-07-16  echizen_hua      支持外部传入 LOCK_REQUEST_ID，修复应付自动核销锁号不一致
+   *     V1.2     2026-11-27  echizen_hua      新增 APPLY_PREPAY_BY_LINES 绕开 Bug 14112307 提前退出缺陷并强制校验实核总额；修复核销期间取 APPLY_DATE 对应打开 AP 期间
    *===============================================================*/
 
 /*===============================================================
@@ -30,6 +32,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-07   echizen_hua     参考 CUX_EMS_AP_INTERFACE_PKG.PREPAY_APPLY_MAIN 迁移
+   *     V1.1     2026-07-16   echizen_hua     FREEZE/RELEASE 支持 P_LOCK_REQUEST_ID
    *     V2.0     2026-07-15   liguanhua       阶段二：迁移到独立包
      ===============================================================*/
    PROCEDURE PROCESS_PREPAY_APPLY(ERRBUF       OUT NOCOPY VARCHAR2,
@@ -44,10 +47,12 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                                       X_LOCK_COUNT    OUT NOCOPY NUMBER,
                                       P_COMPANY_CODE  IN NUMBER,
                                       P_APPLY_NUM     IN VARCHAR2,
-                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N');
+                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N',
+                                      P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
 
    PROCEDURE RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2);
+                                       P_RELEASE_MSG  IN VARCHAR2,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
 
    PROCEDURE UPDATE_PREPAY_APPLY_STATUS(P_INTERFACE_ID IN NUMBER,
                                         P_RETURN_STA  IN VARCHAR2,
@@ -62,6 +67,49 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                                       P_ORG_ID      IN NUMBER,
                                       P_INVOICE_NUM IN VARCHAR2,
                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL);
+
+   /*===============================================================
+     Program Name:   APPLY_PREPAY_BY_LINES
+     Author      :   echizen_hua
+     Created     :   2026-11-27
+     Purpose     :   按预付款可用 ITEM 行逐行核销标准发票并校验实际落库总额
+     Parameters  :
+                  in     P_ORG_ID               -- 业务实体 ID (ORG_ID)
+                  in     P_INVOICE_ID           -- 标准发票 ID
+                  in     P_PREPAY_INVOICE_ID    -- 预付款发票 ID
+                  in     P_PREPAY_NUM           -- 预付款发票号
+                  in     P_VENDOR_ID            -- 供应商 ID
+                  in     P_APPLY_AMOUNT         -- 本次目标核销金额
+                  in     P_PREPAY_GL_DATE       -- 核销 GL 日期
+                  in     P_PREPAY_PERIOD_NAME   -- 核销 AP 会计期间（需与 GL 日期匹配）
+                  in     P_USER_ID              -- 操作用户 ID
+                  in     P_LAST_UPDATE_LOGIN    -- 登录会话 ID
+                  in     P_CALLING_SEQUENCE     -- 调用链标识
+                  out    X_APPLIED_AMOUNT       -- 实际落库核销金额增量
+                  out    X_ERROR_MESSAGE        -- 失败原因说明
+     Return      :   BOOLEAN（TRUE=全额核销成功且落库总额校验通过；FALSE=核销失败或金额不足，需调用方回滚）
+     Description :   替代存在 Oracle Bug 14112307 提前退出缺陷的 AP_PREPAY_PKG.APPLY_PREPAY_FR_PREPAY，
+                     按预付款发票可用 ITEM 行顺序循环调用 AP_PREPAY_PKG.APPLY_PREPAY_LINE，
+                     并在核销前后比对 AP_INVOICE_LINES_ALL 实核增量，确保不出现部分核销误报成功。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-11-27   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION APPLY_PREPAY_BY_LINES(P_ORG_ID             IN NUMBER,
+                                  P_INVOICE_ID         IN NUMBER,
+                                  P_PREPAY_INVOICE_ID  IN NUMBER,
+                                  P_PREPAY_NUM         IN VARCHAR2,
+                                  P_VENDOR_ID          IN NUMBER,
+                                  P_APPLY_AMOUNT       IN NUMBER,
+                                  P_PREPAY_GL_DATE     IN DATE,
+                                  P_PREPAY_PERIOD_NAME IN VARCHAR2,
+                                  P_USER_ID            IN NUMBER DEFAULT -1,
+                                  P_LAST_UPDATE_LOGIN  IN NUMBER DEFAULT -1,
+                                  P_CALLING_SEQUENCE   IN VARCHAR2 DEFAULT NULL,
+                                  X_APPLIED_AMOUNT     OUT NOCOPY NUMBER,
+                                  X_ERROR_MESSAGE      OUT NOCOPY VARCHAR2)
+      RETURN BOOLEAN;
 
 END CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG;
 /
@@ -113,9 +161,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                                       X_LOCK_COUNT    OUT NOCOPY NUMBER,
                                       P_COMPANY_CODE  IN NUMBER,
                                       P_APPLY_NUM     IN VARCHAR2,
-                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N') IS
+                                      P_ONLY_NEW      IN VARCHAR2 DEFAULT 'N',
+                                      P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
       L_API_NAME        CONSTANT VARCHAR2(30) := 'FREEZE_PREPAY_APPLY_DATA';
-      L_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+      -- V1.1 2026-07-16 echizen_hua: 允许调用方传入锁请求号，避免跨包首次加载时 CONC_REQUEST_ID 漂移
+      L_LOCK_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PREPAY_APPLY_LOCK_REQUEST_ID);
       L_ROWID_TBL       DBMS_SQL.VARCHAR2_TABLE;
       L_LOCK_ARRAY_SIZE NUMBER := 200;
       L_LOCK_LOOP_BOOL  BOOLEAN;
@@ -212,8 +262,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
    END FREEZE_PREPAY_APPLY_DATA;
 
    PROCEDURE RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID IN NUMBER,
-                                       P_RELEASE_MSG  IN VARCHAR2) IS
-      L_LOCK_REQUEST_ID NUMBER := GET_PREPAY_APPLY_LOCK_REQUEST_ID;
+                                       P_RELEASE_MSG  IN VARCHAR2,
+                                       P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+      -- V1.1 2026-07-16 echizen_hua: 与 FREEZE/PROCESS_ONE 共用同一锁请求号
+      L_LOCK_REQUEST_ID NUMBER := NVL(P_LOCK_REQUEST_ID, GET_PREPAY_APPLY_LOCK_REQUEST_ID);
       PRAGMA AUTONOMOUS_TRANSACTION;
    -- RELEASE_PREPAY_APPLY_LOCK 主处理开始，先设置默认返回值并进入当前业务节点。
    BEGIN
@@ -369,6 +421,25 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                     AND AI2.INVOICE_ID = P_INVOICE_ID
                   GROUP BY AID2.INVOICE_ID
                  HAVING ABS(SUM(AID.AMOUNT)) <> MAX(AI2.INVOICE_AMOUNT)) T;
+
+         -- 2026-08-19 抵充货款额度扣减：已做抵充货款虚拟支付的预付发票，
+         --   其额度已被抵充占用，对外可核销余额按 0 返回，避免额度被重复使用。
+         DECLARE
+            L_DEDPAY_VP_AMT NUMBER := 0;
+         BEGIN
+            SELECT NVL(SUM(AIP.AMOUNT), 0)
+              INTO L_DEDPAY_VP_AMT
+              FROM AP.AP_INVOICE_PAYMENTS_ALL AIP,
+                   AP.AP_CHECKS_ALL           AC
+             WHERE AIP.INVOICE_ID = P_INVOICE_ID
+               AND AC.CHECK_ID = AIP.CHECK_ID
+               AND AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+               AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED';
+
+            IF L_DEDPAY_VP_AMT > 0 THEN
+               P_REMAIN := GREATEST(NVL(P_REMAIN, 0) - L_DEDPAY_VP_AMT, 0);
+            END IF;
+         END;
       -- P_TYPE=STA 时计算标准发票可核销余额：分配金额减已付款金额。
       ELSIF P_TYPE = 'STA' THEN
          SELECT NVL(SUM(NVL(T.AMOUNT, 0)), 0)
@@ -397,6 +468,279 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
          ERRBUF   := '获取预付发票余额异常.' || SQLERRM;
    END GET_PREPAY_REMAIN;
 
+   /*===============================================================
+     Program Name:   APPLY_PREPAY_BY_LINES
+     Author      :   echizen_hua
+     Created     :   2026-11-27
+     Purpose     :   按预付款可用 ITEM 行逐行核销标准发票并校验实际落库总额
+     Parameters  :
+                  in     P_ORG_ID               -- 业务实体 ID (ORG_ID)
+                  in     P_INVOICE_ID           -- 标准发票 ID
+                  in     P_PREPAY_INVOICE_ID    -- 预付款发票 ID
+                  in     P_PREPAY_NUM           -- 预付款发票号
+                  in     P_VENDOR_ID            -- 供应商 ID
+                  in     P_APPLY_AMOUNT         -- 本次目标核销金额
+                  in     P_PREPAY_GL_DATE       -- 核销 GL 日期
+                  in     P_PREPAY_PERIOD_NAME   -- 核销 AP 会计期间（需与 GL 日期匹配）
+                  in     P_USER_ID              -- 操作用户 ID
+                  in     P_LAST_UPDATE_LOGIN    -- 登录会话 ID
+                  in     P_CALLING_SEQUENCE     -- 调用链标识
+                  out    X_APPLIED_AMOUNT       -- 实际落库核销金额增量
+                  out    X_ERROR_MESSAGE        -- 失败原因说明
+     Return      :   BOOLEAN（TRUE=全额核销成功且落库总额校验通过；FALSE=核销失败或金额不足，需调用方回滚）
+     Description :   替代存在 Oracle Bug 14112307 提前退出缺陷的 AP_PREPAY_PKG.APPLY_PREPAY_FR_PREPAY，
+                     按预付款发票可用 ITEM 行顺序循环调用 AP_PREPAY_PKG.APPLY_PREPAY_LINE，
+                     并在核销前后比对 AP_INVOICE_LINES_ALL 实核增量，确保不出现部分核销误报成功。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-11-27   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION APPLY_PREPAY_BY_LINES(P_ORG_ID             IN NUMBER,
+                                  P_INVOICE_ID         IN NUMBER,
+                                  P_PREPAY_INVOICE_ID  IN NUMBER,
+                                  P_PREPAY_NUM         IN VARCHAR2,
+                                  P_VENDOR_ID          IN NUMBER,
+                                  P_APPLY_AMOUNT       IN NUMBER,
+                                  P_PREPAY_GL_DATE     IN DATE,
+                                  P_PREPAY_PERIOD_NAME IN VARCHAR2,
+                                  P_USER_ID            IN NUMBER DEFAULT -1,
+                                  P_LAST_UPDATE_LOGIN  IN NUMBER DEFAULT -1,
+                                  P_CALLING_SEQUENCE   IN VARCHAR2 DEFAULT NULL,
+                                  X_APPLIED_AMOUNT     OUT NOCOPY NUMBER,
+                                  X_ERROR_MESSAGE      OUT NOCOPY VARCHAR2)
+      RETURN BOOLEAN IS
+      L_API_NAME                 CONSTANT VARCHAR2(30) := 'APPLY_PREPAY_BY_LINES';
+      L_PAYMENT_STATUS_FLAG      AP_INVOICES_ALL.PAYMENT_STATUS_FLAG%TYPE;
+      L_EARLIEST_SETTLEMENT_DATE AP_INVOICES_ALL.EARLIEST_SETTLEMENT_DATE%TYPE;
+      L_APPLIED_BEFORE           NUMBER := 0;
+      L_APPLIED_AFTER            NUMBER := 0;
+      L_REMAIN_TO_APPLY          NUMBER := 0;
+      L_LOOP_APPLIED_AMT         NUMBER := 0;
+      L_LINE_APPLY_AMT           NUMBER := 0;
+      L_APPLIED_LINE_CNT         NUMBER := 0;
+      L_PREPAY_DIST_INFO         AP_PREPAY_PKG.PREPAY_DIST_TAB_TYPE;
+      L_LINE_RESULT              BOOLEAN;
+      L_LINE_ERR_MSG             VARCHAR2(4000);
+      L_CALLING_SEQ              VARCHAR2(2000);
+
+      -- 按行号顺序枚举预付款发票所有未废弃且尚有剩余可核销额度的 ITEM 行。
+      CURSOR CUR_PREPAY_LINES IS
+         SELECT AIL.LINE_NUMBER,
+                AP_PREPAY_UTILS_PKG.GET_LINE_PREPAY_AMT_REMAINING(AIL.INVOICE_ID,
+                                                                  AIL.LINE_NUMBER) AS LINE_REMAINING
+           FROM AP_INVOICE_LINES_ALL AIL
+          WHERE AIL.INVOICE_ID = P_PREPAY_INVOICE_ID
+            AND AIL.LINE_TYPE_LOOKUP_CODE = 'ITEM'
+            AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y'
+            AND AP_PREPAY_UTILS_PKG.GET_LINE_PREPAY_AMT_REMAINING(AIL.INVOICE_ID,
+                                                                  AIL.LINE_NUMBER) > 0
+          ORDER BY AIL.LINE_NUMBER;
+   BEGIN
+      -- 1.1 初始化出参并校验核心入参合法性，同时记录入口日志便于追溯。
+      X_APPLIED_AMOUNT := 0;
+      X_ERROR_MESSAGE  := NULL;
+      L_CALLING_SEQ    := 'APPLY_PREPAY_BY_LINES<-' || NVL(P_CALLING_SEQUENCE, G_PKG_NAME);
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始按预付款可用行逐行核销，INVOICE_ID=' ||
+                                                    NVL(TO_CHAR(P_INVOICE_ID), 'NULL') ||
+                                                    '，PREPAY_INVOICE_ID=' ||
+                                                    NVL(TO_CHAR(P_PREPAY_INVOICE_ID), 'NULL') ||
+                                                    '，PREPAY_NUM=' || NVL(P_PREPAY_NUM, 'NULL') ||
+                                                    '，APPLY_AMOUNT=' ||
+                                                    NVL(TO_CHAR(P_APPLY_AMOUNT), 'NULL') ||
+                                                    '，GL_DATE=' ||
+                                                    NVL(TO_CHAR(P_PREPAY_GL_DATE, 'YYYY-MM-DD'), 'NULL') ||
+                                                    '，PERIOD_NAME=' || NVL(P_PREPAY_PERIOD_NAME, 'NULL'),
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+
+      IF P_ORG_ID IS NULL OR P_INVOICE_ID IS NULL OR P_PREPAY_INVOICE_ID IS NULL OR
+         P_VENDOR_ID IS NULL OR P_PREPAY_GL_DATE IS NULL OR
+         P_PREPAY_PERIOD_NAME IS NULL OR NVL(P_APPLY_AMOUNT, 0) <= 0 THEN
+         X_ERROR_MESSAGE := '核销入参不完整或目标金额无效，PREPAY_NUM=' || NVL(P_PREPAY_NUM, 'NULL') ||
+                            '，APPLY_AMOUNT=' || NVL(TO_CHAR(P_APPLY_AMOUNT), 'NULL');
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_ERROR_MESSAGE,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN FALSE;
+      END IF;
+
+      -- 1.2 继承 AP_PREPAY_PKG.APPLY_PREPAY_FR_PREPAY 头级可核销门禁：必须已全额付款且已到最早结算日。
+      BEGIN
+         SELECT AIA.PAYMENT_STATUS_FLAG,
+                AIA.EARLIEST_SETTLEMENT_DATE
+           INTO L_PAYMENT_STATUS_FLAG,
+                L_EARLIEST_SETTLEMENT_DATE
+           FROM AP_INVOICES_ALL AIA
+          WHERE AIA.INVOICE_ID = P_PREPAY_INVOICE_ID
+            AND AIA.ORG_ID = P_ORG_ID
+            AND AIA.VENDOR_ID = P_VENDOR_ID
+            AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT';
+      EXCEPTION
+         WHEN OTHERS THEN
+            X_ERROR_MESSAGE := SUBSTRB('预付款头可核销门禁查询失败，PREPAY_INVOICE_ID=' ||
+                                       P_PREPAY_INVOICE_ID || '，错误=' || SQLERRM,
+                                       1,
+                                       1000);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_ERROR_MESSAGE,
+                                                 P_MODULE => L_API_NAME,
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN FALSE;
+      END;
+
+      IF NVL(L_PAYMENT_STATUS_FLAG, 'N') <> 'Y' OR
+         NVL(L_EARLIEST_SETTLEMENT_DATE, SYSDATE + 1) > SYSDATE THEN
+         X_ERROR_MESSAGE := SUBSTRB('预付款未达到可核销条件，PREPAY_NUM=' || NVL(P_PREPAY_NUM, 'NULL') ||
+                                    '，PAYMENT_STATUS_FLAG=' || NVL(L_PAYMENT_STATUS_FLAG, 'NULL') ||
+                                    '，EARLIEST_SETTLEMENT_DATE=' ||
+                                    NVL(TO_CHAR(L_EARLIEST_SETTLEMENT_DATE, 'YYYY-MM-DD'), 'NULL'),
+                                    1,
+                                    1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_ERROR_MESSAGE,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN FALSE;
+      END IF;
+
+      -- 1.3 记录核销前标准发票上已核该预付款的累计金额，用于核销后计算真实落库增量。
+      SELECT NVL(ABS(SUM(AIL.AMOUNT)), 0)
+        INTO L_APPLIED_BEFORE
+        FROM AP_INVOICE_LINES_ALL AIL
+       WHERE AIL.INVOICE_ID = P_INVOICE_ID
+         AND AIL.PREPAY_INVOICE_ID = P_PREPAY_INVOICE_ID
+         AND AIL.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+         AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y';
+
+      -- 1.4 顺序遍历预付款可用 ITEM 行并调用单行标准 API AP_PREPAY_PKG.APPLY_PREPAY_LINE，
+      --     严格按剩余未核金额 L_REMAIN_TO_APPLY > 0 控制循环，彻底避开 Bug 14112307 错误退出条件。
+      L_REMAIN_TO_APPLY := P_APPLY_AMOUNT;
+
+      FOR R_LINE IN CUR_PREPAY_LINES LOOP
+         EXIT WHEN L_REMAIN_TO_APPLY <= 0;
+
+         L_LINE_APPLY_AMT := LEAST(R_LINE.LINE_REMAINING, L_REMAIN_TO_APPLY);
+         L_PREPAY_DIST_INFO.DELETE;
+         L_LINE_ERR_MSG   := NULL;
+
+         L_LINE_RESULT := AP_PREPAY_PKG.APPLY_PREPAY_LINE(P_PREPAY_INVOICE_ID   => P_PREPAY_INVOICE_ID,
+                                                          P_PREPAY_LINE_NUM     => R_LINE.LINE_NUMBER,
+                                                          P_PREPAY_DIST_INFO    => L_PREPAY_DIST_INFO,
+                                                          P_PRORATE_FLAG        => 'Y',
+                                                          P_INVOICE_ID          => P_INVOICE_ID,
+                                                          P_INVOICE_LINE_NUMBER => NULL,
+                                                          P_APPLY_AMOUNT        => L_LINE_APPLY_AMT,
+                                                          P_GL_DATE             => P_PREPAY_GL_DATE,
+                                                          P_PERIOD_NAME         => P_PREPAY_PERIOD_NAME,
+                                                          P_PREPAY_INCLUDED     => 'N',
+                                                          P_USER_ID             => NVL(P_USER_ID, -1),
+                                                          P_LAST_UPDATE_LOGIN   => NVL(P_LAST_UPDATE_LOGIN, -1),
+                                                          P_CALLING_SEQUENCE    => L_CALLING_SEQ,
+                                                          P_CALLING_MODE        => 'PREPAYMENT APPLICATION',
+                                                          P_ERROR_MESSAGE       => L_LINE_ERR_MSG);
+
+         IF NOT NVL(L_LINE_RESULT, FALSE) THEN
+            X_ERROR_MESSAGE := SUBSTRB('核销预付款第' || R_LINE.LINE_NUMBER || '行失败：' ||
+                                       NVL(L_LINE_ERR_MSG, 'AP_PREPAY_PKG.APPLY_PREPAY_LINE返回FALSE'),
+                                       1,
+                                       1000);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_ERROR_MESSAGE,
+                                                 P_MODULE => L_API_NAME,
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
+            RETURN FALSE;
+         END IF;
+
+         L_REMAIN_TO_APPLY  := L_REMAIN_TO_APPLY - L_LINE_APPLY_AMT;
+         L_LOOP_APPLIED_AMT := L_LOOP_APPLIED_AMT + L_LINE_APPLY_AMT;
+         L_APPLIED_LINE_CNT := L_APPLIED_LINE_CNT + 1;
+
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '单行预付核销完成，PREPAY_NUM=' || P_PREPAY_NUM ||
+                                                       '，PREPAY_LINE_NUM=' || R_LINE.LINE_NUMBER ||
+                                                       '，LINE_REMAINING=' || R_LINE.LINE_REMAINING ||
+                                                       '，APPLIED_AMT=' || L_LINE_APPLY_AMT ||
+                                                       '，REMAIN_TO_APPLY=' || L_REMAIN_TO_APPLY,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+      END LOOP;
+
+      -- 1.5 双重总额强校验：必须覆盖全部目标金额且实际 AP 落库 PREPAY 增量与之相等，防止部分核销误报成功。
+      IF L_APPLIED_LINE_CNT = 0 OR ABS(L_REMAIN_TO_APPLY) >= 0.01 THEN
+         X_ERROR_MESSAGE := SUBSTRB('预付款可用行总额不足以完成本次核销，目标金额=' ||
+                                    TO_CHAR(P_APPLY_AMOUNT) || '，循环已核金额=' ||
+                                    TO_CHAR(L_LOOP_APPLIED_AMT) || '，剩余未核金额=' ||
+                                    TO_CHAR(L_REMAIN_TO_APPLY) || '，处理行数=' ||
+                                    TO_CHAR(L_APPLIED_LINE_CNT),
+                                    1,
+                                    1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_ERROR_MESSAGE,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN FALSE;
+      END IF;
+
+      SELECT NVL(ABS(SUM(AIL.AMOUNT)), 0)
+        INTO L_APPLIED_AFTER
+        FROM AP_INVOICE_LINES_ALL AIL
+       WHERE AIL.INVOICE_ID = P_INVOICE_ID
+         AND AIL.PREPAY_INVOICE_ID = P_PREPAY_INVOICE_ID
+         AND AIL.LINE_TYPE_LOOKUP_CODE = 'PREPAY'
+         AND NVL(AIL.DISCARDED_FLAG, 'N') <> 'Y';
+
+      X_APPLIED_AMOUNT := L_APPLIED_AFTER - L_APPLIED_BEFORE;
+
+      IF ABS(X_APPLIED_AMOUNT - P_APPLY_AMOUNT) >= 0.01 THEN
+         X_ERROR_MESSAGE := SUBSTRB('实际落库核销金额与目标金额不一致，目标金额=' ||
+                                    TO_CHAR(P_APPLY_AMOUNT) || '，AP实核增量=' ||
+                                    TO_CHAR(X_APPLIED_AMOUNT) || '，核销前=' ||
+                                    TO_CHAR(L_APPLIED_BEFORE) || '，核销后=' ||
+                                    TO_CHAR(L_APPLIED_AFTER),
+                                    1,
+                                    1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_ERROR_MESSAGE,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN FALSE;
+      END IF;
+
+      -- 1.6 全部行核销及落库总额校验通过，记录汇总日志并返回 TRUE。
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '逐行预付款核销及总额校验通过，INVOICE_ID=' ||
+                                                    P_INVOICE_ID || '，PREPAY_NUM=' || P_PREPAY_NUM ||
+                                                    '，处理行数=' || L_APPLIED_LINE_CNT ||
+                                                    '，AP实核增量=' || X_APPLIED_AMOUNT,
+                                           P_MODULE => L_API_NAME,
+                                           P_PACKAGE_NAME => G_PKG_NAME);
+      RETURN TRUE;
+   EXCEPTION
+      WHEN OTHERS THEN
+         X_ERROR_MESSAGE := SUBSTRB('逐行核销预付款异常：' || SQLCODE || ' ' || SQLERRM, 1, 1000);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => X_ERROR_MESSAGE || '，Backtrace=' ||
+                                                       DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                              P_MODULE => L_API_NAME,
+                                              P_PACKAGE_NAME => G_PKG_NAME);
+         RETURN FALSE;
+   END APPLY_PREPAY_BY_LINES;
+
+   /*===============================================================
+     Program Name:   PROCESS_ONE_PREPAY_APPLY
+     Author      :   echizen_hua
+     Created     :   2026-05-07
+     Purpose     :   处理单张标准发票下的 HEC 预付款核销关系并重验发票
+     Parameters  :
+                  out    RETCODE             -- 返回状态码（0成功，2存在失败）
+                  out    ERRBUF              -- 返回说明信息
+                  in     P_ORG_ID            -- 业务实体 ID (ORG_ID)
+                  in     P_INVOICE_NUM       -- 标准发票号 (APPLY_NUM)
+                  in     P_LOCK_REQUEST_ID   -- 锁定请求号（空则按可处理状态直接筛选）
+     Return      :   无
+     Description :   逐笔校验供应商、预付状态/抵充互斥、打开 AP 期间、标准发票余额及预付可用余额，
+                     通过 APPLY_PREPAY_BY_LINES 逐行核销后调用 AP_APPROVAL_PKG.APPROVE 验证发票。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-05-07   echizen_hua       Creation
+     V1.1      2026-07-16   echizen_hua       支持外部传入 P_LOCK_REQUEST_ID 并阻断 0 行锁定误成功
+     V1.2      2026-11-27   echizen_hua       改用 APPLY_PREPAY_BY_LINES 避开 Bug 14112307，核销期间改取 APPLY_DATE 对应打开 AP 期间
+   ===============================================================*/
    PROCEDURE PROCESS_ONE_PREPAY_APPLY(RETCODE       OUT VARCHAR2,
                                       ERRBUF        OUT VARCHAR2,
                                       P_ORG_ID      IN NUMBER,
@@ -417,6 +761,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
       V_REMAIN                NUMBER;
       V_RETURN_RESULT         BOOLEAN;
       V_PREPAY_PERIOD_NAME    VARCHAR2(30);
+      V_APPLIED_AMOUNT        NUMBER := 0;
+      V_API_ERROR_MSG         VARCHAR2(1000);
       V_EMPLOYEE_NO           VARCHAR2(30);
       V_VENDOR_ID             NUMBER;
       V_VENDOR_SITE_ID        NUMBER;
@@ -426,6 +772,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
       L_APPROVAL_STATUS       VARCHAR2(50);
       L_FUNDS_RETURN_CODE     VARCHAR2(50);
       L_APPLY_ERROR_CNT       NUMBER := 0;
+      L_HIT_CNT               NUMBER := 0;
       ERROR1_EXP EXCEPTION;
 
       -- 主游标读取当前标准发票号下的核销关系；带锁调用时只处理本请求 REQUEST_ID 锁定的数据。
@@ -477,6 +824,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
 
       FOR R_INVOICE IN INVOICE_SELECT LOOP
          -- PROCESS_ONE_PREPAY_APPLY 进入主处理逻辑，初始化返回值后按业务步骤执行。
+         L_HIT_CNT := L_HIT_CNT + 1;
          BEGIN
             L_VENDOR_ID      := R_INVOICE.VENDOR_ID;
             L_VENDOR_SITE_ID := R_INVOICE.VENDOR_SITE_ID;
@@ -583,15 +931,53 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                   RAISE ERROR1_EXP;
             END;
 
-            -- PROCESS_ONE_PREPAY_APPLY 主处理开始，先设置默认返回值并进入当前业务节点。
+            -- 2.1 2026-08-19 抵充货款互斥闸门：已做抵充货款虚拟支付的预付发票禁止再核销。
+            --     虚拟支付会使 INVOICE_AMOUNT = AMOUNT_PAID 成立，从而"解锁"上面的核销前置校验，
+            --     若不拦截会造成同一笔预付额度既抵充货款又核销应付发票（重复使用）。
+            --     判据用虚拟支付打标而非付款/核销状态，正常真实付款的预付发票不受影响。
+            DECLARE
+               L_DEDPAY_VP_CNT NUMBER := 0;
+            BEGIN
+               SELECT COUNT(1)
+                 INTO L_DEDPAY_VP_CNT
+                 FROM AP_INVOICE_PAYMENTS_ALL AIP,
+                      AP_CHECKS_ALL           AC
+                WHERE AIP.INVOICE_ID = V_PREPAY_INVOICE_ID
+                  AND AC.CHECK_ID = AIP.CHECK_ID
+                  AND AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+                  AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED';
+
+               IF L_DEDPAY_VP_CNT > 0 THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '1005';
+                  V_ERROR_MSG  := '该预付款发票已做抵充货款虚拟支付(' || L_DEDPAY_VP_CNT ||
+                                  '笔),额度已被抵充占用,不允许再核销,预付发票号=' ||
+                                  V_PREPAY_INVOICE_NUM;
+                  RAISE ERROR1_EXP;
+               END IF;
+            EXCEPTION
+               WHEN ERROR1_EXP THEN
+                  RAISE;
+               -- 查询异常按 fail-closed 处理，宁可拒绝核销也不放过重复使用风险。
+               WHEN OTHERS THEN
+                  V_RETCODE    := G_STATUS_ERROR;
+                  V_ERROR_CODE := '1005';
+                  V_ERROR_MSG  := '抵充货款互斥校验失败:' || SQLERRM ||
+                                  ',预付发票号=' || V_PREPAY_INVOICE_NUM;
+                  RAISE ERROR1_EXP;
+            END;
+
+            -- 2.2 校验 APPLY_DATE 所在 AP 期间已打开（排除调整期），并直接作为核销期间传给 AP API。
+            -- V1.2 2026-11-27 echizen_hua: 不再覆盖为预付款发票原历史期间，避免跨月核销出现期间错配。
             BEGIN
                SELECT GPS.PERIOD_NAME
-                 INTO V_ERROR_MSG
+                 INTO V_PREPAY_PERIOD_NAME
                  FROM GL_PERIOD_STATUSES GPS,
                       FND_APPLICATION FA
                 WHERE GPS.SET_OF_BOOKS_ID = V_SET_OF_BOOKS_ID
                   AND GPS.APPLICATION_ID = FA.APPLICATION_ID
                   AND GPS.CLOSING_STATUS = 'O'
+                  AND NVL(GPS.ADJUSTMENT_PERIOD_FLAG, 'N') = 'N'
                   AND FA.APPLICATION_SHORT_NAME = 'SQLAP'
                   AND TRUNC(R_INVOICE.APPLY_DATE) BETWEEN GPS.START_DATE AND GPS.END_DATE;
             -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
@@ -646,23 +1032,13 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                RAISE ERROR1_EXP;
             END IF;
 
-            -- PROCESS_ONE_PREPAY_APPLY 主处理开始，先设置默认返回值并进入当前业务节点。
-            BEGIN
-               SELECT DISTINCT AIL.PERIOD_NAME
-                 INTO V_PREPAY_PERIOD_NAME
-                 FROM AP_INVOICE_LINES_ALL AIL,
-                      AP_INVOICES_ALL AI
-                WHERE AIL.INVOICE_ID = AI.INVOICE_ID
-                  AND AI.INVOICE_NUM = V_PREPAY_INVOICE_NUM
-                  AND ROWNUM = 1;
-            -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
-            EXCEPTION
-               WHEN OTHERS THEN
-                  V_RETCODE    := G_STATUS_ERROR;
-                  V_ERROR_CODE := '1067';
-                  V_ERROR_MSG  := R_INVOICE.APPLY_NUM || '发票获取预付款发票期间出错.';
-                  RAISE ERROR1_EXP;
-            END;
+            -- 3.2 V1.2 直接沿用步骤 2.2 取得的 APPLY_DATE 对应打开 AP 期间，仅记录日志不再读取预付历史期间覆盖。
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '核销期间取 APPLY_DATE 对应打开 AP 期间，APPLY_NUM=' ||
+                                                          R_INVOICE.APPLY_NUM ||
+                                                          '，APPLY_DATE=' || TO_CHAR(R_INVOICE.APPLY_DATE, 'YYYY-MM-DD') ||
+                                                          '，PERIOD_NAME=' || V_PREPAY_PERIOD_NAME,
+                                                 P_MODULE => 'PROCESS_ONE_PREPAY_APPLY',
+                                                 P_PACKAGE_NAME => G_PKG_NAME);
 
             -- 4. 预付款发票余额必须覆盖本次核销金额，避免部分核销后形成负余额或标准 API 回滚。
             GET_PREPAY_REMAIN(RETCODE      => V_ERR,
@@ -691,24 +1067,38 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '数据合法性验证成功，开始核销！', P_PACKAGE_NAME => G_PKG_NAME);
             V_REMAIN := R_INVOICE.AMOUNT;
 
-            -- 5. 通过 AP 标准 API 建立标准发票与预付款发票核销关系，成功后回写核销中间表完成状态。
-            V_RETURN_RESULT := AP_PREPAY_PKG.APPLY_PREPAY_FR_PREPAY(P_INVOICE_ID           => V_INVOICE_ID,
-                                                                    P_PREPAY_NUM           => V_PREPAY_INVOICE_NUM,
-                                                                    P_VENDOR_ID            => L_VENDOR_ID,
-                                                                    P_PREPAY_APPLY_AMOUNT  => V_REMAIN,
-                                                                    P_PREPAY_GL_DATE       => R_INVOICE.APPLY_DATE,
-                                                                    P_PREPAY_PERIOD_NAME   => V_PREPAY_PERIOD_NAME,
-                                                                    P_USER_ID              => -1,
-                                                                    P_LAST_UPDATE_LOGIN    => -1,
-                                                                    P_CALLING_SEQUENCE     => '',
-                                                                    P_ERROR_MESSAGE        => V_ERROR_MSG);
+            -- 5. V1.2 通过 APPLY_PREPAY_BY_LINES 按可用预付行逐行核销并强校验实核总额，
+            --    彻底避开 AP_PREPAY_PKG.APPLY_PREPAY_FR_PREPAY 的 Bug 14112307 提前退出缺陷。
+            V_APPLIED_AMOUNT := 0;
+            V_API_ERROR_MSG  := NULL;
+            V_RETURN_RESULT := APPLY_PREPAY_BY_LINES(P_ORG_ID             => R_INVOICE.ORG_ID,
+                                                     P_INVOICE_ID         => V_INVOICE_ID,
+                                                     P_PREPAY_INVOICE_ID  => V_PREPAY_INVOICE_ID,
+                                                     P_PREPAY_NUM         => V_PREPAY_INVOICE_NUM,
+                                                     P_VENDOR_ID          => L_VENDOR_ID,
+                                                     P_APPLY_AMOUNT       => V_REMAIN,
+                                                     P_PREPAY_GL_DATE     => R_INVOICE.APPLY_DATE,
+                                                     P_PREPAY_PERIOD_NAME => V_PREPAY_PERIOD_NAME,
+                                                     P_USER_ID            => -1,
+                                                     P_LAST_UPDATE_LOGIN  => -1,
+                                                     P_CALLING_SEQUENCE   => 'PROCESS_ONE_PREPAY_APPLY',
+                                                     X_APPLIED_AMOUNT     => V_APPLIED_AMOUNT,
+                                                     X_ERROR_MESSAGE      => V_API_ERROR_MSG);
 
             IF NOT V_RETURN_RESULT THEN
                V_RETCODE    := G_STATUS_ERROR;
                V_ERROR_CODE := '1012';
-               ERRBUF       := V_ERROR_MSG;
-               V_ERROR_MSG  := '标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
-                               V_PREPAY_INVOICE_NUM || '核销失败';
+               ERRBUF       := V_API_ERROR_MSG;
+               V_ERROR_MSG  := SUBSTRB('标准发票' || R_INVOICE.APPLY_NUM || '与预付款发票' ||
+                                       V_PREPAY_INVOICE_NUM || '核销失败' ||
+                                       CASE
+                                          WHEN V_API_ERROR_MSG IS NOT NULL THEN
+                                           '：' || V_API_ERROR_MSG
+                                          ELSE
+                                           ''
+                                       END,
+                                       1,
+                                       1000);
                RAISE ERROR1_EXP;
             ELSE
                -- 6. 核销关系创建成功后，按 APPLY_NUM 对应的标准发票再次执行 AP 发票验证。
@@ -806,8 +1196,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
          END;
       END LOOP;
 
-      -- 7. 同一 APPLY_NUM 下可能包含多条核销关系；只要任一关系失败，整张标准发票返回错误。
-      IF L_APPLY_ERROR_CNT > 0 THEN
+      -- 7. 带锁调用但未命中任何核销关系时显式返回错误，避免静默成功后仅释放锁。
+      -- V1.1 2026-07-16 echizen_hua: 应付自动核销锁号不一致时曾出现锁定后 0 行处理。
+      IF P_LOCK_REQUEST_ID IS NOT NULL AND L_HIT_CNT = 0 THEN
+         RETCODE := '2';
+         ERRBUF  := '带锁核销未命中任何核销关系，P_INVOICE_NUM=' || P_INVOICE_NUM ||
+                    '，LOCK_REQUEST_ID=' || TO_CHAR(P_LOCK_REQUEST_ID) ||
+                    '，请检查 FREEZE/PROCESS_ONE 是否共用同一锁请求号';
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => ERRBUF, P_MODULE => 'PROCESS_ONE_PREPAY_APPLY', P_PACKAGE_NAME => G_PKG_NAME);
+      -- 8. 同一 APPLY_NUM 下可能包含多条核销关系；只要任一关系失败，整张标准发票返回错误。
+      ELSIF L_APPLY_ERROR_CNT > 0 THEN
          RETCODE := '2';
       ELSE
          RETCODE := '0';
@@ -915,13 +1314,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
                                X_MSG_DATA      => L_LOCK_MSG,
                                X_LOCK_COUNT    => L_LOCK_COUNT,
                                P_COMPANY_CODE  => L_COMPANY_CODE,
-                               P_APPLY_NUM     => P_APPLY_NUM);
+                               P_APPLY_NUM     => P_APPLY_NUM,
+                               P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
 
       IF L_LOCK_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
          RETCODE := '2';
          ERRBUF  := L_LOCK_MSG;
          RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                   P_RELEASE_MSG  => '预付款核销锁定失败，释放本请求锁定');
+                                   P_RELEASE_MSG  => '预付款核销锁定失败，释放本请求锁定',
+                                   P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => ERRBUF, P_PACKAGE_NAME => G_PKG_NAME);
          RETURN;
       END IF;
@@ -1024,7 +1425,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
 
       -- 5. 正常出口释放本请求剩余锁定。已 COMPLETE/ERROR 的业务结果不被释放方法覆盖。
       RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                P_RELEASE_MSG  => 'HEC 预付款核销流程结束，释放本请求锁定');
+                                P_RELEASE_MSG  => 'HEC 预付款核销流程结束，释放本请求锁定',
+                                P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
 
       -- 6. 汇总请求结果：全部成功返回 0，部分失败返回 1，全部失败或流程级异常返回 2。
       IF L_ERROR_CNT > 0 AND L_ERROR_CNT < L_TOTAL_CNT THEN
@@ -1055,7 +1457,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_APPLY_PKG" IS
          -- 7. 异常出口也必须释放本请求锁，避免 OBJECT_VERSION_NUMBER=2 的记录长期残留。
          BEGIN
             RELEASE_PREPAY_APPLY_LOCK(P_INTERFACE_ID => NULL,
-                                      P_RELEASE_MSG  => 'HEC 预付款核销异常退出，释放本请求锁定');
+                                      P_RELEASE_MSG  => 'HEC 预付款核销异常退出，释放本请求锁定',
+                                      P_LOCK_REQUEST_ID => L_LOCK_REQUEST_ID);
          EXCEPTION
             WHEN OTHERS THEN
                CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '异常出口释放预付款核销锁失败：' || SQLCODE || SQLERRM, P_MODULE => 'PROCESS_PREPAY_APPLY', P_PACKAGE_NAME => G_PKG_NAME);
