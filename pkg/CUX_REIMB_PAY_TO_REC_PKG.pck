@@ -113,6 +113,7 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   REM 1.6.2    2026-09-23   echizen_hua       优化金额一致性闸门错误提示：细化发票付款计划暂挂/冻结(HOLD_FLAG=Y)原因与金额明细，消除模糊的超额报错
   REM 1.6.3    2026-09-24   echizen_hua       修复 CPS 计划抵充金额游标重复累加已被解冻更新行替代的历史初始冻结行 Bug，排除接口 ERROR 行
   REM 1.6.4    2026-11-04   echizen_hua       收款日期与发票/记账日期对齐：应付/预付两条路径 P_RECEIPT_DATE 统一改取 GL_DATE（虚拟支付日期仍取 CPS.DUE_DATE）
+  REM 1.6.5    2026-12-01   echizen_hua       修复 PAY_DEDPAY_VIRTUAL_PAYMENT 仅按非冻结计划行余额更新发票头 PAYMENT_STATUS_FLAG 导致含冻结行时误置 Y 的 Bug；同步修正无可用行判断与日志剩余未付口径
   REM
   REM **************************************************************************/
   G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_REIMB_PAY_TO_REC_PKG';
@@ -439,24 +440,32 @@ END CUX_REIMB_PAY_TO_REC_PKG;
   END UPDATE_DEDPAY_STATUS;
 
   /*============================================================================
-  Procedure :  PAY_DEDPAY_VIRTUAL_PAYMENT
-  Purpose   :  抵充货款 AP 发票虚拟支付（V1.2 新增，2026-08-12）。
-               不产生真实资金流：直插 AP_CHECKS_ALL + AP_INVOICE_PAYMENTS_ALL，
-               用账套级「公司编码虚拟银行-应收应付对冲」账户付清 AP 发票并关闭。
-  Parameters:
+  Program Name:  PAY_DEDPAY_VIRTUAL_PAYMENT
+  Author      :  echizen_hua
+  Created     :  2026-08-12
+  Purpose     :  抵充货款 AP 发票虚拟支付（直插 AP_CHECKS_ALL 与 AP_INVOICE_PAYMENTS_ALL）
+  Parameters  :
        in   P_COMPANY_CODE         -- 公司编码（账套代码，用于银行账户名匹配与日志）
        in   P_INVOICE_NUM          -- 发票号（CUX_REIMB_INVOICE_H.INVOICE_NUM）
        in   P_ORG_ID               -- EBS OU（账套→OU 映射后的 ORGANIZATION_ID）
        in   P_CURRENCY_CODE        -- 收款币种，必须与 AP 发票币种一致
        in   P_DUE_DATE             -- 计划付款行日期（多计划行时调用方已取最早到期日）
        in   P_INVOICE_INTERFACE_ID -- 接口头 ID，写 AP_CHECKS_ALL.ATTRIBUTE3 追溯
-       in   P_SCHEDULE_DOC_NUM     -- V1.4 计划付款行单号（CPS.EXPENSE_DOC_NUM）。
-                                   -- 应付路径该值等于发票号，默认 NULL 即沿用 P_INVOICE_NUM，
-                                   -- 行为与 V1.3.3 完全一致；预付路径 CPS 存的是
-                                   -- CHECK_REQUEST_NUMBER 而非 AP 发票号（EMS_CHECK_NUM），
-                                   -- 必须由调用方显式传入以正确回链付款计划行。
-       out  X_STATUS               -- SUCCESS/ERROR
+       in   P_PAY_AMOUNT           -- 本次抵充虚拟支付金额
+       out  X_STATUS               -- 处理状态（SUCCESS/PENDING/ERROR）
        out  X_MSG                  -- 处理信息
+       in   P_SCHEDULE_DOC_NUM     -- V1.4 计划付款行单号（CPS.EXPENSE_DOC_NUM，默认 NULL 回落到 P_INVOICE_NUM）
+  Return      :  无
+  Description :  不产生真实资金流，使用账套级「公司编码虚拟银行-应收应付对冲」账户按计划行顺序
+                 核销 AP 发票未付余额，更新计划行与发票头付款状态并创建会计事件。
+  Update History
+  Version    Date         Name             Description
+  --------  ----------   ---------------   --------------------
+  V1.2      2026-08-12   echizen_hua       Creation：抵充货款 AP 发票虚拟支付
+  V1.3      2026-08-12   echizen_hua       支持部分抵充与计划行按 DEDPAY 优先分摊
+  V1.3.3    2026-08-13   echizen_hua       锁定计划行增加 AMOUNT_REMAINING > 0 与 HOLD_FLAG = 'N' 过滤
+  V1.4      2026-08-18   echizen_hua       新增可选参数 P_SCHEDULE_DOC_NUM 兼容预付路径
+  V1.6.5    2026-12-01   echizen_hua       更新头表 PAYMENT_STATUS_FLAG 改为全量重查 AP_PAYMENT_SCHEDULES_ALL（含冻结行/负向行），同步修正无可用行判断与剩余未付日志口径
   ==============================================================================*/
   PROCEDURE PAY_DEDPAY_VIRTUAL_PAYMENT(P_COMPANY_CODE         IN VARCHAR2,
                                        P_INVOICE_NUM          IN VARCHAR2,
@@ -515,6 +524,11 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     L_PAY_AMOUNT   NUMBER; -- 本次抵充金额（计划聚合-已抵充，调用方决定，已通过闸门）
     L_ALLOC_AMOUNT NUMBER; -- 剩余待分摊金额（按计划行序号从小到大分摊）
     L_APPLY_AMOUNT NUMBER; -- 当前计划行实际核销金额
+    -- V1.6.5 2026-12-01 整票全量付款计划行统计变量（含 HOLD_FLAG='Y' 冻结行与负向行）
+    L_INV_ALL_REMAINING  NUMBER; -- 整票全量未付余额合计
+    L_INV_HOLD_REMAINING NUMBER; -- 整票冻结计划行(HOLD_FLAG='Y')未付余额合计
+    L_INV_UNPAID_CNT     NUMBER; -- 整票非零未付余额计划行数(ROUND(AMOUNT_REMAINING,2)<>0)
+    L_NEW_INV_PAY_STATUS VARCHAR2(1); -- 更新后的发票头付款状态('Y'/'P')
   BEGIN
     -- 0. 过程内保存点：异常时回滚本次付款全部 DML，状态由调用方回写，重跑可续做。
     SAVEPOINT DEDPAY_VP_SP;
@@ -653,11 +667,39 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       RETURN;
     END IF;
 
+    -- 5.0 V1.6.5 2026-12-01 无正向非冻结待付行时，全量重查整票计划行区分“真已付清”与“仍存在冻结/其他未付余额”
     IF L_PAY_NUMS.COUNT = 0 THEN
-      X_STATUS := G_DEDPAY_PAY_OK;
-      X_MSG    := 'AP 发票已付清，无需虚拟支付，INVOICE_ID=' || L_INVOICE_ID;
+      SELECT NVL(SUM(NVL(APS.AMOUNT_REMAINING, 0)), 0),
+             NVL(SUM(CASE
+                       WHEN NVL(APS.HOLD_FLAG, 'N') = 'Y' THEN
+                        NVL(APS.AMOUNT_REMAINING, 0)
+                       ELSE
+                        0
+                     END),
+                 0),
+             COUNT(CASE
+                     WHEN ROUND(NVL(APS.AMOUNT_REMAINING, 0), 2) <> 0 THEN
+                      1
+                   END)
+        INTO L_INV_ALL_REMAINING,
+             L_INV_HOLD_REMAINING,
+             L_INV_UNPAID_CNT
+        FROM AP_PAYMENT_SCHEDULES_ALL APS
+       WHERE APS.INVOICE_ID = L_INVOICE_ID;
+
+      IF L_INV_UNPAID_CNT = 0 AND ROUND(L_INV_ALL_REMAINING, 2) = 0 THEN
+        X_STATUS := G_DEDPAY_PAY_OK;
+        X_MSG    := 'AP 发票已付清，无需虚拟支付，INVOICE_ID=' || L_INVOICE_ID;
+      ELSE
+        X_STATUS := G_DEDPAY_PAY_ERR;
+        X_MSG    := '无可用正向非冻结付款计划行，发票仍存在未付余额（整票未付=' ||
+                    ROUND(L_INV_ALL_REMAINING, 2) ||
+                    '，其中冻结未付=' || ROUND(L_INV_HOLD_REMAINING, 2) ||
+                    '，未清零行数=' || L_INV_UNPAID_CNT ||
+                    '），拒绝按已付清跳过，INVOICE_ID=' || L_INVOICE_ID;
+      END IF;
       LOG_MSG(X_MSG);
-        ROLLBACK TO DEDPAY_VP_SP;
+      ROLLBACK TO DEDPAY_VP_SP;
       RETURN;
     END IF;
 
@@ -1135,14 +1177,46 @@ END CUX_REIMB_PAY_TO_REC_PKG;
       L_ALLOC_AMOUNT := L_ALLOC_AMOUNT - L_APPLY_AMOUNT;
     END LOOP;
 
-    -- 14. V1.3 更新发票已付金额：全额抵充置 'Y' 发票关闭（HFM 扫描不再命中）；
-    --     部分抵充置 'P'，余额按计划行余额递减继续可被正常付款/HFM 流程处理。
+    -- 13.6 V1.6.5 2026-12-01 全量重查该发票所有付款计划行余额（含 HOLD_FLAG='Y' 冻结行及负向行），
+    --      避免分批解冻抵充时因只按非冻结余额判断而将发票头误置为 'Y'；
+    --      按 ROUND(AMOUNT_REMAINING, 2) <> 0 判定未清零行，兼容拆行归零(GROSS=0,REM=0,HOLD=Y,FLAG=N)的历史冻结行。
+    SELECT NVL(SUM(NVL(APS.AMOUNT_REMAINING, 0)), 0),
+           NVL(SUM(CASE
+                     WHEN NVL(APS.HOLD_FLAG, 'N') = 'Y' THEN
+                      NVL(APS.AMOUNT_REMAINING, 0)
+                     ELSE
+                      0
+                   END),
+               0),
+           COUNT(CASE
+                   WHEN ROUND(NVL(APS.AMOUNT_REMAINING, 0), 2) <> 0 THEN
+                    1
+                 END)
+      INTO L_INV_ALL_REMAINING,
+           L_INV_HOLD_REMAINING,
+           L_INV_UNPAID_CNT
+      FROM AP_PAYMENT_SCHEDULES_ALL APS
+     WHERE APS.INVOICE_ID = L_INVOICE_ID;
+
+    IF L_INV_UNPAID_CNT = 0 AND ROUND(L_INV_ALL_REMAINING, 2) = 0 THEN
+      L_NEW_INV_PAY_STATUS := 'Y';
+    ELSE
+      L_NEW_INV_PAY_STATUS := 'P';
+    END IF;
+
+    -- 14. V1.6.5 更新发票已付金额与头表付款状态：
+    --     仅当整票所有付款计划行（含冻结行与负向行）均已清零时置 'Y' 关闭发票；
+    --     只要整票仍有未付计划行（包括 HOLD_FLAG='Y' 冻结行或非冻结余额行）均置 'P'。
+    LOG_MSG('更新 AP 发票头付款状态：INVOICE_ID=' || L_INVOICE_ID ||
+            '，本次抵充金额=' || L_PAY_AMOUNT ||
+            '，整票剩余未付=' || ROUND(L_INV_ALL_REMAINING, 2) ||
+            '，其中冻结未付=' || ROUND(L_INV_HOLD_REMAINING, 2) ||
+            '，未清零计划行数=' || L_INV_UNPAID_CNT ||
+            '，目标PAYMENT_STATUS_FLAG=' || L_NEW_INV_PAY_STATUS);
+
     UPDATE AP_INVOICES_ALL AIA
        SET AIA.AMOUNT_PAID         = NVL(AIA.AMOUNT_PAID, 0) + L_PAY_AMOUNT,
-           AIA.PAYMENT_STATUS_FLAG = CASE
-             WHEN ROUND(L_TOTAL_REMAINING - L_PAY_AMOUNT, 2) = 0 THEN 'Y'
-             ELSE 'P'
-           END,
+           AIA.PAYMENT_STATUS_FLAG = L_NEW_INV_PAY_STATUS,
            AIA.LAST_UPDATE_DATE    = SYSDATE,
            AIA.LAST_UPDATED_BY     = FND_GLOBAL.USER_ID
      WHERE AIA.INVOICE_ID = L_INVOICE_ID;
@@ -1154,7 +1228,13 @@ END CUX_REIMB_PAY_TO_REC_PKG;
     X_MSG    := '虚拟支付创建成功，CHECK_ID=' || L_CHECK_ID ||
                 '，CHECK_NUMBER=' || L_CHECK_NUMBER ||
                 '，抵充金额=' || L_PAY_AMOUNT ||
-                '，发票剩余未付=' || ROUND(L_TOTAL_REMAINING - L_PAY_AMOUNT, 2);
+                '，发票剩余未付=' || ROUND(L_INV_ALL_REMAINING, 2) ||
+                CASE
+                  WHEN ROUND(L_INV_HOLD_REMAINING, 2) <> 0 THEN
+                   '（其中冻结未付=' || ROUND(L_INV_HOLD_REMAINING, 2) || '）'
+                  ELSE
+                   ''
+                END;
     LOG_MSG(X_MSG);
   EXCEPTION
     WHEN OTHERS THEN
