@@ -258,24 +258,30 @@ BEGIN
       CD_PARAMETER                  => NULL
    );
 
-   -- 5.6 补齐 US 语言参数提示。
+   -- 5.6 补齐 US 语言参数提示（按参数名匹配 COLUMN_USAGES，避免受动态分配列号影响）。
    UPDATE FND_DESCR_FLEX_COL_USAGE_TL T
-      SET T.FORM_LEFT_PROMPT  = CASE T.APPLICATION_COLUMN_NAME
-                                   WHEN 'ATTRIBUTE1' THEN 'Company Code'
-                                   WHEN 'ATTRIBUTE2' THEN 'Credit GL Date From'
-                                   WHEN 'ATTRIBUTE3' THEN 'Credit GL Date To'
-                                   WHEN 'ATTRIBUTE4' THEN 'Invoice Number'
-                                   WHEN 'ATTRIBUTE5' THEN 'Preview Only'
-                                   ELSE T.FORM_LEFT_PROMPT
-                                END,
-          T.FORM_ABOVE_PROMPT = CASE T.APPLICATION_COLUMN_NAME
-                                   WHEN 'ATTRIBUTE1' THEN 'Company Code'
-                                   WHEN 'ATTRIBUTE2' THEN 'Credit GL Date From'
-                                   WHEN 'ATTRIBUTE3' THEN 'Credit GL Date To'
-                                   WHEN 'ATTRIBUTE4' THEN 'Invoice Number'
-                                   WHEN 'ATTRIBUTE5' THEN 'Preview Only'
-                                   ELSE T.FORM_ABOVE_PROMPT
-                                END
+      SET (T.FORM_LEFT_PROMPT, T.FORM_ABOVE_PROMPT) =
+          (SELECT CASE U.END_USER_COLUMN_NAME
+                     WHEN 'P_COMPANY_CODE' THEN 'Company Code'
+                     WHEN 'P_GL_DATE_FROM' THEN 'Credit GL Date From'
+                     WHEN 'P_GL_DATE_TO'   THEN 'Credit GL Date To'
+                     WHEN 'P_INVOICE_NUM'  THEN 'Invoice Number'
+                     WHEN 'P_PREVIEW_ONLY' THEN 'Preview Only'
+                     ELSE T.FORM_LEFT_PROMPT
+                  END,
+                  CASE U.END_USER_COLUMN_NAME
+                     WHEN 'P_COMPANY_CODE' THEN 'Company Code'
+                     WHEN 'P_GL_DATE_FROM' THEN 'Credit GL Date From'
+                     WHEN 'P_GL_DATE_TO'   THEN 'Credit GL Date To'
+                     WHEN 'P_INVOICE_NUM'  THEN 'Invoice Number'
+                     WHEN 'P_PREVIEW_ONLY' THEN 'Preview Only'
+                     ELSE T.FORM_ABOVE_PROMPT
+                  END
+             FROM FND_DESCR_FLEX_COLUMN_USAGES U
+            WHERE U.APPLICATION_ID                = T.APPLICATION_ID
+              AND U.DESCRIPTIVE_FLEXFIELD_NAME    = T.DESCRIPTIVE_FLEXFIELD_NAME
+              AND U.DESCRIPTIVE_FLEX_CONTEXT_CODE = T.DESCRIPTIVE_FLEX_CONTEXT_CODE
+              AND U.APPLICATION_COLUMN_NAME       = T.APPLICATION_COLUMN_NAME)
     WHERE T.APPLICATION_ID             = L_APP_ID
       AND T.DESCRIPTIVE_FLEXFIELD_NAME = '$SRS$.' || L_PROG_NAME
       AND T.LANGUAGE                   = 'US';

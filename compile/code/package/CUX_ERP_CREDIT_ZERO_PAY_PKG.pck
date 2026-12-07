@@ -15,6 +15,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_ERP_CREDIT_ZERO_PAY_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-12-07  echizen_hua      Creation（按详细设计文档 V1.2 落地）
+   *     V1.1     2026-12-07  echizen_hua      MAIN入口缓存并发请求ID(G_CONC_REQUEST_ID)，防INIT_AP_RESP_CONTEXT重置为-1
    *===============================================================*/
 
    /*===============================================================
@@ -62,6 +63,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_CREDIT_ZERO_PAY_PKG" IS
    *    Version     Date          Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-12-07  echizen_hua      Creation（按详细设计文档 V1.2 落地）
+   *     V1.1     2026-12-07  echizen_hua      MAIN入口缓存并发请求ID(G_CONC_REQUEST_ID)，防INIT_AP_RESP_CONTEXT重置为-1
    *===============================================================*/
 
    G_PKG_NAME             CONSTANT VARCHAR2(30) := 'CUX_ERP_CREDIT_ZERO_PAY_PKG';
@@ -82,6 +84,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_CREDIT_ZERO_PAY_PKG" IS
    G_ACCRUAL_GL_SEG3      CONSTANT VARCHAR2(30) := '291104';
 
    G_LAST_INIT_ORG_ID NUMBER := NULL;
+   G_CONC_REQUEST_ID  NUMBER := -1;
 
    TYPE T_INV_HDR_REC IS RECORD(
       INVOICE_ID             AP_INVOICES_ALL.INVOICE_ID%TYPE,
@@ -375,7 +378,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_CREDIT_ZERO_PAY_PKG" IS
       L_EXIST_CNT NUMBER := 0;
       L_USER_ID   NUMBER := NVL(FND_GLOBAL.USER_ID, -1);
       L_LOGIN_ID  NUMBER := NVL(FND_GLOBAL.LOGIN_ID, -1);
-      L_REQ_ID    NUMBER := NVL(FND_GLOBAL.CONC_REQUEST_ID, -1);
+      L_REQ_ID    NUMBER := CASE WHEN NVL(G_CONC_REQUEST_ID, -1) > 0 THEN G_CONC_REQUEST_ID ELSE NVL(FND_GLOBAL.CONC_REQUEST_ID, -1) END;
       L_AUTO_FLAG VARCHAR2(1) := CASE WHEN NVL(P_AUTO_CREATED_FLAG, 'N') = 'Y' THEN 'Y' ELSE 'N' END;
    BEGIN
       -- 1. 按业务唯一键判存量，避免 MERGE 无条件消耗 NOCACHE 序列。
@@ -1886,7 +1889,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_CREDIT_ZERO_PAY_PKG" IS
       L_TMP_LE_PARTY_ID     NUMBER;
       L_USER_ID             NUMBER := NVL(FND_GLOBAL.USER_ID, -1);
       L_LOGIN_ID            NUMBER := NVL(FND_GLOBAL.LOGIN_ID, -1);
-      L_REQ_ID              NUMBER := NVL(FND_GLOBAL.CONC_REQUEST_ID, -1);
+      L_REQ_ID              NUMBER := CASE WHEN NVL(G_CONC_REQUEST_ID, -1) > 0 THEN G_CONC_REQUEST_ID ELSE NVL(FND_GLOBAL.CONC_REQUEST_ID, -1) END;
 
       PROCEDURE FINISH_FAIL(P_CODE   IN VARCHAR2,
                             P_MSG    IN VARCHAR2,
@@ -2721,6 +2724,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_CREDIT_ZERO_PAY_PKG" IS
       RETCODE            := '0';
       ERRBUF             := NULL;
       G_LAST_INIT_ORG_ID := NULL;
+      -- 0. 入口立即缓存并发请求 ID，避免后续 INIT_AP_RESP_CONTEXT 调用 APPS_INITIALIZE 将其重置为 -1。
+      G_CONC_REQUEST_ID  := NVL(FND_GLOBAL.CONC_REQUEST_ID, -1);
 
       -- 1. 参数清洗与基础格式校验。
       L_COMPANY_PARAM := CLEAN_PARAM(P_COMPANY_CODE);
