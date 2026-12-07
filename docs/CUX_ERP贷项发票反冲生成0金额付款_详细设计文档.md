@@ -681,4 +681,57 @@ END AUTO_CREATE_VIRTUAL_BANK;
 | **Q4** | 付款类型 (`PAYMENT_TYPE_FLAG`) | **已定稿**：沿用系统自动虚拟支付惯例 `'Q'`（快速） |
 | **Q5** | 控制日志表与视图 | **已定稿**：新建 `CUX.CUX_ERP_CREDIT_ZERO_PAY_LOG`（含自动建户/补全审计留痕列）+ `APPS.CUX_ERP_CREDIT_ZERO_PAY_V` |
 
-> **实施就绪状态**：设计文档 V1.2 无未决项，随时可按 `AGENTS.md` 第 8 节开立功能分支 `feature/2026-12-07-erp-credit-zero-pay` 启动全量编码与 UAT 联调验证。
+> **实施就绪状态**：设计文档 V1.2 已完成全量编码（含 V1.1 实测修复），已合入 `origin/main`（`19cb97a`，功能分支 `feature/2026-12-07-erp-credit-zero-pay` 保留供后续 PROD 发布）并在 **UAT 完成全链路端到端验证与 XLA 最终入账通过（7/7）**。
+
+---
+
+## 附录 B：UAT 部署与端到端实测验证记录（2026-12-07）
+
+### B.1 UAT 部署结果核验（目标：`UAT / erpuatdb / UATCDB / APPS`）
+
+| 序号 | 对象 / 配置项 | 实际状态 | 核验依据 |
+| :---: | :--- | :---: | :--- |
+| `1` | `CUX.CUX_ERP_CREDIT_ZERO_PAY_LOG`（表 + 4 约束 + 3 普通索引 + 2 唯一索引 + `CUX_ERP_CREDIT_ZERO_PAY_LOG_S` + 2 `APPS` 同义词） | **VALID** | `ALL_OBJECTS` 全部 `VALID`，33 列完整 |
+| `2` | `APPS.CUX_ERP_CREDIT_ZERO_PAY_V`（监控查询视图） | **VALID** | `ALL_OBJECTS` `VALID`，实查返回全部 11 组测试记录 |
+| `3` | `APPS.CUX_ERP_CREDIT_ZERO_PAY_PKG`（V1.1 Spec + Body） | **VALID** | `ALL_OBJECTS` 双 `VALID`，`ALL_ERRORS = 0` |
+| `4` | 并发程序 `CUXERPCREDITZEROPAYMENT`（ID=`746445`，可执行 ID=`25622`） | **已注册** | ZHS=`CUX_ERP贷项发票反冲生成0金额付款` / US=`CUX: ERP Accrual Credit Invoice Zero Payment`，`RUN_ALONE_FLAG='N'`，5 个参数中英文提示与值集全部齐全 |
+| `5` | 请求组挂载（5 个） | **已挂载** | `CUX_ALL(CUX)`、`CUX_US_FIN_All_Reports(CUX)`、`150_应付请求(SQLAP)`、`All Reports(SQLAP)`、`CUX_US_AP_All_Reports(SQLAP)` |
+| `6` | Profile `CUX_ERP_CREDIT_ZERO_START_DATE`（ID=`13268`） | **已配置** | 站点级默认值 `2026-12-01`（ZHS/US 翻译齐全） |
+
+### B.2 执行方式说明
+
+- UAT 网关环境未配 SQL\*Plus 且本机旧版 DevSuiteHome SQL\*Plus 遇 `Error 46`，故表与视图经 `ebs_uat_mcp.execute_sql / execute_batch` 落地，包体与注册 PL/SQL 块经本机 Python `oracledb` 直连 `UAT(172.30.65.109:1552/ebs_UAT)`（预设 `NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8` 并断言 `DB_NAME='UAT' AND USER='APPS'`）编译与校验，严格遵循先合入 `origin/main` 后落库的 Git 门禁。
+
+### B.3 编译期与 UAT 实测修复清单
+
+| 阶段 | 问题现象 | 根因定位 | 修复方案与提交 |
+| :--- | :--- | :--- | :--- |
+| 表脚本落库 | `GRANT ... TO APPS` 报 `ORA-01749` | 发布脚本以 `APPS` 会话执行，不能自授权 | 移除冗余 `GRANT ... TO APPS` 语句（`5168f02`） |
+| 包体首编 | Body L1595 报 `PLS-00302: NETTING_ACCT_FLAG` | `CE_BANK_PUB.BANKACCT_REC_TYPE` 未暴露 `NETTING_ACCT_FLAG`（由 API 内部默认 `'N'`） | 移除该多余赋值（`5168f02`） |
+| **UAT 真实并发实测** | 请求 `249400266` 正常完成但 `LOG.LAST_REQUEST_ID = -1` | `PROCESS_ONE_CREDIT_INVOICE` 调用 `INIT_AP_RESP_CONTEXT → FND_GLOBAL.APPS_INITIALIZE`，重置了 `FND_GLOBAL.CONC_REQUEST_ID` | `MAIN` 入口提前缓存 `G_CONC_REQUEST_ID`（V1.1，`83a3e7b`），重测请求 `249400267` 后 `LOG.LAST_REQUEST_ID` 与 `APH.REQUEST_ID` 均准确记录为 `249400267` |
+| 参数提示核验 | US 语言参数提示仍为中文 | `FND_PROGRAM.PARAMETER` 动态分配列名，按 `ATTRIBUTE1..5` 硬编码未命中 | 改为按 `FND_DESCR_FLEX_COLUMN_USAGES.END_USER_COLUMN_NAME` 关联更新（`83a3e7b`），回读 5 参数 US 提示全部生效 |
+
+### B.4 UAT 端到端功能实测记录（全部通过）
+
+测试数据通过真实 EBS `APXIIMPT`（请求 `249400262/249400263/249400264` 全部 `C/C`）导入 23 张发票并经 `AP_APPROVAL_PKG.APPROVE` 真实校验：
+
+| 用例编号 | 覆盖场景 | 测试发票 / 组织 | 实测关键证据 | 结果 |
+| :--- | :--- | :--- | :--- | :---: |
+| `TC01-Preview` | 预览模式零写库 | `100` `JTUAT0701` | `RETCODE=0`，`AP_CHECKS_ALL` 与 `LOG` 增量均为 `0` | **PASS** |
+| `TC01-Std+T03+T05+T08` | 正数号入参自动拼 `-1` + 标准 CNY 0 元付款 + 打印反冲识别 + 同 OU 不同供应商隔离 | `100` `JTUAT0701` / `-1`（供应商 `20069` vs 隔离 `2988804`） | 生成 `CHECK_ID=3542788` (`AMOUNT=0/'Q'/2026-11-18/DOC_SEQ=2611200002`)；供应商 `20069` 两票 `Y` 且 `GET_AP_PRINT_APPROVAL_STATUS='审核反冲'`；供应商 `2988804` 原票 `N` 零波及 | **PASS** |
+| `TC01-E016` | 已付清幂等防重 | `100` `JTUAT0701-1` | `RETCODE=2`，返回 `[E016]`，零新增付款 | **PASS** |
+| `TC02-MIXED-RealCP` | `MIXED+MIXED` 兼容 + 真实并发请求 | `100` `JTUAT0702` / `-1` | 并发请求 `249400266` (`C/C`)，生成 `CHECK_ID=3542789` (`2026-11-20`/`DOC_SEQ=2611200003`) | **PASS** |
+| `TC02-V11-ReqID` | 修复后真实并发请求 ID 留痕 | `100` `JTUAT0708` / `-1`（解冻后） | 并发请求 `249400267` (`C/C`)，生成 `CHECK_ID=3542795`，`LOG.LAST_REQUEST_ID = APH.REQUEST_ID = 249400267` | **PASS** |
+| `TC03-USD-Reuse100` | 多币种 USD 直接复用 `100` CNY 虚拟银行（不选/不建 `_USD`） | `100` `JTUAT0703` / `-1` (`100 USD`, `7.12`) | 生成 `CHECK_ID=3542790`，命中 `BANK_ACCOUNT_ID=39051` (`100虚拟银行-应付总账中转`)，`AUTO_CREATED='N'`，`BASE_AMOUNT=0`，明细本位币和=`0` | **PASS** |
+| `TC04-NegGates` | 批量 5 类负向门禁 | `100` `JTUAT0704~0708-1` | 全部拦截零付款，日志准确记录 `[E015]`（异汇率）、`[E014]`（金额不等）、`[E017]`（GL 倒挂）、`[E007]`（未验证）、`[E012]`（冻结计划行） | **PASS** |
+| `TC05-VoidRerun` | 作废后重跑恢复 | `100` `JTUAT0701-1` | 作废 `3542788` 后重跑生成新 `CHECK_ID=3542791` (`DOC_SEQ=2611200005`)，`RETRY_COUNT=2` | **PASS** |
+| `TC06A-AutoCreate190` | 情形 A：非标准名 `190` 严格新建多币种虚拟银行（含税票） | `190` `JTUAT0710` / `-1` (`1003.44 CNY`) | 预览零建户；正式自动新建 **`190虚拟银行-应付总账中转`**（`BANK_ACCOUNT_ID=498104`, `17553/17555`, `190291104`, `CNY`, `MC=Y`, `PMC=Y`, `ZERO=Y`, `190.0.291104.0.0.0.0`, `USE=18942`, `DOC=8719`, `CHECK PAY`）并完成付款 `3542792`，`AUTO_CREATED='Y'` | **PASS** |
+| `TC06B-190-USD-Reuse` | `190` USD 票直接复用刚建好的多币种户 | `190` `JTUAT0711` / `-1` (`56.50 USD`) | 生成 `CHECK_ID=3542793`，复用 `BANK_ACCOUNT_ID=498104`，`190` 全库标准户总数=`1`（无 `_USD` 冗余） | **PASS** |
+| `TC07-ScenarioD-128` | 情形 D：既有 `128` 标准户 `42076` 自动补开多币种标志 | `128` `JTUAT0712` / `-1` (`60.00 USD`) | 预览不改库；正式通过 `CE_BANK_PUB.UPDATE_BANK_ACCT` 将 `42076` 从 `('N','N','Y',6)` 升为 `('Y','Y','Y',7)`，原账号/科目全保留，`AUTO_CREATED='Y'`，付款 `3542794` 成功 | **PASS** |
+| `TC08-MOAC-Prefix` | MOAC 防越权与非 `JT%` 拦截 | `102` 职责传 `ALL`/`100`/`BAD999` | 精准拦截返回 `[E001]` / `[E001]` / `[E003]` | **PASS** |
+| `TC09-XLA-Final` | 真实 XLA 在线最终入账（`ACCOUNTING_PROGRAM_DOCUMENT`） | 全部 7 笔有效 0 元付款（`3542789~3542795`） | **7/7（100%）`ret=0`、`EVENT_STATUS='P'`、`PROCESS_STATUS='P'`、`AIP.POSTED_FLAG='Y'`、`NET_BAL=0`**（含自动建户 `190` CNY/USD 及情形 D `128` USD） | **PASS** |
+
+### B.5 遗留与后续事项
+
+1. **PROD 尚未部署**：本次仅完成开发、合入 `origin/main` 与 UAT 全量验收，功能分支 `feature/2026-12-07-erp-credit-zero-pay` 按规范保留；待您确认上线 PROD 时，再按 `$ebs-prod-compile` 规范发布并在上线后删除功能分支。
+2. **UAT 样本留存说明**：上述 7 笔已通过 XLA 最终入账的 UAT 测试付款（`CHECK_ID=3542789~3542795`，单号 `2345571~2345577`）、新建的 UAT 银行 `190虚拟银行-应付总账中转`（`498104`）及升级的 `128` 银行（`42076`）均保留在 UAT 中，便于财务在 UAT 付款工作台与 `APPS.CUX_ERP_CREDIT_ZERO_PAY_V` 直观查验。
