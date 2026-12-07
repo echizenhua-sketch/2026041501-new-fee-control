@@ -1642,7 +1642,6 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_ERP_CREDIT_ZERO_PAY_PKG" IS
          L_ACCT_REC.PAY_USE_ALLOWED_FLAG        := 'N';
          L_ACCT_REC.XTR_USE_ALLOWED_FLAG        := NULL;
          L_ACCT_REC.POOLED_FLAG                 := 'N';
-         L_ACCT_REC.NETTING_ACCT_FLAG           := 'N';
          L_ACCT_REC.START_DATE                  := NULL;
          L_ACCT_REC.END_DATE                    := NULL;
          L_ACCT_REC.ASSET_CODE_COMBINATION_ID   := L_CCID;
