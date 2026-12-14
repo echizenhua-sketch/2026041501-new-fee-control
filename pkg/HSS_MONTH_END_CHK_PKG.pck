@@ -5333,6 +5333,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
        3.00  2026-09-15  echizen_hua          新增抵充货款检查报表
        3.01  2026-09-16  echizen_hua          优化抵充货款检查报表取数口径，剔除非新费控手工NOPAYMENT发票
        3.02  2026-10-30  echizen_hua          修复抵充货款检查组织口径错配：通过HR_OPERATING_UNITS将ORG_ID转换为SHORT_CODE
+       3.03  2026-12-14  echizen_hua          修复抵充货款检查误报：报销单改按有效DEDPAY计划金额对齐CUX_REIMB_PAY_TO_REC_PKG口径，排除错误行与已解冻替代的初始冻结行
    ==================================================*/
    PROCEDURE CHECK_AP(P_INIT_MSG_LIST IN VARCHAR2 DEFAULT FND_API.G_FALSE,
                       P_COMMIT        IN VARCHAR2 DEFAULT FND_API.G_FALSE,
@@ -5347,56 +5348,126 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."HSS_MONTH_END_CHK_PKG" AS
       L_END_DATE   DATE;
       L_COMPANY_CODE NUMBER; -- 3.02 当前业务实体对应的公司编码 SHORT_CODE
       --新增：抵充货款检查报表游标
-      --新增：抵充货款检查报表游标
       -- 3.02 2026-10-30 echizen_hua 修复组织口径错配：CUX中间表ORG_ID存SHORT_CODE，通过HR_OPERATING_UNITS转换
+      -- 3.03 2026-12-14 echizen_hua 修复部分抵充+冻结拆分单据误报：报销单改按有效DEDPAY计划总额与非作废虚拟支付总额比较，单次扫描CPS提升查询性能
       CURSOR CUR_AP_DEDPAY(P_ORG_ID IN NUMBER, P_COMPANY_CODE IN NUMBER) IS
+         -- 3.1 外层仅对最终命中单据转换中文审批状态，避免对期间内全量发票重复调用 GET_APPROVAL_STATUS
          SELECT DECODE(AI.DOC_SEQUENCE_ID, NULL, AI.VOUCHER_NUM, AI.DOC_SEQUENCE_VALUE) VOUCHER_NUM,
                 AI.INVOICE_NUM,
                 TO_CHAR(AI.INVOICE_DATE, 'YYYY/FMMM/FMDD') INVOICE_DATE,
                 NVL(FLV.MEANING, AI.APPROVAL_READY_FLAG) INVOICE_STATUS
-           FROM AP_INVOICES_ALL      AI,
+           FROM (
+                 -- 1. 新费控报销单抵充货款未完成
+                 -- 1.1 3.03 以有效 DEDPAY 计划行聚合驱动，避免按整票 AI.PAYMENT_STATUS_FLAG 误判仅剩非抵充尾款的发票
+                 SELECT AI.INVOICE_ID,
+                        AI.DOC_SEQUENCE_ID,
+                        AI.VOUCHER_NUM,
+                        AI.DOC_SEQUENCE_VALUE,
+                        AI.INVOICE_NUM,
+                        AI.INVOICE_DATE,
+                        AI.INVOICE_AMOUNT,
+                        AI.PAYMENT_STATUS_FLAG,
+                        AI.INVOICE_TYPE_LOOKUP_CODE,
+                        AI.APPROVAL_READY_FLAG
+                   FROM AP_INVOICES_ALL     AI,
+                        CUX_REIMB_INVOICE_H RIH,
+                        (SELECT T.EXPENSE_DOC_NUM,
+                                T.ORG_ID,
+                                SUM(T.PAYMENT_AMOUNT) SCHEDULE_PAY_AMOUNT
+                           FROM (SELECT CPS.EXPENSE_DOC_NUM,
+                                        CPS.ORG_ID,
+                                        CPS.PAYMENT_AMOUNT,
+                                        CPS.UPDATE_FLAG,
+                                        NVL(CPS.FROZEN_FLAG, 'N') FROZEN_FLAG,
+                                        -- 1.2 单次扫描标记是否存在有效解冻更新行(UPDATE_FLAG='Y')，对齐 CUX_REIMB_PAY_TO_REC_PKG V1.6.3
+                                        MAX(CASE WHEN CPS.UPDATE_FLAG = 'Y' THEN 1 ELSE 0 END)
+                                          OVER (PARTITION BY CPS.EXPENSE_DOC_NUM, CPS.ORG_ID) HAS_UNFROZEN_UPD
+                                   FROM CUX_PAYMENT_SCHEDULES CPS
+                                  WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                                    AND CPS.ORG_ID = P_COMPANY_CODE
+                                    AND NVL(CPS.INT_STATUS, 'COMPLETED') <> 'ERROR') T
+                          -- 1.3 排除已被后续解冻更新行替代的历史初始冻结行，防止抵充总额重复累加
+                          WHERE NOT (T.UPDATE_FLAG = 'N'
+                                     AND T.FROZEN_FLAG = 'Y'
+                                     AND T.HAS_UNFROZEN_UPD = 1)
+                          GROUP BY T.EXPENSE_DOC_NUM, T.ORG_ID) PS
+                  WHERE AI.ORG_ID = P_ORG_ID
+                    AND AI.GL_DATE BETWEEN L_START_DATE AND L_END_DATE
+                    AND AI.CANCELLED_DATE IS NULL
+                    AND RIH.INVOICE_NUM = AI.INVOICE_NUM
+                    AND RIH.ORG_ID = P_COMPANY_CODE
+                    AND PS.EXPENSE_DOC_NUM = RIH.INVOICE_NUM
+                    AND PS.ORG_ID = RIH.ORG_ID
+                    -- 1.4 收款未成功、虚拟支付未成功，或存在未虚拟支付的增量抵充计划金额
+                    AND (NVL(RIH.ATTRIBUTE13, '#') <> 'S'
+                         OR NVL(RIH.DEDPAY_PAY_STATUS, '#') <> 'SUCCESS'
+                         OR PS.SCHEDULE_PAY_AMOUNT >
+                            NVL((SELECT SUM(AIP.AMOUNT)
+                                   FROM AP_CHECKS_ALL           AC,
+                                        AP_INVOICE_PAYMENTS_ALL AIP
+                                  WHERE AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+                                    AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+                                    AND AC.ATTRIBUTE1 = RIH.INVOICE_NUM
+                                    AND AC.ATTRIBUTE2 = TO_CHAR(RIH.ORG_ID)
+                                    AND AIP.CHECK_ID = AC.CHECK_ID
+                                    AND AIP.INVOICE_ID = AI.INVOICE_ID), 0))
+                 UNION
+                 -- 2. 新费控预付款申请抵充货款未完成
+                 -- 2.1 3.03 同步排除接口报错行及已被解冻替代的初始冻结行，并校验尚无有效 DEDPAY 虚拟支付
+                 SELECT AI.INVOICE_ID,
+                        AI.DOC_SEQUENCE_ID,
+                        AI.VOUCHER_NUM,
+                        AI.DOC_SEQUENCE_VALUE,
+                        AI.INVOICE_NUM,
+                        AI.INVOICE_DATE,
+                        AI.INVOICE_AMOUNT,
+                        AI.PAYMENT_STATUS_FLAG,
+                        AI.INVOICE_TYPE_LOOKUP_CODE,
+                        AI.APPROVAL_READY_FLAG
+                   FROM AP_INVOICES_ALL      AI,
+                        CUX_CHECKS_REQUEST_H CRH,
+                        (SELECT DISTINCT T.EXPENSE_DOC_NUM,
+                                         T.ORG_ID
+                           FROM (SELECT CPS.EXPENSE_DOC_NUM,
+                                        CPS.ORG_ID,
+                                        CPS.UPDATE_FLAG,
+                                        NVL(CPS.FROZEN_FLAG, 'N') FROZEN_FLAG,
+                                        -- 2.2 单次扫描标记是否存在有效解冻更新行(UPDATE_FLAG='Y')
+                                        MAX(CASE WHEN CPS.UPDATE_FLAG = 'Y' THEN 1 ELSE 0 END)
+                                          OVER (PARTITION BY CPS.EXPENSE_DOC_NUM, CPS.ORG_ID) HAS_UNFROZEN_UPD
+                                   FROM CUX_PAYMENT_SCHEDULES CPS
+                                  WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
+                                    AND CPS.ORG_ID = P_COMPANY_CODE
+                                    AND NVL(CPS.INT_STATUS, 'COMPLETED') <> 'ERROR') T
+                          WHERE NOT (T.UPDATE_FLAG = 'N'
+                                     AND T.FROZEN_FLAG = 'Y'
+                                     AND T.HAS_UNFROZEN_UPD = 1)) PS
+                  WHERE AI.ORG_ID = P_ORG_ID
+                    AND AI.GL_DATE BETWEEN L_START_DATE AND L_END_DATE
+                    AND AI.CANCELLED_DATE IS NULL
+                    AND AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
+                    AND CRH.EMS_CHECK_NUM = AI.INVOICE_NUM
+                    AND CRH.SOURCE = 'N_HEC'
+                    AND CRH.ORG_ID = P_COMPANY_CODE
+                    AND PS.EXPENSE_DOC_NUM = CRH.CHECK_REQUEST_NUMBER
+                    AND PS.ORG_ID = CRH.ORG_ID
+                    -- 2.3 预付单整票未付清且尚无有效 DEDPAY 虚拟支付记录
+                    AND AI.PAYMENT_STATUS_FLAG <> 'Y'
+                    AND NOT EXISTS (SELECT 1
+                                      FROM AP_CHECKS_ALL           AC,
+                                           AP_INVOICE_PAYMENTS_ALL AIP
+                                     WHERE AC.ATTRIBUTE_CATEGORY = 'CUX_HEC_DEDPAY_VIRTUAL_PAYMENT'
+                                       AND NVL(AC.STATUS_LOOKUP_CODE, '#') <> 'VOIDED'
+                                       AND AIP.CHECK_ID = AC.CHECK_ID
+                                       AND AIP.INVOICE_ID = AI.INVOICE_ID)
+                ) AI,
                 FND_LOOKUP_VALUES_VL FLV
-          WHERE AI.ORG_ID = P_ORG_ID
-            AND AI.GL_DATE BETWEEN L_START_DATE AND L_END_DATE
-            AND AI.CANCELLED_DATE IS NULL
-            AND FLV.LOOKUP_TYPE(+) = 'NLS TRANSLATION'
+          WHERE FLV.LOOKUP_TYPE(+) = 'NLS TRANSLATION'
             AND FLV.LOOKUP_CODE(+) = AP_INVOICES_PKG.GET_APPROVAL_STATUS(
                                         AI.INVOICE_ID,
                                         AI.INVOICE_AMOUNT,
                                         AI.PAYMENT_STATUS_FLAG,
                                         AI.INVOICE_TYPE_LOOKUP_CODE)
-            AND (
-                 -- 1. 新费控报销单抵充货款未完成
-                 EXISTS (
-                    SELECT 1
-                      FROM CUX_PAYMENT_SCHEDULES CPS,
-                           CUX_REIMB_INVOICE_H   RIH
-                     WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
-                       AND CPS.ORG_ID = P_COMPANY_CODE
-                       AND CPS.EXPENSE_DOC_NUM = RIH.INVOICE_NUM
-                       AND CPS.ORG_ID = RIH.ORG_ID
-                       AND RIH.INVOICE_NUM = AI.INVOICE_NUM
-                       AND RIH.ORG_ID = P_COMPANY_CODE
-                       AND (NVL(RIH.ATTRIBUTE13, '#') <> 'S'
-                            OR NVL(RIH.DEDPAY_PAY_STATUS, '#') <> 'SUCCESS'
-                            OR AI.PAYMENT_STATUS_FLAG <> 'Y')
-                 )
-                 -- 2. 新费控预付款申请抵充货款未完成
-                 OR EXISTS (
-                    SELECT 1
-                      FROM CUX_PAYMENT_SCHEDULES CPS,
-                           CUX_CHECKS_REQUEST_H  CRH
-                     WHERE CPS.ATTRIBUTE2 = 'DEDPAY'
-                       AND CPS.ORG_ID = P_COMPANY_CODE
-                       AND CPS.EXPENSE_DOC_NUM = CRH.CHECK_REQUEST_NUMBER
-                       AND CPS.ORG_ID = CRH.ORG_ID
-                       AND CRH.EMS_CHECK_NUM = AI.INVOICE_NUM
-                       AND CRH.SOURCE = 'N_HEC'
-                       AND CRH.ORG_ID = P_COMPANY_CODE
-                       AND AI.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
-                       AND AI.PAYMENT_STATUS_FLAG <> 'Y'
-                 )
-            )
           ORDER BY AI.INVOICE_NUM;
       --暂挂发票检查报表
       CURSOR CUR_AP_HOLD(P_ORG_ID IN NUMBER) IS
