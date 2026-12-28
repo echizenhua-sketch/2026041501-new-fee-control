@@ -1,0 +1,119 @@
+-- ================================================================
+-- 用途: 订正 4 张抵充收款的收款日期和存款日期，使其与现有 GL 日期对齐
+-- 范围: BG260901748、BG260902120、BG261000216、BG261000963
+-- 背景: 这 4 张早于 V1.6.4 生成，收款日期取接口发票日期，GL 日期取接口 GL 日期。
+--       用户确认不改 GL 日期。收款日期、存款日期、历史交易日、首条未核销申请日
+--       改成各自现有 GL 日期。已过账分录、应付发票、虚拟支付不改。
+-- 备份: APPS.CUX_BAK_RCPT_4_H / _HIS / _RA / _XLA
+-- 执行: PROD APPS 会话。任一守卫不满足则整段回滚。
+-- 作者: liguanghua  日期: 2026-12-28
+-- ================================================================
+SET SERVEROUTPUT ON
+SET LINESIZE 200
+SET FEEDBACK ON
+
+DECLARE
+   L_H    NUMBER := 0;
+   L_HIS  NUMBER := 0;
+   L_RA   NUMBER := 0;
+   L_DB   VARCHAR2(30);
+   L_USER VARCHAR2(30);
+
+   PROCEDURE FIX_ONE(
+      P_RECEIPT_ID   IN NUMBER,
+      P_RECEIPT_NUM  IN VARCHAR2,
+      P_AMOUNT       IN NUMBER,
+      P_HIST_ID      IN NUMBER,
+      P_APP_ID       IN NUMBER,
+      P_OLD_DATE     IN DATE,
+      P_NEW_DATE     IN DATE
+   ) IS
+      L_ONE NUMBER;
+   BEGIN
+      -- 1 收款头：收款日期和存款日期改为现有 GL 日期
+      UPDATE AR_CASH_RECEIPTS_ALL
+         SET RECEIPT_DATE     = P_NEW_DATE,
+             DEPOSIT_DATE     = P_NEW_DATE,
+             LAST_UPDATE_DATE = SYSDATE
+       WHERE CASH_RECEIPT_ID = P_RECEIPT_ID
+         AND RECEIPT_NUMBER = P_RECEIPT_NUM
+         AND ORG_ID = 153
+         AND AMOUNT = P_AMOUNT
+         AND STATUS = 'APP'
+         AND REVERSAL_DATE IS NULL
+         AND TRUNC(RECEIPT_DATE) = P_OLD_DATE
+         AND TRUNC(DEPOSIT_DATE) = P_OLD_DATE;
+      L_ONE := SQL%ROWCOUNT;
+      L_H := L_H + L_ONE;
+      DBMS_OUTPUT.PUT_LINE(P_RECEIPT_NUM || ' 收款头更新行数=' || L_ONE);
+
+      -- 2 历史当前行：只改交易日，GL 日期必须仍是目标日且已过账
+      UPDATE AR_CASH_RECEIPT_HISTORY_ALL
+         SET TRX_DATE         = P_NEW_DATE,
+             LAST_UPDATE_DATE = SYSDATE
+       WHERE CASH_RECEIPT_HISTORY_ID = P_HIST_ID
+         AND CASH_RECEIPT_ID = P_RECEIPT_ID
+         AND CURRENT_RECORD_FLAG = 'Y'
+         AND STATUS = 'CLEARED'
+         AND TRUNC(TRX_DATE) = P_OLD_DATE
+         AND TRUNC(GL_DATE) = P_NEW_DATE
+         AND GL_POSTED_DATE IS NOT NULL;
+      L_ONE := SQL%ROWCOUNT;
+      L_HIS := L_HIS + L_ONE;
+      DBMS_OUTPUT.PUT_LINE(P_RECEIPT_NUM || ' 历史更新行数=' || L_ONE);
+
+      -- 3 首条未核销占位：只改申请日，不改该行 GL 日期
+      UPDATE AR_RECEIVABLE_APPLICATIONS_ALL
+         SET APPLY_DATE       = P_NEW_DATE,
+             LAST_UPDATE_DATE = SYSDATE
+       WHERE RECEIVABLE_APPLICATION_ID = P_APP_ID
+         AND CASH_RECEIPT_ID = P_RECEIPT_ID
+         AND STATUS = 'UNAPP'
+         AND DISPLAY = 'N'
+         AND TRUNC(APPLY_DATE) = P_OLD_DATE
+         AND TRUNC(GL_DATE) = P_NEW_DATE;
+      L_ONE := SQL%ROWCOUNT;
+      L_RA := L_RA + L_ONE;
+      DBMS_OUTPUT.PUT_LINE(P_RECEIPT_NUM || ' 占位行更新行数=' || L_ONE);
+   END FIX_ONE;
+BEGIN
+   -- 4 目标库守卫
+   SELECT SYS_CONTEXT('USERENV', 'DB_NAME'), USER
+     INTO L_DB, L_USER
+     FROM DUAL;
+   IF L_DB <> 'PROD' OR L_USER <> 'APPS' THEN
+      RAISE_APPLICATION_ERROR(-20001, 'WRONG TARGET ' || L_DB || '/' || L_USER);
+   END IF;
+
+   FIX_ONE(3459419, 'BG260901748', 303.4,     3039936, 7910638, DATE '2026-09-20', DATE '2026-09-28');
+   FIX_ONE(3466419, 'BG260902120', 147830.13, 3040162, 7923692, DATE '2026-09-24', DATE '2026-09-29');
+   FIX_ONE(3497414, 'BG261000216', 143762.43, 3042558, 8019018, DATE '2026-10-09', DATE '2026-10-14');
+   FIX_ONE(3572414, 'BG261000963', 263.57,    3052935, 8129018, DATE '2026-10-16', DATE '2026-10-31');
+
+   -- 5 四张都必须各命中 1 行，否则回滚
+   IF L_H <> 4 OR L_HIS <> 4 OR L_RA <> 4 THEN
+      ROLLBACK;
+      RAISE_APPLICATION_ERROR(-20002,
+         'GUARD FAILED H=' || L_H || ' HIS=' || L_HIS || ' RA=' || L_RA);
+   END IF;
+
+   COMMIT;
+END;
+/
+
+-- 6 回读
+SELECT CR.RECEIPT_NUMBER,
+       TO_CHAR(CR.RECEIPT_DATE, 'YYYY-MM-DD') AS RECEIPT_DATE,
+       TO_CHAR(CR.DEPOSIT_DATE, 'YYYY-MM-DD') AS DEPOSIT_DATE,
+       TO_CHAR(H.TRX_DATE, 'YYYY-MM-DD') AS TRX_DATE,
+       TO_CHAR(H.GL_DATE, 'YYYY-MM-DD') AS GL_DATE,
+       CR.STATUS,
+       CR.AMOUNT
+  FROM AR_CASH_RECEIPTS_ALL CR
+  JOIN AR_CASH_RECEIPT_HISTORY_ALL H
+    ON H.CASH_RECEIPT_ID = CR.CASH_RECEIPT_ID
+   AND H.CURRENT_RECORD_FLAG = 'Y'
+ WHERE CR.CASH_RECEIPT_ID IN (3459419, 3466419, 3497414, 3572414)
+ ORDER BY CR.RECEIPT_NUMBER;
+
+EXIT;
