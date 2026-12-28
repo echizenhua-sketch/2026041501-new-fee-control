@@ -417,7 +417,7 @@ BEGIN
       "SOURCE_ID": "HEC-PAY-SCH-DEMO-202605010001",   -- 来源单号，幂等防重唯一键（可选）
       "EXPENSE_DOC_NUM": "HEC-EXP-DEMO-202605010001", -- 费用单号（可选）
       "PLANNED_PAYMENT_ID": 930000001,                -- HEC 计划付款 ID（可选）
-      "DESCRIPTION": "付款计划接收示例",               -- 付款计划描述（必填）
+      "DESCRIPTION": null,                            -- 付款计划描述（可空，允许 null/缺字段/空串）
       "CURRENCY_CODE": "CNY",                         -- 币种，如 CNY/USD（必填）
       "DUE_DATE": "2026-05-31",                       -- 到期日，格式 YYYY-MM-DD（必填）
       "GROSS_AMOUNT": 100,                            -- 应付总金额（必填）
@@ -451,7 +451,7 @@ BEGIN
       "SOURCE_ID": "HEC-PAY-SCH-DEMO-202605010002",   -- 来源单号，幂等防重唯一键（可选）
       "EXPENSE_DOC_NUM": "HEC-EXP-DEMO-202605010002", -- 费用单号（可选）
       "PLANNED_PAYMENT_ID": 930000002,                -- HEC 计划付款 ID（可选）
-      "DESCRIPTION": "付款计划接收示例-2",             -- 付款计划描述（必填）
+      "DESCRIPTION": "付款计划接收示例-2",             -- 付款计划描述（可空）
       "CURRENCY_CODE": "CNY",                         -- 币种，如 CNY/USD（必填）
       "DUE_DATE": "2026-06-30",                       -- 到期日，格式 YYYY-MM-DD（必填）
       "GROSS_AMOUNT": 200,                            -- 应付总金额（必填）
