@@ -17,6 +17,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" IS
    *     V1.1     2026-07-16  echizen_hua      预付款发票已导入后批控制清空失败不阻断，对齐应付发票口径，终态仍回写 COMPLETE。
    *     V1.2     2026-07-16  echizen_hua      AP发票导入成功即回写 COMPLETE；验证/付款计划仅后置，失败只记提示不回落状态。
    *     V1.3     2026-07-21  echizen_hua      后置创建付款计划传入统一 LOCK_REQUEST_ID
+   *     V1.4     2026-12-28  echizen_hua      写入 AP_INVOICES_INTERFACE.ATTRIBUTE12 时，对公预付款单(ATTRIBUTE12='1')调用 CUX_PROCESS_DOC_HEC_UTIL_PKG.RESOLVE_INVOICE_PUB_PRI_FLAG 按供应商银行账户付款属性二次识别，对私('0')时自动更新发票弹性域公私标识，接口头表原值保持不变。
    *===============================================================*/
 
 /*===============================================================
@@ -285,6 +286,27 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                  '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'RELEASE_PREPAY_INVOICE_LOCK', P_PACKAGE_NAME => G_PKG_NAME);
    END RELEASE_PREPAY_INVOICE_LOCK;
 
+   /*===============================================================
+     Program Name:   PROCESS_ONE_PREPAY_INVOICE
+     Author      :   liguanhua
+     Created     :   2026-07-15
+     Purpose     :   处理单张 HEC 预付款申请单，生成 AP 预付款发票、验证并触发付款计划创建
+     Parameters  :
+                  out    RETCODE             -- 处理返回状态（0成功，2错误）
+                  out    ERRBUF              -- 处理返回错误信息
+                  in     P_ORG_ID            -- EBS 业务实体组织 ID
+                  in     P_CHECK_REQUEST_ID  -- 预付款中间表头 ID（CUX_CHECKS_REQUEST_H.CHECK_REQUEST_ID）
+                  in     P_BATCH_NAME        -- AP 批名称
+                  in     P_LOCK_REQUEST_ID   -- 锁定请求 ID（可选，默认自动获取）
+     Return      :   无
+     Description :   校验预付款数据完整性，调用标准 API 导入 AP 预付款发票；
+                     对公预付款单写入 AP 发票弹性域 ATTRIBUTE12 前按供应商银行账户付款属性二次识别。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-07-15   liguanhua         Creation
+     V1.4      2026-12-28   echizen_hua       对公预付款单按供应商银行账户付款属性二次识别发票弹性域公私标识(ATTRIBUTE12)
+   ===============================================================*/
    PROCEDURE PROCESS_ONE_PREPAY_INVOICE(RETCODE            OUT VARCHAR2,
                                         ERRBUF             OUT VARCHAR2,
                                         P_ORG_ID           IN NUMBER,
@@ -304,6 +326,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
       -- 2026-08-19 抵充货款(DEDPAY)预付发票：按供应商名称匹配的客户编码，写 ATTRIBUTE15
       L_DEDPAY_CUSTOMER_CODE  VARCHAR2(30);
       L_DEDPAY_MATCH_MSG      VARCHAR2(1000);
+      L_INVOICE_ATTRIBUTE12   VARCHAR2(150);   -- V1.4 写入 AP 预付款发票头的公私标识（对公单按银行账户付款属性二次识别）
       V_VENDOR_TERMS_ID       NUMBER;
       V_PAYMENT_METHOD_CODE   VARCHAR2(30);
       V_BATCH_ERROR_FLAG      VARCHAR2(50);
@@ -1031,6 +1054,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
             L_HEADER_CASH_NUMBER   := NULL;
          END IF;
 
+         -- 9.5 V1.4 2026-12-28 echizen_hua:
+         --     对公预付款单(ATTRIBUTE12='1')写入 AP 发票弹性域前，按当前供应商及收款银行账号
+         --     识别 EBS 银行账户付款属性(IBY_EXT_BANK_ACCOUNTS.ATTRIBUTE1)；若为对私('0')则更新为 '0'。
+         --     仅影响 AP 发票头弹性域(AP_INVOICES_INTERFACE.ATTRIBUTE12)，接口头表 CUX_CHECKS_REQUEST_H.ATTRIBUTE12 原值保持不变。
+         L_INVOICE_ATTRIBUTE12 := CUX_PROCESS_DOC_HEC_UTIL_PKG.RESOLVE_INVOICE_PUB_PRI_FLAG(
+            P_ORIG_ATTR12      => R_PREPAY_H.ATTRIBUTE12,
+            P_VENDOR_ID        => L_VENDOR_ID,
+            P_VENDOR_SITE_ID   => L_VENDOR_SITE_ID,
+            P_BANK_ACCOUNT_NUM => NVL(R_PREPAY_H.OPP_ACCOUNT_CODE, R_PREPAY_H.ATTRIBUTE4),
+            P_BANK_PARTY_ID    => R_PREPAY_H.ERP_BANK_PARTY_ID,
+            P_BRANCH_PARTY_ID  => R_PREPAY_H.ERP_BRANCH_PARTY_ID,
+            P_DOC_NUM          => R_PREPAY_H.EMS_CHECK_NUM,
+            P_PACKAGE_NAME     => G_PKG_NAME);
+
          -- 写入 AP_INVOICES_INTERFACE 头记录。
          -- GROUP_ID 使用本次接口发票 ID，后续调用 AP_IMPORT_INVOICES_PKG 时只拉取当前单据。
          BEGIN
@@ -1130,7 +1167,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_INVOICE_PKG" I
                 R_PREPAY_H.ATTRIBUTE9,
                 R_PREPAY_H.ATTRIBUTE10,
                 R_PREPAY_H.ATTRIBUTE13,
-                R_PREPAY_H.ATTRIBUTE12,
+                -- V1.4 2026-12-28 echizen_hua: 公私标识取银行账户付款属性二次识别结果
+                L_INVOICE_ATTRIBUTE12,
                 L_HEADER_BUSINESS_CASH,
                 L_HEADER_CASH_NUMBER,
                 -- 2026-08-19 DEDPAY 单据写匹配到的客户编码，其余保持原口径
