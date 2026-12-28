@@ -186,6 +186,7 @@ END CUX_DOC_HEC_PCK;
      V1.1      2026-07-16   echizen_hua       预付款 REMARK 去分行并按字节截断
      V1.2      2026-07-17   echizen_hua       付款计划 DESCRIPTION 等字段去分行并按字节截断
      V1.3      2026-08-27   echizen_hua       总账日记账 DESCRIPTION 等字段清洗换行并按字节截断，根治 ORA-06502
+     V1.4      2026-12-28   echizen_hua       付款计划 DESCRIPTION 允许为空，不再做必填校验
    ===============================================================*/
 
    G_PKG_NAME   CONSTANT VARCHAR2(30) := 'CUX_DOC_HEC_PCK';
@@ -5004,6 +5005,7 @@ END CUX_DOC_HEC_PCK;
      V1.0      2026-05-01   echizen_hua       Creation
      V1.1      2026-06-12   echizen_hua       增加 PAYMENT_METHOD 有效性校验
      V1.2      2026-07-06   echizen_hua       付款计划接收前校验对应发票接口数据
+     V1.3      2026-12-28   echizen_hua       DESCRIPTION 改为可空，去掉必填校验
    ===============================================================*/
    PROCEDURE VALIDATE_PAYMENT_SCHEDULES(P_SCHEDULE_REC  IN CUX_PAYMENT_SCHEDULES%ROWTYPE,
                                         X_RETURN_STATUS OUT VARCHAR2,
@@ -5018,7 +5020,13 @@ END CUX_DOC_HEC_PCK;
 
       ADD_REQUIRED_MSG(P_SCHEDULE_REC.SOURCE_ID, 'SOURCE_ID', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_SCHEDULE_REC.EXPENSE_DOC_NUM, 'EXPENSE_DOC_NUM', X_RETURN_MESG);
-      ADD_REQUIRED_MSG(P_SCHEDULE_REC.DESCRIPTION, 'DESCRIPTION', X_RETURN_MESG);
+      -- 1.0 DESCRIPTION 仅作付款计划行备注，允许 null、缺字段和空串；纯空格按原文保存。
+      --     落库前由表列改为可空，避免 Oracle 把空串当 NULL 后触发 NOT NULL。
+      IF P_SCHEDULE_REC.DESCRIPTION IS NULL THEN
+         LOG_MSG('付款计划 DESCRIPTION 为空，按可空口径放行，INTERFACE_ID=' ||
+                 P_SCHEDULE_REC.INTERFACE_ID,
+                 'VALIDATE_PAYMENT_SCHEDULES');
+      END IF;
       ADD_REQUIRED_MSG(P_SCHEDULE_REC.CURRENCY_CODE, 'CURRENCY_CODE', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_SCHEDULE_REC.DUE_DATE, 'DUE_DATE', X_RETURN_MESG);
       ADD_REQUIRED_MSG(P_SCHEDULE_REC.GROSS_AMOUNT, 'GROSS_AMOUNT', X_RETURN_MESG);

@@ -550,7 +550,7 @@ pkg/CUX_DOC_HEC_PCK.pck
 | 方法 | 用途 |
 | --- | --- |
 | `PARSE_PAYMENT_SCHEDULES` | 解析付款计划 JSON，内部主键由系统序列生成，不接收外部传入；`SOURCE_ID`、`EXPENSE_DOC_NUM` 按入参读取；创建时间、最近更新时间由程序写入 |
-| `VALIDATE_PAYMENT_SCHEDULES` | 校验付款计划对外必填字段：`SOURCE_ID`、`DESCRIPTION`、`CURRENCY_CODE`、`DUE_DATE`、`GROSS_AMOUNT`、`PAYMENT_AMOUNT`、`FROZEN_FLAG`、`UPDATE_FLAG`、`INT_STATUS`、`ORG_ID`；创建时间不要求外部传入 |
+| `VALIDATE_PAYMENT_SCHEDULES` | 校验付款计划对外必填字段：`SOURCE_ID`、`CURRENCY_CODE`、`DUE_DATE`、`GROSS_AMOUNT`、`PAYMENT_AMOUNT`、`FROZEN_FLAG`、`UPDATE_FLAG`、`INT_STATUS`、`ORG_ID`；`DESCRIPTION` 可空，允许 null、缺字段和空串；创建时间不要求外部传入 |
 | `SAVE_PAYMENT_SCHEDULES_DOC` | 付款计划保存主流程：校验 JSON、优先解析 `DATA` 数组、兼容原单对象格式、校验必填、按 `SOURCE_ID` 做报文内和数据库防重、用 `FORALL SAVE EXCEPTIONS` 批量插入 `CUX_PAYMENT_SCHEDULES`；批量异常按原始行号返回，唯一索引冲突会带出 `SOURCE_ID`；任一行失败则整体失败并回滚；日志来源单号优先使用 `EXPENSE_DOC_NUM`，为空时使用 `SOURCE_ID` |
 
 通用私有方法：
