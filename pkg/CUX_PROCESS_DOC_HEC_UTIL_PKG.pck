@@ -22,6 +22,9 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *                                            只统计 STATUS=NEW 的在途预占，COMPLETED 发票已
    *                                            反映在标准 RCV_TRANSACTIONS.QUANTITY_BILLED 中，
    *                                            避免在预占表被二次扣减（如 BG261002519 少开 81190）。
+   *     V1.6     2026-12-28  echizen_hua      新增 RESOLVE_INVOICE_PUB_PRI_FLAG：对公单据(ATTRIBUTE12='1')
+   *                                            按供应商银行账户付款属性(IBY_EXT_BANK_ACCOUNTS.ATTRIBUTE1)
+   *                                            二次识别，若为对私('0')则返回 '0' 更新发票弹性域。
    *===============================================================*/
 
    G_PKG_NAME         CONSTANT VARCHAR2(30) := 'CUX_PROCESS_DOC_HEC_UTIL_PKG';
@@ -418,6 +421,41 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
      ===============================================================*/
    PROCEDURE RELEASE_STALE_INTERFACE_LOCKS(P_TIMEOUT_MINUTES IN NUMBER DEFAULT 120);
 
+   /*===============================================================
+     Program Name:   RESOLVE_INVOICE_PUB_PRI_FLAG
+     Author      :   echizen_hua
+     Created     :   2026-12-28
+     Purpose     :   根据供应商银行账户付款属性二次识别 AP 发票弹性域公私标识
+     Parameters  :
+                  in     P_ORIG_ATTR12        -- 接口头表原始公私标识（ATTRIBUTE12）
+                  in     P_VENDOR_ID          -- EBS 供应商 ID（AP_SUPPLIERS.VENDOR_ID）
+                  in     P_VENDOR_SITE_ID     -- EBS 供应商地点 ID，可为空
+                  in     P_BANK_ACCOUNT_NUM   -- 收款银行账号
+                  in     P_BANK_PARTY_ID      -- 费控传入银行 PARTY_ID，仅用于多条记录优先消歧
+                  in     P_BRANCH_PARTY_ID    -- 费控传入分行 PARTY_ID，仅用于多条记录优先消歧
+                  in     P_DOC_NUM            -- 单据号/发票号，仅用于日志定位
+                  in     P_PACKAGE_NAME       -- 调用包名，默认工具包名
+     Return      :   VARCHAR2                 -- 写入 AP_INVOICES_INTERFACE.ATTRIBUTE12 的公私标识
+     Description :   仅当接口头表原公私标识为 '1'（对公）时，沿供应商付款工具链
+                     (AP_SUPPLIERS -> IBY_EXTERNAL_PAYEES_ALL -> IBY_PMT_INSTR_USES_ALL -> IBY_EXT_BANK_ACCOUNTS)
+                     按供应商+清洗去空格后的银行账号识别付款属性(ATTRIBUTE1)。
+                     若识别为 '0'（对私），返回 '0' 并记录日志；未命中、属性为空、仍为 '1' 或查询异常时
+                     保留接口原值返回，不修改接口头表，不阻断发票生成。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-12-28   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION RESOLVE_INVOICE_PUB_PRI_FLAG(P_ORIG_ATTR12      IN VARCHAR2,
+                                         P_VENDOR_ID        IN NUMBER,
+                                         P_VENDOR_SITE_ID   IN NUMBER DEFAULT NULL,
+                                         P_BANK_ACCOUNT_NUM IN VARCHAR2,
+                                         P_BANK_PARTY_ID    IN NUMBER DEFAULT NULL,
+                                         P_BRANCH_PARTY_ID  IN NUMBER DEFAULT NULL,
+                                         P_DOC_NUM          IN VARCHAR2 DEFAULT NULL,
+                                         P_PACKAGE_NAME     IN VARCHAR2 DEFAULT G_PKG_NAME)
+      RETURN VARCHAR2;
+
 END CUX_PROCESS_DOC_HEC_UTIL_PKG;
 /
 
@@ -436,6 +474,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-09  echizen_hua      Created，第一阶段仅新增工具包，
    *                                            不替换 CUX_PROCESS_DOC_HEC_PCK 调用。
+   *     V1.6     2026-12-28  echizen_hua      新增 RESOLVE_INVOICE_PUB_PRI_FLAG：对公单据按供应商银行账户
+   *                                            付款属性二次识别对私标识。
    *===============================================================*/
 
    PROCEDURE LOG_MSG(P_MSG          IN VARCHAR2,
@@ -1750,5 +1790,192 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_UTIL_PKG" IS
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '释放 HEC 超时中间表锁失败：' || SQLCODE || SQLERRM ||
                     '，Backtrace=' || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE, P_MODULE => 'RELEASE_STALE_INTERFACE_LOCKS', P_PACKAGE_NAME => G_PKG_NAME);
       END RELEASE_STALE_INTERFACE_LOCKS;
+
+   /*===============================================================
+     Program Name:   RESOLVE_INVOICE_PUB_PRI_FLAG
+     Author      :   echizen_hua
+     Created     :   2026-12-28
+     Purpose     :   根据供应商银行账户付款属性二次识别 AP 发票弹性域公私标识
+     Parameters  :
+                  in     P_ORIG_ATTR12        -- 接口头表原始公私标识（ATTRIBUTE12）
+                  in     P_VENDOR_ID          -- EBS 供应商 ID（AP_SUPPLIERS.VENDOR_ID）
+                  in     P_VENDOR_SITE_ID     -- EBS 供应商地点 ID，可为空
+                  in     P_BANK_ACCOUNT_NUM   -- 收款银行账号
+                  in     P_BANK_PARTY_ID      -- 费控传入银行 PARTY_ID，仅用于多条记录优先消歧
+                  in     P_BRANCH_PARTY_ID    -- 费控传入分行 PARTY_ID，仅用于多条记录优先消歧
+                  in     P_DOC_NUM            -- 单据号/发票号，仅用于日志定位
+                  in     P_PACKAGE_NAME       -- 调用包名，默认工具包名
+     Return      :   VARCHAR2                 -- 写入 AP_INVOICES_INTERFACE.ATTRIBUTE12 的公私标识
+     Description :   仅对接口头表 ATTRIBUTE12='1'（对公）的单据，按当前供应商及收款银行账号
+                     反查 IBY_EXT_BANK_ACCOUNTS.ATTRIBUTE1（付款属性，值集 1018640：0=对私、1=对公）；
+                     当且仅当识别为 '0' 时返回 '0' 更新发票弹性域，其余场景兜底保留原值。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-12-28   echizen_hua       Creation
+   ===============================================================*/
+   FUNCTION RESOLVE_INVOICE_PUB_PRI_FLAG(P_ORIG_ATTR12      IN VARCHAR2,
+                                         P_VENDOR_ID        IN NUMBER,
+                                         P_VENDOR_SITE_ID   IN NUMBER DEFAULT NULL,
+                                         P_BANK_ACCOUNT_NUM IN VARCHAR2,
+                                         P_BANK_PARTY_ID    IN NUMBER DEFAULT NULL,
+                                         P_BRANCH_PARTY_ID  IN NUMBER DEFAULT NULL,
+                                         P_DOC_NUM          IN VARCHAR2 DEFAULT NULL,
+                                         P_PACKAGE_NAME     IN VARCHAR2 DEFAULT G_PKG_NAME)
+      RETURN VARCHAR2 IS
+      L_MODULE              CONSTANT VARCHAR2(40) := 'RESOLVE_INVOICE_PUB_PRI_FLAG';
+      L_CALLER_PKG          VARCHAR2(50) := NVL(P_PACKAGE_NAME, G_PKG_NAME);
+      L_ORIG_TRIM           VARCHAR2(150) := TRIM(P_ORIG_ATTR12);
+      L_ACCT_NORM           VARCHAR2(240);
+      L_EXT_BANK_ACCOUNT_ID NUMBER;
+      L_BANK_ATTR1          VARCHAR2(150);
+      L_IS_ACTIVE_FLAG      NUMBER;
+   BEGIN
+      -- 1. 入口判定：仅当接口原公私标识为 '1'（对公）时才执行银行账户二次识别；员工单('0')或空值原样返回。
+      IF NVL(L_ORIG_TRIM, '#') <> '1' THEN
+         RETURN P_ORIG_ATTR12;
+      END IF;
+
+      -- 1.1 规范化收款银行账号：去除首尾空白、空格、制表符及回车换行，避免格式空白导致匹配失败。
+      L_ACCT_NORM := TRIM(REPLACE(REPLACE(REPLACE(REPLACE(P_BANK_ACCOUNT_NUM, ' ', ''), CHR(9), ''), CHR(13), ''), CHR(10), ''));
+
+      -- 1.2 供应商 ID 或银行账号为空时无法绑定供应商银行账户，记录跟踪日志并保留原标识 '1'。
+      IF P_VENDOR_ID IS NULL OR L_ACCT_NORM IS NULL THEN
+         LOG_MSG(P_MSG          => '对公单据缺少供应商ID或收款银行账号，跳过银行付款属性二次识别，保留原公私标识=' ||
+                                   NVL(P_ORIG_ATTR12, 'NULL') ||
+                                   '，DOC_NUM=' || NVL(P_DOC_NUM, 'NULL') ||
+                                   '，VENDOR_ID=' || NVL(TO_CHAR(P_VENDOR_ID), 'NULL') ||
+                                   '，BANK_ACCOUNT=' || NVL(P_BANK_ACCOUNT_NUM, 'NULL'),
+                 P_MODULE       => L_MODULE,
+                 P_PACKAGE_NAME => L_CALLER_PKG);
+         RETURN P_ORIG_ATTR12;
+      END IF;
+
+      -- 2. 按当前供应商 + 银行账号沿与主数据同步同源的付款工具链查询 IBY_EXT_BANK_ACCOUNTS.ATTRIBUTE1。
+      --    限定当前供应商(APS.VENDOR_ID = P_VENDOR_ID)防止全库跨供应商同账号串用；
+      --    多条候选按“有效期内 > 非空付款属性 > 供应商头层 > 匹配分行/银行 > 优先级 > 最近更新”确定性消歧。
+      BEGIN
+         SELECT EXT_BANK_ACCOUNT_ID,
+                BANK_ATTR1,
+                IS_ACTIVE_FLAG
+           INTO L_EXT_BANK_ACCOUNT_ID,
+                L_BANK_ATTR1,
+                L_IS_ACTIVE_FLAG
+           FROM (SELECT IEBA.EXT_BANK_ACCOUNT_ID,
+                        TRIM(IEBA.ATTRIBUTE1) BANK_ATTR1,
+                        CASE
+                           WHEN (PIU.END_DATE IS NULL OR TRUNC(PIU.END_DATE) >= TRUNC(SYSDATE))
+                            AND (IEP.INACTIVE_DATE IS NULL OR TRUNC(IEP.INACTIVE_DATE) >= TRUNC(SYSDATE))
+                            AND (IEBA.END_DATE IS NULL OR TRUNC(IEBA.END_DATE) >= TRUNC(SYSDATE))
+                            AND (PIU.START_DATE IS NULL OR TRUNC(PIU.START_DATE) <= TRUNC(SYSDATE))
+                            AND (IEBA.START_DATE IS NULL OR TRUNC(IEBA.START_DATE) <= TRUNC(SYSDATE)) THEN
+                            1
+                           ELSE
+                            0
+                        END IS_ACTIVE_FLAG
+                   FROM AP_SUPPLIERS            APS,
+                        IBY_EXTERNAL_PAYEES_ALL IEP,
+                        IBY_PMT_INSTR_USES_ALL  PIU,
+                        IBY_EXT_BANK_ACCOUNTS   IEBA
+                  WHERE APS.VENDOR_ID = P_VENDOR_ID
+                    AND IEP.PAYEE_PARTY_ID = APS.PARTY_ID
+                    AND IEP.PAYMENT_FUNCTION = 'PAYABLES_DISB'
+                    AND PIU.EXT_PMT_PARTY_ID = IEP.EXT_PAYEE_ID
+                    AND PIU.INSTRUMENT_TYPE = 'BANKACCOUNT'
+                    AND PIU.PAYMENT_FLOW = 'DISBURSEMENTS'
+                    AND IEBA.EXT_BANK_ACCOUNT_ID = PIU.INSTRUMENT_ID
+                    AND (IEP.SUPPLIER_SITE_ID IS NULL OR
+                        (P_VENDOR_SITE_ID IS NOT NULL AND IEP.SUPPLIER_SITE_ID = P_VENDOR_SITE_ID))
+                    AND (REPLACE(TRIM(IEBA.BANK_ACCOUNT_NUM), ' ', '') = L_ACCT_NORM OR
+                        (IEBA.BANK_ACCOUNT_NUM_ELECTRONIC IS NOT NULL AND
+                         REPLACE(TRIM(IEBA.BANK_ACCOUNT_NUM_ELECTRONIC), ' ', '') = L_ACCT_NORM))
+                  ORDER BY CASE
+                              WHEN (PIU.END_DATE IS NULL OR TRUNC(PIU.END_DATE) >= TRUNC(SYSDATE))
+                               AND (IEP.INACTIVE_DATE IS NULL OR TRUNC(IEP.INACTIVE_DATE) >= TRUNC(SYSDATE))
+                               AND (IEBA.END_DATE IS NULL OR TRUNC(IEBA.END_DATE) >= TRUNC(SYSDATE))
+                               AND (PIU.START_DATE IS NULL OR TRUNC(PIU.START_DATE) <= TRUNC(SYSDATE))
+                               AND (IEBA.START_DATE IS NULL OR TRUNC(IEBA.START_DATE) <= TRUNC(SYSDATE)) THEN
+                               0
+                              ELSE
+                               1
+                           END,
+                           CASE
+                              WHEN TRIM(IEBA.ATTRIBUTE1) IN ('0', '1') THEN
+                               0
+                              ELSE
+                               1
+                           END,
+                           CASE
+                              WHEN IEP.SUPPLIER_SITE_ID IS NULL THEN
+                               0
+                              ELSE
+                               1
+                           END,
+                           CASE
+                              WHEN P_BRANCH_PARTY_ID IS NOT NULL AND IEBA.BRANCH_ID = P_BRANCH_PARTY_ID THEN
+                               0
+                              ELSE
+                               1
+                           END,
+                           CASE
+                              WHEN P_BANK_PARTY_ID IS NOT NULL AND IEBA.BANK_ID = P_BANK_PARTY_ID THEN
+                               0
+                              ELSE
+                               1
+                           END,
+                           PIU.ORDER_OF_PREFERENCE ASC NULLS LAST,
+                           IEBA.LAST_UPDATE_DATE DESC NULLS LAST,
+                           IEBA.EXT_BANK_ACCOUNT_ID DESC)
+          WHERE ROWNUM = 1;
+      EXCEPTION
+         -- 2.1 未匹配到当前供应商下该银行账号时，兜底保留原公私标识 '1' 并记日志。
+         WHEN NO_DATA_FOUND THEN
+            LOG_MSG(P_MSG          => '未在当前供应商银行账户中匹配到该账号，保留原公私标识=' ||
+                                      P_ORIG_ATTR12 ||
+                                      '，DOC_NUM=' || NVL(P_DOC_NUM, 'NULL') ||
+                                      '，VENDOR_ID=' || P_VENDOR_ID ||
+                                      '，BANK_ACCOUNT=' || L_ACCT_NORM,
+                    P_MODULE       => L_MODULE,
+                    P_PACKAGE_NAME => L_CALLER_PKG);
+            RETURN P_ORIG_ATTR12;
+      END;
+
+      -- 3. 命中银行账户后按付款属性判定：仅当付款属性为 '0'（对私）时更新为 '0'；否则维持原值 '1'。
+      IF L_BANK_ATTR1 = '0' THEN
+         LOG_MSG(P_MSG          => '发票弹性域公私标识二次识别命中对私账户，已由 1 更新为 0（对私），DOC_NUM=' ||
+                                   NVL(P_DOC_NUM, 'NULL') ||
+                                   '，VENDOR_ID=' || P_VENDOR_ID ||
+                                   '，BANK_ACCOUNT=' || L_ACCT_NORM ||
+                                   '，EXT_BANK_ACCOUNT_ID=' || L_EXT_BANK_ACCOUNT_ID ||
+                                   '，ACTIVE_FLAG=' || L_IS_ACTIVE_FLAG,
+                 P_MODULE       => L_MODULE,
+                 P_PACKAGE_NAME => L_CALLER_PKG);
+         RETURN '0';
+      END IF;
+
+      -- 3.1 银行账户付款属性为 '1'（对公）或为空/其它值时，保留原公私标识不变并记录核对日志。
+      LOG_MSG(P_MSG          => '发票弹性域公私标识二次识别维持原值=' || P_ORIG_ATTR12 ||
+                                '，银行付款属性=' || NVL(L_BANK_ATTR1, 'NULL') ||
+                                '，DOC_NUM=' || NVL(P_DOC_NUM, 'NULL') ||
+                                '，VENDOR_ID=' || P_VENDOR_ID ||
+                                '，BANK_ACCOUNT=' || L_ACCT_NORM ||
+                                '，EXT_BANK_ACCOUNT_ID=' || L_EXT_BANK_ACCOUNT_ID ||
+                                '，ACTIVE_FLAG=' || L_IS_ACTIVE_FLAG,
+              P_MODULE       => L_MODULE,
+              P_PACKAGE_NAME => L_CALLER_PKG);
+      RETURN P_ORIG_ATTR12;
+   EXCEPTION
+      -- 4. 非阻断兜底：任何意外查询异常均只记录日志并返回接口原值，不影响 AP 发票生成主流程。
+      WHEN OTHERS THEN
+         LOG_MSG(P_MSG          => '发票弹性域公私标识二次识别异常，兜底保留原值=' ||
+                                   NVL(P_ORIG_ATTR12, 'NULL') ||
+                                   '，DOC_NUM=' || NVL(P_DOC_NUM, 'NULL') ||
+                                   '，VENDOR_ID=' || NVL(TO_CHAR(P_VENDOR_ID), 'NULL') ||
+                                   '，BANK_ACCOUNT=' || NVL(P_BANK_ACCOUNT_NUM, 'NULL') ||
+                                   '，错误=' || SQLCODE || SQLERRM,
+                 P_MODULE       => L_MODULE,
+                 P_PACKAGE_NAME => L_CALLER_PKG);
+         RETURN P_ORIG_ATTR12;
+   END RESOLVE_INVOICE_PUB_PRI_FLAG;
 END CUX_PROCESS_DOC_HEC_UTIL_PKG;
 /

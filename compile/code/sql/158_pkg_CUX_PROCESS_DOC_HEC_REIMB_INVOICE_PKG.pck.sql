@@ -49,6 +49,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *     V4.2     2026-09-28  liguanhua        应付发票生成接口中 INVOICE_DATE、GOODS_RECEIVED_DATE、INVOICE_RECEIVED_DATE、TERMS_DATE 赋值逻辑与 GL_DATE 对齐取 R_INVOICES_H.GL_DATE。
    *     V4.3     2026-10-09  liguanhua        0金额发票无需传入付款计划，放开前置校验直接生成发票；标准程序自动生成0金额计划行，后置跳过自定义付款计划创建。
    *     V4.4     2026-10-28  liguanhua        GET_AUTO_RETURN_LINES 增加有效可用量过滤：自动模式排除已被历史/并发单据完全占用的退货候选(QUANTITY - OCC_NEG_QTY <= 0)，避免重叠期间历史退货误计入期望退货数引发 1047 报错。
+   *     V4.5     2026-11-05  liguanhua        PO 匹配行写入 AP_INVOICE_LINES_INTERFACE.DESCRIPTION 优先取 PO 行摘要(PO_LINES_ALL.ITEM_DESCRIPTION)，为空时兜底取 HEC 行描述。
+   *     V4.6     2026-12-28  echizen_hua      写入 AP_INVOICES_INTERFACE.ATTRIBUTE12 时，对公单据(ATTRIBUTE12='1')调用 CUX_PROCESS_DOC_HEC_UTIL_PKG.RESOLVE_INVOICE_PUB_PRI_FLAG 按供应商银行账户付款属性二次识别，对私('0')时自动更新发票弹性域公私标识，接口头表原值保持不变。
    *===============================================================*/
 
 /*===============================================================
@@ -2208,6 +2210,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
      --------  ----------   ---------------   --------------------
      V1.0      2026-07-15   liguanhua         Creation
      V4.3      2026-10-09   liguanhua         0金额发票跳过付款计划校验与后置创建
+     V4.5      2026-11-05   liguanhua         PO匹配行DESCRIPTION优先取PO行摘要(ITEM_DESCRIPTION)
+     V4.6      2026-12-28   echizen_hua       对公单据按供应商银行账户付款属性二次识别发票弹性域公私标识(ATTRIBUTE12)
    ===============================================================*/
    PROCEDURE PROCESS_ONE_REIMB_INVOICE(RETCODE                OUT VARCHAR2,
                                        ERRBUF                 OUT VARCHAR2,
@@ -2334,6 +2338,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       L_USER_ERROR_MSG        VARCHAR2(4000);  -- 费控用户编码解析失败原因
       L_DEDPAY_CUSTOMER_CODE  VARCHAR2(150);   -- V3.3 抵充货款客户编码：供应商名称精确匹配客户，写 AP 接口 ATTRIBUTE15
       L_DEDPAY_MATCH_MSG      VARCHAR2(1000);  -- V3.3 抵充货款客户匹配差异信息（多码/无码/异常留痕）
+      L_INVOICE_ATTRIBUTE12   VARCHAR2(150);   -- V4.6 写入 AP 发票头的公私标识（对公单按银行账户付款属性二次识别）
       L_NEG_PRECHECK_FAIL_LINE_ID NUMBER;      -- V1.9/V2.0 负数预检失败的 HEC 行 ID
       L_NEG_PRECHECK_ERROR_CODE   VARCHAR2(10); -- V2.0 预检错误码 1045/1046
       L_SESSION_KEY               VARCHAR2(40); -- V2.0 会话拟开账本键：RT_ID
@@ -4189,6 +4194,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
 
                   L_VALID_RT_COUNT := L_VALID_RT_COUNT + 1;
                   V_LINE_NO        := V_LINE_NO + 1;
+                  -- 12.A.2.3.1 V4.5：PO 匹配行写入 AP 接口表，摘要列(DESCRIPTION)优先取对应 PO 行摘要(ITEM_DESCRIPTION)，为空时兜底取 HEC 行描述
                   BEGIN
                      INSERT INTO AP_INVOICE_LINES_INTERFACE
                         (ATTRIBUTE11,
@@ -4234,7 +4240,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                          'ITEM',
                          L_AMOUNT_OUT,
                          R_INVOICES_H.GL_DATE,
-                         SUBSTRB(R_INVOICES_L.DESCRIPTION, 1, 200),
+                         NVL(L_RECEIPT_LINES(I).ITEM_DESCRIPTION, SUBSTRB(R_INVOICES_L.DESCRIPTION, 1, 200)),
                          'R',
                          L_RECEIPT_LINES(I).PO_HEADER_ID,
                          L_RECEIPT_LINES(I).PO_LINE_ID,
@@ -4604,6 +4610,20 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
             END IF;
          END IF;
 
+         -- 12.2 V4.6 2026-12-28 echizen_hua:
+         --      对公支付单/报销单(ATTRIBUTE12='1')写入 AP 发票弹性域前，按当前供应商及收款银行账号
+         --      识别 EBS 银行账户付款属性(IBY_EXT_BANK_ACCOUNTS.ATTRIBUTE1)；若为对私('0')则更新为 '0'。
+         --      仅影响 AP 发票头弹性域(AP_INVOICES_INTERFACE.ATTRIBUTE12)，接口头表 CUX_REIMB_INVOICE_H.ATTRIBUTE12 原值保持不变。
+         L_INVOICE_ATTRIBUTE12 := CUX_PROCESS_DOC_HEC_UTIL_PKG.RESOLVE_INVOICE_PUB_PRI_FLAG(
+            P_ORIG_ATTR12      => R_INVOICES_H.ATTRIBUTE12,
+            P_VENDOR_ID        => L_VENDOR_ID,
+            P_VENDOR_SITE_ID   => L_VENDOR_SITE_ID,
+            P_BANK_ACCOUNT_NUM => CASE WHEN V_BUDGET_DETAIL_PROFILE = 'Y' THEN NULL ELSE R_INVOICES_H.OPP_ACCOUNT_CODE END,
+            P_BANK_PARTY_ID    => R_INVOICES_H.ERP_BANK_PARTY_ID,
+            P_BRANCH_PARTY_ID  => R_INVOICES_H.ERP_BRANCH_PARTY_ID,
+            P_DOC_NUM          => R_INVOICES_H.INVOICE_NUM,
+            P_PACKAGE_NAME     => G_PKG_NAME);
+
          BEGIN
             INSERT INTO AP_INVOICES_INTERFACE
                (INVOICE_ID,
@@ -4701,7 +4721,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                 R_INVOICES_H.ATTRIBUTE9,
                 R_INVOICES_H.ATTRIBUTE10,
                 CASE WHEN V_BUDGET_DETAIL_PROFILE = 'Y' THEN NULL ELSE R_INVOICES_H.ATTRIBUTE18 END,
-                R_INVOICES_H.ATTRIBUTE12,
+                -- V4.6 2026-12-28 echizen_hua: 公私标识取银行账户付款属性二次识别结果
+                L_INVOICE_ATTRIBUTE12,
                 -- V3.3 抵充货款客户编码：供应商名称精确匹配结果，多码/无码为 NULL，财务补录后由收款单请求读取
                 L_DEDPAY_CUSTOMER_CODE);
          -- 异常分支统一记录错误并回写状态，避免失败原因丢失。
