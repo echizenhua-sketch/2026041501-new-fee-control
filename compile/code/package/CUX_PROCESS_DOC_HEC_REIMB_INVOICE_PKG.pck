@@ -124,6 +124,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
    *    Author      :   liguanhua
    *    Date        :   2026-07-15
    *    Purpose     :   HEC 应付发票业务流实现。
+   *    Update History
+   *    Version     Date          Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V4.7     2026-12-29  echizen_hua      新增 CLEAN_PO_SESSION_GT，在 AP 标准导入前后及单张发票处理结束兜底清理会话级临时表 PO_SESSION_GT，防范 Oracle 标准包 PO_AP_INVOICE_MATCH_GRP.GET_AMOUNT_TO_RETAIN 异常未清理导致的跨单 O(K^2) 雪崩。
    *===============================================================*/
 
    -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
@@ -202,6 +206,57 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
       -- 返回统一锁请求号，供 FREEZE/UPDATE/RELEASE 三段链路使用。
       RETURN L_REQUEST_ID;
    END GET_REIMB_LOCK_REQUEST_ID;
+
+   /*===============================================================
+     Program Name:   CLEAN_PO_SESSION_GT
+     Author      :   echizen_hua
+     Created     :   2026-12-29
+     Purpose     :   清理当前会话级临时表 PO_SESSION_GT 残留记录
+     Parameters  :
+                  in     P_SCENE                -- 清理触发场景描述
+                  in     P_INVOICE_INTERFACE_ID -- 接口头 ID（可选，仅用于日志定位）
+                  in     P_INVOICE_NUM          -- 发票编号（可选，仅用于日志定位）
+     Return      :   无
+     Description :   Oracle 标准包 PO_AP_INVOICE_MATCH_GRP.GET_AMOUNT_TO_RETAIN
+                     在异常退出时未清理会话级全局临时表 PO_SESSION_GT（SYS$SESSION），
+                     在 ALL/多单同会话场景下会导致残留行跨单累积并引发 O(K^2) 性能雪崩。
+                     本方法在调用 AP 导入前后及单票处理结束时兜底清空 PO_SESSION_GT，
+                     不执行 COMMIT，避免改变外层业务事务边界。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2026-12-29   echizen_hua       Creation（V4.7 防跨单 PO_SESSION_GT 雪崩）
+   ===============================================================*/
+   PROCEDURE CLEAN_PO_SESSION_GT(P_SCENE                IN VARCHAR2,
+                                 P_INVOICE_INTERFACE_ID IN NUMBER DEFAULT NULL,
+                                 P_INVOICE_NUM          IN VARCHAR2 DEFAULT NULL) IS
+      L_DEL_CNT NUMBER := 0;
+   BEGIN
+      -- 1. 清理当前会话 PO_SESSION_GT 残留记录，仅影响当前会话临时表，不提交外层事务。
+      DELETE FROM PO_SESSION_GT;
+      L_DEL_CNT := SQL%ROWCOUNT;
+
+      -- 2. 仅在实际清理到残留脏行时输出诊断日志，便于生产观测泄漏触发频次且不刷普通费用单日志。
+      IF L_DEL_CNT > 0 THEN
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => 'V4.7 清理会话级临时表 PO_SESSION_GT 完成，场景=' || NVL(P_SCENE, 'UNSPECIFIED') ||
+                     '，INVOICE_INTERFACE_ID=' || NVL(TO_CHAR(P_INVOICE_INTERFACE_ID), 'NULL') ||
+                     '，INVOICE_NUM=' || NVL(P_INVOICE_NUM, 'NULL') ||
+                     '，清理行数=' || TO_CHAR(L_DEL_CNT),
+            P_MODULE => 'CLEAN_PO_SESSION_GT',
+            P_PACKAGE_NAME => G_PKG_NAME);
+      END IF;
+   EXCEPTION
+      WHEN OTHERS THEN
+         -- 3. 清理异常仅记录警告日志，不阻断主发票导入与核销流程。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(
+            P_MSG => 'V4.7 清理会话级临时表 PO_SESSION_GT 异常（忽略继续），场景=' || NVL(P_SCENE, 'UNSPECIFIED') ||
+                     '，INVOICE_INTERFACE_ID=' || NVL(TO_CHAR(P_INVOICE_INTERFACE_ID), 'NULL') ||
+                     '，INVOICE_NUM=' || NVL(P_INVOICE_NUM, 'NULL') ||
+                     '，错误=' || SQLCODE || SQLERRM,
+            P_MODULE => 'CLEAN_PO_SESSION_GT',
+            P_PACKAGE_NAME => G_PKG_NAME);
+   END CLEAN_PO_SESSION_GT;
 
    PROCEDURE UPDATE_INVOICE_STATUS(P_INVOICE_INTERFACE_ID IN NUMBER,
                                    P_RETURN_STA           IN VARCHAR2,
@@ -4739,6 +4794,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
          -- 执行当前业务步骤，后续根据返回结果继续处理。
          CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => '开始提交标准API创建发票', P_PACKAGE_NAME => G_PKG_NAME);
 
+         -- 12.9 V4.7 防跨单雪崩：进入 AP 标准导入前先清空会话级临时表 PO_SESSION_GT。
+         CLEAN_PO_SESSION_GT(P_SCENE                => 'BEFORE_IMPORT_INVOICES',
+                             P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                             P_INVOICE_NUM          => R_INVOICES_H.INVOICE_NUM);
+
          -- 13. 调用 AP 标准导入 API，从开放接口生成正式 AP 发票。
          V_CREATE_INVOICES := AP_IMPORT_INVOICES_PKG.IMPORT_INVOICES(P_BATCH_NAME           => P_BATCH_NAME,
                                                                      P_GL_DATE              => NULL,
@@ -4757,6 +4817,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                                                       P_TOTAL_INVOICE_AMOUNT => R_INVOICES_H.ENTERED_AMOUNT,
                                                                      P_PRINT_BATCH          => V_PRINT_BATCH,
                                                                      P_CALLING_SEQUENCE     => NULL);
+
+         -- 13.2 V4.7 防跨单雪崩：AP 标准导入返回后立即清空会话级临时表 PO_SESSION_GT，避免残留行带入后续验证或下一张发票。
+         CLEAN_PO_SESSION_GT(P_SCENE                => 'AFTER_IMPORT_INVOICES',
+                             P_INVOICE_INTERFACE_ID => R_INVOICES_H.INVOICE_INTERFACE_ID,
+                             P_INVOICE_NUM          => R_INVOICES_H.INVOICE_NUM);
 
          -- 14. 标准导入成功后回查 AP 发票 ID；启用税务进项时同步更新税务系统关联信息。
          IF V_CREATE_INVOICES AND V_INVOICES_CREATED != 0 THEN
@@ -5550,6 +5615,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_REIMB_INVOICE_PKG" IS
                                       P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
                                       P_BATCH_NAME           => L_EFFECTIVE_BATCH_NAME,
                                       P_LOCK_REQUEST_ID      => L_LOCK_REQUEST_ID);
+
+            -- 4.3.2 V4.7 防跨单雪崩：单张发票处理结束（含异常/早退路径）后兜底清空 PO_SESSION_GT，确保下一张发票从空表起步。
+            CLEAN_PO_SESSION_GT(P_SCENE                => 'AFTER_PROCESS_ONE_INVOICE',
+                                P_INVOICE_INTERFACE_ID => R_REIMB_INVOICE.INVOICE_INTERFACE_ID,
+                                P_INVOICE_NUM          => R_REIMB_INVOICE.INVOICE_NUM);
 
             IF NVL(V_RETCODE, '0') <> '0' THEN
                L_ERROR_CNT := L_ERROR_CNT + 1;
