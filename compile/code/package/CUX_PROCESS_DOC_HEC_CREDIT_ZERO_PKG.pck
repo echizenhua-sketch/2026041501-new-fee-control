@@ -69,6 +69,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
    *     V1.2     2026-07-31  liguanhua        付款计划方向校验排除冻结行后按合计校验。
    *     V1.3     2026-09-04  liguanhua        兼容无PO费用反冲发票类型转为EXPENSE REPORT的0金额付款。
    *     V1.4     2026-12-30  echizen_hua      移植一法人一户多币种虚拟银行严格匹配、缺失自动建户/补全(情形A/B/C/D)与单据序列兜底，AP开期校验前置并排除调整期。
+   *     V1.6     2026-12-30  echizen_hua      仅对可核实的正反票费控冻结计划随零金额付款一并解冻，失败整体回滚。
    *===============================================================*/
 
    -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
@@ -1447,6 +1448,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      Return      :   无
      Description :   按单张或批量 CREDIT 反冲发票生成 0 金额付款，付款行关联正负两张 AP 发票；
                      虚拟银行缺失或缺多币种/0金额标志时经单 OU 排他锁自治事务按标杆结构自动新建或补全。
+                     仅在正反票全部校验通过后解除原始费控冻结，解冻与付款共用单票事务。
      Update History
      Version    Date         Name             Description
      --------  ----------   ---------------   --------------------
@@ -1456,6 +1458,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
      V1.3      2026-07-31   liguanhua         付款计划方向校验排除冻结行(HOLD_FLAG=Y)后按非冻结合计校验
      V1.4      2026-09-04   liguanhua         放宽反冲发票类型校验，兼容EXPENSE REPORT发票
      V1.5      2026-12-30   echizen_hua       移植ERP包虚拟银行自动新建/补全(情形A/B/C/D)与单据序列兜底，AP期间校验前置并过滤调整期，缓存并发请求ID
+     V1.6      2026-12-30   echizen_hua       方案 B：正数票、反冲票同时校验冻结来源，付款前逐行解冻，不单独提交
    ===============================================================*/
    PROCEDURE PROCESS_CREDIT_ZERO_PAYMENT(ERRBUF         OUT NOCOPY VARCHAR2,
                                          RETCODE        OUT NOCOPY VARCHAR2,
@@ -1501,6 +1504,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
       L_SUCCESS_MSG          VARCHAR2(1000);
       L_DUP_COUNT            NUMBER;
       L_SCHEDULE_COUNT       NUMBER;
+      L_UNHOLD_COUNT         PLS_INTEGER := 0;
+      L_SAFE_COUNT           PLS_INTEGER;
       L_POS_TOTAL_REMAINING  NUMBER;
       L_CREDIT_TOTAL_REMAINING NUMBER;
       L_TOTAL_REMAINING      NUMBER;
@@ -1673,40 +1678,154 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
             END IF;
       END LOAD_AP_INVOICE;
 
+      /*===============================================================
+        Program Name:   VALIDATE_SCHEDULE_DIRECTION
+        Author      :   echizen_hua
+        Created     :   2026-06-29
+        Purpose     :   核实费控冻结来源，预判解冻后的付款计划方向
+        Parameters  :   IN P_INV_LINES   -- 当前发票已锁定的非零余额计划
+                        IN P_EXPECT_SIGN -- 正数票 1，反冲票 -1
+                        IN P_ROLE        -- 发票角色
+        Return      :   无
+        Description :   冻结行逐条核验并锁定原接口行；不改 AP，任一行不合格则整对拒绝。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.6      2026-12-30   echizen_hua       按拟解冻后的全部计划合计校验方向
+      ===============================================================*/
       PROCEDURE VALIDATE_SCHEDULE_DIRECTION(P_INV_LINES IN T_INV_TAB,
                                             P_EXPECT_SIGN IN NUMBER,
                                             P_ROLE        IN VARCHAR2) IS
+         L_LINE            T_INV_REC;
+         L_CPS_ID          CUX_PAYMENT_SCHEDULES.INTERFACE_ID%TYPE;
          L_MERGE_REMAINING NUMBER := 0;
-         L_MERGE_COUNT     NUMBER := 0;
       BEGIN
-         -- 1. 校验付款计划方向，防止异常正负余额被 0 金额付款误清。
-         -- 1.1 V1.3 对齐 CUX_PROCESS_DOC_HEC_PAY_SCHEDULE_PKG 口径：付款计划拆分产生的
-         --      冻结行(HOLD_FLAG=Y)与合并行反向属正常形态，不再按单行方向拦截；
-         --      排除冻结行后按非冻结付款计划余额合计校验方向。
+         -- 1. LOAD_AP_INVOICE 已锁定全部待付行；即使只有部分冻结，也不能跳过来源校验。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => P_ROLE || '开始校验付款计划，发票=' ||
+            P_INV_LINES(1).INVOICE_NUM || '，行数=' || P_INV_LINES.COUNT,
+            P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
          FOR I IN 1 .. P_INV_LINES.COUNT LOOP
-            IF NVL(P_INV_LINES(I).HOLD_FLAG, 'N') <> 'Y' THEN
-               L_MERGE_REMAINING := L_MERGE_REMAINING +
-                                    NVL(P_INV_LINES(I).AMOUNT_REMAINING, 0);
-               L_MERGE_COUNT     := L_MERGE_COUNT + 1;
+            L_LINE := P_INV_LINES(I);
+            IF L_LINE.HOLD_FLAG = 'Y' THEN
+               -- 1.1 费控冻结按原 CREATE 行单独生成，禁止用合并行、模糊匹配或仅凭 HOLD_FLAG 解冻。
+               --     票次非空必须一致；历史空票次也必须由同公司、同发票、唯一来源、同金额定位。
+               BEGIN
+                  SELECT CPS.INTERFACE_ID
+                    INTO L_CPS_ID
+                    FROM AP_PAYMENT_SCHEDULES_ALL APS
+                    JOIN CUX_PAYMENT_SCHEDULES CPS ON CPS.SOURCE_ID = APS.ATTRIBUTE2
+                   WHERE APS.INVOICE_ID = L_LINE.INVOICE_ID
+                     AND APS.PAYMENT_NUM = L_LINE.PAYMENT_NUM
+                     AND APS.HOLD_FLAG = 'Y'
+                     AND APS.AMOUNT_REMAINING = L_LINE.AMOUNT_REMAINING
+                     AND APS.GROSS_AMOUNT = APS.AMOUNT_REMAINING
+                     AND APS.LAST_UPDATED_BY = APS.CREATED_BY
+                     AND APS.LAST_UPDATE_DATE = APS.CREATION_DATE
+                     AND CPS.SOURCE_CODE = G_DOC_SOURCE
+                     AND CPS.ORG_ID = L_COMPANY_CODE
+                     AND CPS.EXPENSE_DOC_NUM = L_LINE.INVOICE_NUM
+                     AND (CPS.APS_PAYMENT_NUM IS NULL OR CPS.APS_PAYMENT_NUM = APS.PAYMENT_NUM)
+                     AND (CPS.VENDOR_ID IS NULL OR CPS.VENDOR_ID = L_LINE.VENDOR_ID)
+                     AND (CPS.VENDOR_SITE_ID IS NULL OR CPS.VENDOR_SITE_ID = L_LINE.VENDOR_SITE_ID)
+                     AND CPS.CURRENCY_CODE = L_LINE.CURRENCY_CODE
+                     AND CPS.PAYMENT_AMOUNT = APS.AMOUNT_REMAINING
+                     AND CPS.UPDATE_FLAG = 'N'
+                     AND CPS.FROZEN_FLAG = 'Y'
+                     AND CPS.INT_STATUS = CUX_PROCESS_DOC_HEC_UTIL_PKG.G_PAY_STATUS_SUCCESS
+                     AND CPS.PAYMENT_RESULT_STATUS IS NULL
+                     AND NOT EXISTS (SELECT 1
+                            FROM AP_PAYMENT_SCHEDULES_ALL OTHER_APS
+                           WHERE OTHER_APS.INVOICE_ID = APS.INVOICE_ID
+                             AND OTHER_APS.ATTRIBUTE2 = APS.ATTRIBUTE2
+                             AND OTHER_APS.PAYMENT_NUM <> APS.PAYMENT_NUM)
+                     FOR UPDATE OF CPS.FROZEN_FLAG NOWAIT;
+               EXCEPTION
+                  -- 1.2 找不到唯一原始冻结记录或锁被占用时，不允许付款循环清掉该行余额。
+                  WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN
+                     RAISE_APPLICATION_ERROR(-20004, P_ROLE || '无法确认唯一且未经修改的费控冻结计划，发票=' ||
+                        L_LINE.INVOICE_NUM || '，付款计划号=' || L_LINE.PAYMENT_NUM);
+                  WHEN OTHERS THEN
+                     IF SQLCODE = -54 THEN
+                        RAISE_APPLICATION_ERROR(-20003, P_ROLE || '费控冻结计划正在处理，请稍后重试，发票=' ||
+                           L_LINE.INVOICE_NUM || '，付款计划号=' || L_LINE.PAYMENT_NUM);
+                     END IF;
+                     RAISE;
+               END;
+               L_UNHOLD_COUNT := L_UNHOLD_COUNT + 1;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => P_ROLE || '拟解冻，发票=' || L_LINE.INVOICE_NUM ||
+                  '，付款计划号=' || L_LINE.PAYMENT_NUM || '，INTERFACE_ID=' || L_CPS_ID ||
+                  '，余额=' || L_LINE.AMOUNT_REMAINING, P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
             END IF;
+
+            -- 2. 已确认的冻结行按拟解冻状态计入合计；保留原始标记供付款前精确更新。
+            L_MERGE_REMAINING := L_MERGE_REMAINING + L_LINE.AMOUNT_REMAINING;
          END LOOP;
 
-         -- 1.2 全部付款计划均为冻结行时无法判定方向，按异常拦截，避免误清冻结余额。
-         IF L_MERGE_COUNT = 0 THEN
-            RAISE_APPLICATION_ERROR(-20004,
-                                    P_ROLE || '不存在非冻结待付付款计划，发票=' ||
-                                    P_INV_LINES(1).INVOICE_NUM);
-         END IF;
-
+         -- 3. 仍按合并金额判断方向，兼容同一张发票内的正负拆分行。
          IF (P_EXPECT_SIGN > 0 AND ROUND(L_MERGE_REMAINING, 2) <= 0) OR
             (P_EXPECT_SIGN < 0 AND ROUND(L_MERGE_REMAINING, 2) >= 0) THEN
-            RAISE_APPLICATION_ERROR(-20004,
-                                    P_ROLE || '非冻结付款计划合并余额方向异常，发票=' ||
-                                    P_INV_LINES(1).INVOICE_NUM ||
-                                    '，非冻结行数=' || L_MERGE_COUNT ||
-                                    '，MERGE_REMAINING=' || L_MERGE_REMAINING);
+            RAISE_APPLICATION_ERROR(-20004, P_ROLE || '付款计划合并余额方向异常，发票=' ||
+               P_INV_LINES(1).INVOICE_NUM || '，行数=' || P_INV_LINES.COUNT || '，MERGE_REMAINING=' || L_MERGE_REMAINING);
          END IF;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => P_ROLE || '付款计划校验完成，发票=' ||
+            P_INV_LINES(1).INVOICE_NUM || '，合计余额=' || L_MERGE_REMAINING,
+            P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
       END VALIDATE_SCHEDULE_DIRECTION;
+
+      /*===============================================================
+        Program Name:   RELEASE_HEC_HOLDS
+        Author      :   echizen_hua
+        Created     :   2026-12-30
+        Purpose     :   解除本次零金额付款已核准的费控冻结计划
+        Parameters  :   IN P_INV_LINES -- 已锁定并完成来源校验的付款计划
+        Return      :   无
+        Description :   不改金额、不拆行、不提交；任何失败由单票外层回滚后写错。
+        Update History
+        Version    Date         Name             Description
+        --------  ----------   ---------------   --------------------
+        V1.6      2026-12-30   echizen_hua       Creation
+      ===============================================================*/
+      PROCEDURE RELEASE_HEC_HOLDS(P_INV_LINES IN T_INV_TAB) IS
+         L_LINE T_INV_REC;
+      BEGIN
+         -- 1. 仅更新锁内读到的冻结行，不处理已付清行或新出现的计划。
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始解冻零付计划，发票=' || P_INV_LINES(1).INVOICE_NUM,
+            P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+         FOR I IN 1 .. P_INV_LINES.COUNT LOOP
+            L_LINE := P_INV_LINES(I);
+            IF L_LINE.HOLD_FLAG = 'Y' THEN
+               -- 1.1 按原发票 ID、票次和余额更新；复核资金占用和未释放暂挂。
+               UPDATE AP_PAYMENT_SCHEDULES_ALL APS
+                  SET APS.HOLD_FLAG         = 'N',
+                      APS.LAST_UPDATE_DATE  = SYSDATE,
+                      APS.LAST_UPDATED_BY   = FND_GLOBAL.USER_ID,
+                      APS.LAST_UPDATE_LOGIN = FND_GLOBAL.LOGIN_ID
+                WHERE APS.INVOICE_ID = L_LINE.INVOICE_ID
+                  AND APS.PAYMENT_NUM = L_LINE.PAYMENT_NUM
+                  AND APS.HOLD_FLAG = 'Y'
+                  AND APS.AMOUNT_REMAINING = L_LINE.AMOUNT_REMAINING
+                  AND APS.AMOUNT_REMAINING <> 0
+                  AND APS.PAYMENT_STATUS_FLAG = 'N'
+                  AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+                  AND APS.CHECKRUN_ID IS NULL
+                  AND APS.IBY_HOLD_REASON IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM AP_HOLDS_ALL AH
+                                   WHERE AH.INVOICE_ID IN (L_POS_INV.INVOICE_ID, L_CREDIT_INV.INVOICE_ID)
+                                     AND AH.RELEASE_LOOKUP_CODE IS NULL);
+
+               -- 1.2 此处不可调用会提交状态的 RAISE_ERROR，须先回滚双方已解冻的行。
+               IF SQL%ROWCOUNT <> 1 THEN
+                  RAISE_APPLICATION_ERROR(-20006, '冻结计划状态或余额已变化，发票=' ||
+                     L_LINE.INVOICE_NUM || '，付款计划号=' || L_LINE.PAYMENT_NUM);
+               END IF;
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '零付计划已解冻待提交，发票=' ||
+                  L_LINE.INVOICE_NUM || '，付款计划号=' || L_LINE.PAYMENT_NUM || '，余额=' || L_LINE.AMOUNT_REMAINING,
+                  P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+            END IF;
+         END LOOP;
+         CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '零付计划解冻检查结束，发票=' || P_INV_LINES(1).INVOICE_NUM,
+            P_MODULE => L_API_NAME, P_PACKAGE_NAME => G_PKG_NAME);
+      END RELEASE_HEC_HOLDS;
 
       PROCEDURE VALIDATE_NO_PREPAY_DISTS(P_INV IN T_INV_REC,
                                          P_ROLE IN VARCHAR2) IS
@@ -2117,6 +2236,32 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
          RETURN;
       END IF;
 
+      -- 4.5 仅对需要解冻的发票对加严校验。付款会遍历双方全部非零余额行，不能遗漏混合计划中的非冻结行。
+      IF L_UNHOLD_COUNT > 0 THEN
+         SELECT COUNT(*)
+           INTO L_SAFE_COUNT
+           FROM AP_PAYMENT_SCHEDULES_ALL APS
+           JOIN AP_INVOICES_ALL AI ON AI.INVOICE_ID = APS.INVOICE_ID
+          WHERE APS.INVOICE_ID IN (L_POS_INV.INVOICE_ID, L_CREDIT_INV.INVOICE_ID)
+            AND AI.ORG_ID = L_ORG_ID
+            AND APS.ORG_ID = AI.ORG_ID
+            AND AI.SOURCE = CUX_PROCESS_DOC_HEC_UTIL_PKG.G_AP_IMPORT_SOURCE
+            AND AI.CANCELLED_DATE IS NULL
+            AND APS.AMOUNT_REMAINING <> 0
+            AND APS.PAYMENT_STATUS_FLAG = 'N'
+            AND NVL(APS.ATTRIBUTE1, 'N') = 'N'
+            AND APS.CHECKRUN_ID IS NULL
+            AND APS.IBY_HOLD_REASON IS NULL
+            AND NOT EXISTS (SELECT 1 FROM AP_HOLDS_ALL AH
+                             WHERE AH.INVOICE_ID = AI.INVOICE_ID
+                               AND AH.RELEASE_LOOKUP_CODE IS NULL);
+         IF L_SAFE_COUNT <> L_SCHEDULE_COUNT THEN
+            RAISE_APPLICATION_ERROR(-20006, '不能自动解冻：请核查发票来源、暂挂、已支付或资金占用，正数票=' ||
+               L_POSITIVE_INVOICE_NUM || '，反冲票=' || L_INVOICE_NUM || '，可用/待付行数=' ||
+               L_SAFE_COUNT || '/' || L_SCHEDULE_COUNT);
+         END IF;
+      END IF;
+
       -- 5. 重复防护：正数发票或反冲发票只要仍存在本功能有效（未作废）0金额付款，即禁止再次处理。
       --    已 VOIDED 的历史付款允许重跑，避免作废后无法重新生成。
       SELECT COUNT(1)
@@ -2231,6 +2376,12 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
       SELECT AP_CHECKS_S.NEXTVAL INTO L_CHECK_ID FROM DUAL;
       SELECT CUX_AP_CHECK_NUMBER_S.NEXTVAL INTO L_CHECK_NUMBER FROM DUAL;
       SELECT IBY_PAYMENTS_ALL_S.NEXTVAL INTO L_PAYMENT_ID FROM DUAL;
+
+      -- 7.1 所有可能回写并提交错误状态的前置校验已经结束。解冻和付款同事务，异常统一回滚。
+      IF L_UNHOLD_COUNT > 0 THEN
+         RELEASE_HEC_HOLDS(L_POS_INV_LINES);
+         RELEASE_HEC_HOLDS(L_CREDIT_INV_LINES);
+      END IF;
 
       INSERT INTO AP_CHECKS_ALL
         (AMOUNT,
@@ -2415,6 +2566,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_CREDIT_ZERO_PKG" IS
 
       L_SUCCESS_MSG := SUBSTRB('反冲发票0金额付款创建成功，CHECK_ID=' ||
                                L_CHECK_ID || '，CHECK_NUMBER=' || L_CHECK_NUMBER ||
+                               CASE WHEN L_UNHOLD_COUNT > 0 THEN '，费控解冻行数=' || L_UNHOLD_COUNT END ||
                                CASE
                                   WHEN L_AUTO_BANK_FLAG = 'Y' THEN '，自动建户/补全=' || L_AUTO_BANK_MSG
                                   ELSE ''
