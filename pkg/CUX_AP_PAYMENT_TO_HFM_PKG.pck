@@ -18,6 +18,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
       1.02  2026-09-09  echizen_hua  修复远端DBLink INSERT调用本地函数引发ORA-00904
       1.03  2026-09-23  echizen_hua  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
       1.04  2026-09-29  liguanhua    恢复费控冻结付款行门禁；新增费控付款计划行级关联门禁 CHECK_HEC_SCHEDULE_LINK
+      1.05  2026-12-30  liguanhua    新增费控反冲发票门禁 CHECK_HEC_CREDIT_REVERSAL，推送资金前校验接口表是否存在未取消反冲发票
   ==================================================*/
 
   /*==================================================
@@ -50,6 +51,8 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
   *     V1.5     2026-09-09   ECHIZEN_HUA     银行联行号清洗：游标提取、反查与写入资金接口表处清洗不可见空白字符(Tab/空格/换行)
   *     V1.6     2026-09-29   LIGUANHUA       费控付款计划行级关联门禁：关联缺失即拦截（fail-closed），快码 CUX_AP_SCHE_HFM_NOLINK_EXC 人工放行；
   *                                           恢复 2026-09-16 费控冻结付款行门禁（PROD 2026-09-23 发布时丢失）
+  *     V1.7     2026-12-30   LIGUANHUA       费控反冲发票门禁：新增 CHECK_HEC_CREDIT_REVERSAL，推送资金前校验接口表 CUX_REIMB_INVOICE_H(N_HEC/CREDIT)
+  *                                           是否存在未取消的对应反冲发票，存在则拦截不推送资金（fail-closed）
   ===============================================================*/
 
   /*===============================================================
@@ -91,6 +94,33 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
   FUNCTION CHECK_HEC_SCHEDULE_LINK(P_INVOICE_NUM IN VARCHAR2,
                                    P_PAYMENT_NUM IN NUMBER,
                                    P_ATTRIBUTE2  IN VARCHAR2) RETURN VARCHAR2;
+
+  /*===============================================================
+    Program Name:   CHECK_HEC_CREDIT_REVERSAL
+    Author      :   liguanhua
+    Created     :   2026-12-30
+    Purpose     :   费控反冲发票门禁：校验推送资金前接口表是否存在未取消的反冲发票
+    Parameters  :
+                 in     P_ORG_ID             -- AP 发票业务实体 ID (AP_INVOICES_ALL.ORG_ID)
+                 in     P_INVOICE_NUM        -- AP 原发票编号 (AP_INVOICES_ALL.INVOICE_NUM)
+                 out    X_CREDIT_INVOICE_NUM -- 命中的反冲发票编号（未命中返回 NULL）
+                 out    X_CREDIT_STATUS      -- 命中的反冲发票接口表状态（未命中返回 NULL）
+    Return      :   Y -- 接口表无有效反冲发票，允许推送资金付款
+                    N -- 接口表存在有效反冲发票（或校验异常 fail-closed），禁止推送资金付款
+    Description :   主查 CUX_REIMB_INVOICE_H 中 SOURCE='N_HEC' 且 INVOICE_TYPE_LOOKUP_CODE='CREDIT'
+                    的反冲记录，先按稀疏函数索引 CUX_REIMB_INVOICE_H_N3 精确匹配 ATTRIBUTE3=P_INVOICE_NUM，
+                    未命中再按唯一函数索引 CUX_REIMB_INVOICE_H_U1 兜底匹配 INVOICE_NUM=P_INVOICE_NUM||'-1'；
+                    自动排除接口表 INT_STATUS='CANCELLED' 或 AP 正式表 CANCELLED_DATE 非空的已取消反冲票。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V1.0      2026-12-30   liguanhua         Creation
+  ===============================================================*/
+  FUNCTION CHECK_HEC_CREDIT_REVERSAL(P_ORG_ID             IN NUMBER,
+                                     P_INVOICE_NUM        IN VARCHAR2,
+                                     X_CREDIT_INVOICE_NUM OUT VARCHAR2,
+                                     X_CREDIT_STATUS      OUT VARCHAR2)
+    RETURN VARCHAR2;
 
   PROCEDURE MAIN_PUSH_SCHEDULE(ERRBUF           OUT VARCHAR2,
                                RETCODE          OUT VARCHAR2,
@@ -212,6 +242,139 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
       -- 5. 异常时封闭失败，宁可不推也不误推
       RETURN 'N';
   END CHECK_HEC_SCHEDULE_LINK;
+
+  /*===============================================================
+    Program Name:   CHECK_HEC_CREDIT_REVERSAL
+    Author      :   liguanhua
+    Created     :   2026-12-30
+    Purpose     :   费控反冲发票门禁：校验推送资金前接口表是否存在未取消的反冲发票
+    Parameters  :
+                 in     P_ORG_ID             -- AP 发票业务实体 ID (AP_INVOICES_ALL.ORG_ID)
+                 in     P_INVOICE_NUM        -- AP 原发票编号 (AP_INVOICES_ALL.INVOICE_NUM)
+                 out    X_CREDIT_INVOICE_NUM -- 命中的反冲发票编号（未命中返回 NULL）
+                 out    X_CREDIT_STATUS      -- 命中的反冲发票接口表状态（未命中返回 NULL）
+    Return      :   Y 允许推送 / N 禁止推送（fail-closed）
+    Description :   本函数供并发推送(CUX_AP_PAYMENT_TO_HFM_PKG)与工作台刷新/推送
+                    (CUX_AP_PUSHSCHE_2_HFM_PKG)共用；正常路径不写 FND_FILE 日志，
+                    由调用方按返回值记录日志或回写工作台失败原因；异常时写标准日志并封闭失败。
+    Update History
+    Version    Date         Name             Description
+    --------  ----------   ---------------   --------------------
+    V1.0      2026-12-30   liguanhua         Creation
+  ===============================================================*/
+  FUNCTION CHECK_HEC_CREDIT_REVERSAL(P_ORG_ID             IN NUMBER,
+                                     P_INVOICE_NUM        IN VARCHAR2,
+                                     X_CREDIT_INVOICE_NUM OUT VARCHAR2,
+                                     X_CREDIT_STATUS      OUT VARCHAR2)
+    RETURN VARCHAR2 IS
+    L_COMPANY_CODE NUMBER;
+    L_SHORT_CODE   VARCHAR2(150);
+  BEGIN
+    -- 1. 初始化输出参数；缺少发票号或组织 ID 时按 fail-closed 拦截
+    X_CREDIT_INVOICE_NUM := NULL;
+    X_CREDIT_STATUS      := NULL;
+
+    IF P_ORG_ID IS NULL OR TRIM(P_INVOICE_NUM) IS NULL THEN
+      X_CREDIT_STATUS := 'PARAM_MISSING';
+      RETURN 'N';
+    END IF;
+
+    -- 2. 将 AP 业务实体 ORG_ID 映射为费控接口表公司编码(HR_OPERATING_UNITS.SHORT_CODE)
+    BEGIN
+      SELECT TRIM(HOU.SHORT_CODE)
+        INTO L_SHORT_CODE
+        FROM HR_OPERATING_UNITS HOU
+       WHERE HOU.ORGANIZATION_ID = P_ORG_ID;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        -- 2.1 未找到对应 OU 短码时说明非标准费控映射组织，直接放行避免误伤
+        RETURN 'Y';
+    END;
+
+    IF L_SHORT_CODE IS NULL OR NOT REGEXP_LIKE(L_SHORT_CODE, '^[0-9]+$') THEN
+      RETURN 'Y';
+    END IF;
+    L_COMPANY_CODE := TO_NUMBER(L_SHORT_CODE);
+
+    -- 3. 优先按稀疏函数索引 CUX_REIMB_INVOICE_H_N3 精确匹配 ATTRIBUTE3 = 原发票号
+    --    仅限 SOURCE='N_HEC' 且 INVOICE_TYPE_LOOKUP_CODE='CREDIT'，并排除接口表或 AP 已取消的反冲发票
+    BEGIN
+      SELECT CR.INVOICE_NUM,
+             NVL(CR.INT_STATUS, 'NEW')
+        INTO X_CREDIT_INVOICE_NUM,
+             X_CREDIT_STATUS
+        FROM CUX_REIMB_INVOICE_H CR
+       WHERE CASE
+               WHEN CR.SOURCE = 'N_HEC' AND
+                    CR.INVOICE_TYPE_LOOKUP_CODE = 'CREDIT' THEN
+                CR.ORG_ID
+             END = L_COMPANY_CODE
+         AND CASE
+               WHEN CR.SOURCE = 'N_HEC' AND
+                    CR.INVOICE_TYPE_LOOKUP_CODE = 'CREDIT' THEN
+                CR.ATTRIBUTE3
+             END = P_INVOICE_NUM
+         AND NVL(CR.INT_STATUS, '#') <> 'CANCELLED'
+         AND NOT EXISTS (SELECT 1
+                           FROM AP_INVOICES_ALL AI_CR
+                          WHERE AI_CR.ORG_ID = P_ORG_ID
+                            AND AI_CR.INVOICE_NUM = CR.INVOICE_NUM
+                            AND AI_CR.CANCELLED_DATE IS NOT NULL)
+         AND ROWNUM = 1;
+
+      RETURN 'N';
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        NULL;
+    END;
+
+    -- 4. 兜底：若极端情况下反冲记录漏填 ATTRIBUTE3，走唯一函数索引 CUX_REIMB_INVOICE_H_U1
+    --    精确检查 INVOICE_NUM = 原发票号 || '-1' 的有效 N_HEC/CREDIT 反冲记录
+    BEGIN
+      SELECT CR.INVOICE_NUM,
+             NVL(CR.INT_STATUS, 'NEW')
+        INTO X_CREDIT_INVOICE_NUM,
+             X_CREDIT_STATUS
+        FROM CUX_REIMB_INVOICE_H CR
+       WHERE CASE CR.SOURCE
+               WHEN 'N_HEC' THEN
+                CR.SOURCE
+             END = 'N_HEC'
+         AND CASE CR.SOURCE
+               WHEN 'N_HEC' THEN
+                CR.ORG_ID
+             END = L_COMPANY_CODE
+         AND CASE CR.SOURCE
+               WHEN 'N_HEC' THEN
+                CR.INVOICE_NUM
+             END = P_INVOICE_NUM || '-1'
+         AND CR.INVOICE_TYPE_LOOKUP_CODE = 'CREDIT'
+         AND NVL(CR.INT_STATUS, '#') <> 'CANCELLED'
+         AND NOT EXISTS (SELECT 1
+                           FROM AP_INVOICES_ALL AI_CR
+                          WHERE AI_CR.ORG_ID = P_ORG_ID
+                            AND AI_CR.INVOICE_NUM = CR.INVOICE_NUM
+                            AND AI_CR.CANCELLED_DATE IS NOT NULL)
+         AND ROWNUM = 1;
+
+      RETURN 'N';
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        NULL;
+    END;
+
+    -- 5. 接口表未发现有效反冲发票，放行推送资金
+    RETURN 'Y';
+  EXCEPTION
+    WHEN OTHERS THEN
+      -- 6. 异常时记录日志并封闭失败，宁可不推也不误付已反冲单据
+      X_CREDIT_STATUS := 'CHECK_EXCEPTION';
+      CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_TO_HFM_PKG.CHECK_HEC_CREDIT_REVERSAL 异常，ORG_ID=' ||
+                                      P_ORG_ID || '，INVOICE_NUM=' ||
+                                      P_INVOICE_NUM || '，SQLERRM=' ||
+                                      SUBSTRB(SQLERRM, 1, 500));
+      RETURN 'N';
+  END CHECK_HEC_CREDIT_REVERSAL;
   PROCEDURE LOG(P_CONTENT IN VARCHAR2) AS
   BEGIN
     CUX_CONC_UTL.LOG_MSG(P_CONTENT);
@@ -579,6 +742,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
       1.00  2016-09-28  SIE          Creation
       1.01  2026-09-23  ECHIZEN_HUA  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
       1.02  2026-09-29  liguanhua    恢复费控冻结付款行门禁；新增费控付款计划行级关联门禁，关联缺失跳过不推并记日志
+      1.03  2026-12-30  liguanhua    新增费控反冲发票门禁，接口表存在未取消 N_HEC/CREDIT 反冲发票时拦截不推并记日志
   ==================================================*/
   PROCEDURE PUSH_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                           X_RETURN_MSG    OUT VARCHAR2,
@@ -597,6 +761,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
     CURSOR CUR_SCHEDULE IS
       SELECT 'AP' SYSTEM_SOURCE --来源系统代码
             ,
+             AIA.ORG_ID,
              APS.INVOICE_ID || '-' || APS.PAYMENT_NUM BILL_NUMBER --单据编号
             ,
              APS.INVOICE_ID,
@@ -772,6 +937,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
     -- V1.6 2026-09-29 行级关联门禁校验结果（Y/W/N）与拦截计数
     V_LINK_CHECK     VARCHAR2(1);
     V_LINK_BLOCK_CNT NUMBER := 0;
+    -- V1.7 2026-12-30 反冲发票门禁校验结果（Y/N）、命中反冲票信息与拦截计数
+    V_CREDIT_CHECK       VARCHAR2(1);
+    V_CREDIT_INVOICE_NUM VARCHAR2(100);
+    V_CREDIT_STATUS      VARCHAR2(50);
+    V_CREDIT_BLOCK_CNT   NUMBER := 0;
   BEGIN
     --add by IS_CHENMANQIONG 20180402 begin
     -- 验证参数
@@ -839,6 +1009,23 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
         LOG('付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
             REC_SCHEDULE.TRADE_CODE ||
             ' 关联缺失但命中快码 CUX_AP_SCHE_HFM_NOLINK_EXC 白名单，人工放行推送');
+      END IF;
+
+      -- 0.1 V1.7 2026-12-30 liguanhua 费控反冲发票门禁：
+      --     推送资金前校验 CUX_REIMB_INVOICE_H(N_HEC/CREDIT) 是否存在未取消的反冲发票，
+      --     存在则跳过不推资金（不计 V_ERRCOUNT 避免定时请求持续报警告），日志输出完整反冲单据信息。
+      V_CREDIT_CHECK := CHECK_HEC_CREDIT_REVERSAL(P_ORG_ID             => REC_SCHEDULE.ORG_ID,
+                                                  P_INVOICE_NUM        => REC_SCHEDULE.TRADE_CODE,
+                                                  X_CREDIT_INVOICE_NUM => V_CREDIT_INVOICE_NUM,
+                                                  X_CREDIT_STATUS      => V_CREDIT_STATUS);
+      IF V_CREDIT_CHECK = 'N' THEN
+        V_CREDIT_BLOCK_CNT := V_CREDIT_BLOCK_CNT + 1;
+        LOG('付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
+            REC_SCHEDULE.TRADE_CODE || ',ORG_ID=' || REC_SCHEDULE.ORG_ID ||
+            ' 在费控接口表存在有效反冲发票(' ||
+            NVL(V_CREDIT_INVOICE_NUM, '<未知>') || ',状态=' ||
+            NVL(V_CREDIT_STATUS, '<未知>') || ')，已拦截不推送资金系统');
+        GOTO NEXT_LOOP;
       END IF;
 
       --检查部门代码
@@ -1294,6 +1481,8 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PAYMENT_TO_HFM_PKG" IS
     END LOOP;
     -- V1.6 2026-09-29 汇总输出行级关联门禁拦截数量
     LOG('费控付款计划行级关联门禁拦截行数：' || V_LINK_BLOCK_CNT);
+    -- V1.7 2026-12-30 汇总输出反冲发票门禁拦截数量
+    LOG('费控反冲发票门禁拦截行数：' || V_CREDIT_BLOCK_CNT);
     HTML_REPORT_PKG.OUTPUT_LINE('</table></body></html>');
     X_ERR_COUNT := V_ERRCOUNT;
   EXCEPTION

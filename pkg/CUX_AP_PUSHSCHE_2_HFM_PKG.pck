@@ -19,6 +19,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
     REM 1.3      2026-08-31   ECHIZEN_HUA          费控发票门禁：CPS 未全部 COMPLETED/SUCCESS 时禁止推资金，防止默认付款计划被过早支付
     REM 1.4      2026-09-23   ECHIZEN_HUA          放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767)，防止多行发票计划占用串超长报错 ORA-06502
    REM 1.5      2026-09-29   LIGUANHUA            恢复费控冻结付款行门禁；推送时新增费控付款计划行级关联门禁，关联缺失回写推送失败原因
+   REM 1.6      2026-12-30   LIGUANHUA            新增费控反冲发票门禁：刷新待推送时自动过滤并清理已反冲未推送行；推送时二次强拦截并回写清晰失败原因
    REM
    REM **************************************************************************/
 
@@ -33,6 +34,7 @@ CREATE OR REPLACE PACKAGE "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2022-11-22   ECHIZEN            Creation
+   *     V1.6     2026-12-30   LIGUANHUA          新增费控反冲发票门禁：刷新时自动过滤并清理已反冲的非已推送行
      ===============================================================*/
    PROCEDURE UPDATE_AP_PUSH_DATA(X_RETURN_STATUS       OUT VARCHAR2,
                                  X_RETURN_MSG          OUT VARCHAR2,
@@ -93,6 +95,9 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    REM 1.1      2026-07-24   LIGUANGHUA           资金接口 ATTRIBUTE14/15 改取发票创建人姓名与工号
    REM 1.5      2026-09-29   LIGUANHUA            恢复费控冻结付款行门禁；推送时新增费控付款计划行级关联门禁，
    REM                                            关联缺失回写推送失败原因（调用 CUX_AP_PAYMENT_TO_HFM_PKG.CHECK_HEC_SCHEDULE_LINK）
+   REM 1.6      2026-12-30   LIGUANHUA            新增费控反冲发票门禁（调用 CUX_AP_PAYMENT_TO_HFM_PKG.CHECK_HEC_CREDIT_REVERSAL）：
+   REM                                            UPDATE_AP_PUSH_DATA 刷新时自动过滤并清理已反冲未推送行；
+   REM                                            PUSH_SCHEDULE 推送时二次强拦截并回写清晰推送失败原因
    REM
    REM **************************************************************************/
    G_PKG_NAME  CONSTANT VARCHAR2(30) := 'CUX_AP_PUSHSCHE_2_HFM_PKG';
@@ -258,6 +263,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2022-11-22   ECHIZEN            Creation
+   *     V1.6     2026-12-30   LIGUANHUA          新增费控反冲发票门禁：刷新时自动过滤并清理已反冲的非已推送行
      ===============================================================*/
    PROCEDURE UPDATE_AP_PUSH_DATA(X_RETURN_STATUS       OUT VARCHAR2,
                                  X_RETURN_MSG          OUT VARCHAR2,
@@ -483,6 +489,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
    
       L_RETURN_MSG       VARCHAR2(4000);
       L_PROCESS_GROUP_ID NUMBER;
+      -- V1.6 2026-12-30 反冲发票门禁校验结果与命中的反冲单据信息
+      L_CREDIT_CHECK       VARCHAR2(1);
+      L_CREDIT_INVOICE_NUM VARCHAR2(100);
+      L_CREDIT_STATUS      VARCHAR2(50);
    BEGIN
       --初始化处理方法返回状态
       X_RETURN_STATUS := FND_API.G_RET_STS_SUCCESS;
@@ -692,6 +702,26 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
                AND CAD.ATTRIBUTE5 = L_CUR_SCHEDULE(I).PAYMENT_NUM
                AND CAD.ORG_ID = P_ORG_ID
                AND CAD.PUSH_STATUS <> '已推送';
+
+            -- 1.1 V1.6 2026-12-30 liguanhua 费控反冲发票门禁：
+            --     刷新待推送清单时校验 CUX_REIMB_INVOICE_H(N_HEC/CREDIT) 是否存在未取消反冲发票；
+            --     命中时上方已清理旧的未推送/推送失败行，此处跳过不再重新插入，并记录跟踪日志。
+            L_CREDIT_CHECK := CUX_AP_PAYMENT_TO_HFM_PKG.CHECK_HEC_CREDIT_REVERSAL(
+                                 P_ORG_ID             => P_ORG_ID,
+                                 P_INVOICE_NUM        => L_CUR_SCHEDULE(I).TRADE_CODE,
+                                 X_CREDIT_INVOICE_NUM => L_CREDIT_INVOICE_NUM,
+                                 X_CREDIT_STATUS      => L_CREDIT_STATUS);
+            IF L_CREDIT_CHECK = 'N' THEN
+               CUX_TRACE_PVT.INSERT_TRACE_LOG(
+                  P_PKG_NAME     => G_PKG_NAME,
+                  P_PREDURE_NAME => L_API_NAME,
+                  P_LOG_ID       => G_LOG_ID,
+                  P_ATTRIBUTE1   => '反冲发票门禁刷新过滤清理 ' || L_CUR_SCHEDULE(I).BILL_NUMBER || ' ' ||
+                                    L_CUR_SCHEDULE(I).TRADE_CODE || ' 反冲票=' ||
+                                    NVL(L_CREDIT_INVOICE_NUM, '<未知>') || ' 状态=' ||
+                                    NVL(L_CREDIT_STATUS, '<未知>'));
+               CONTINUE;
+            END IF;
          END IF;
       
          /*   IF L_CUR_SCHEDULE(I).AMOUNT_REMAINING = 0 THEN
@@ -1339,6 +1369,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
        1.00  2016-09-28  SIE          Creation
        1.01  2026-09-23  ECHIZEN_HUA  放大 V_PLAN_ITEM_STR 至 VARCHAR2(32767) 防 ORA-06502
        1.02  2026-09-29  LIGUANHUA    恢复费控冻结付款行门禁；新增费控付款计划行级关联门禁，关联缺失回写推送失败
+       1.03  2026-12-30  LIGUANHUA    新增费控反冲发票门禁：推送前二次强拦截已反冲发票并回写清晰推送失败原因
    ==================================================*/
    PROCEDURE PUSH_SCHEDULE(X_RETURN_STATUS OUT VARCHAR2,
                            X_RETURN_MSG    OUT VARCHAR2,
@@ -1507,6 +1538,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
       L_PUSH_FLAG VARCHAR2(250);
       -- V1.5 2026-09-29 行级关联门禁校验结果（Y/W/N）
       L_LINK_CHECK VARCHAR2(1);
+      -- V1.6 2026-12-30 反冲发票门禁校验结果（Y/N）与命中反冲单据信息
+      L_CREDIT_CHECK       VARCHAR2(1);
+      L_CREDIT_INVOICE_NUM VARCHAR2(100);
+      L_CREDIT_STATUS      VARCHAR2(50);
    BEGIN
    
       X_RETURN_STATUS := 'S';
@@ -1546,6 +1581,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_AP_PUSHSCHE_2_HFM_PKG" IS
             V_ERROR_MSG     := '付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
                                REC_SCHEDULE.TRADE_CODE ||
                                ' 未关联费控计划付款行(或关联行冻结/未完成)，不能推送!请补关联或维护快码CUX_AP_SCHE_HFM_NOLINK_EXC放行';
+            V_ERRCOUNT      := V_ERRCOUNT + 1;
+            GOTO NEXT_LOOP;
+         END IF;
+
+         -- 0.2 V1.6 2026-12-30 liguanhua 费控反冲发票门禁（二次强拦截）：
+         --     即使单据在反冲前已被刷新进待推送工作台，推送时再次实时校验接口表是否存在未取消反冲发票；
+         --     命中时禁止推送资金并回写清晰失败原因至工作台明细表。
+         L_CREDIT_CHECK := CUX_AP_PAYMENT_TO_HFM_PKG.CHECK_HEC_CREDIT_REVERSAL(
+                              P_ORG_ID             => REC_SCHEDULE.ORG_ID,
+                              P_INVOICE_NUM        => REC_SCHEDULE.TRADE_CODE,
+                              X_CREDIT_INVOICE_NUM => L_CREDIT_INVOICE_NUM,
+                              X_CREDIT_STATUS      => L_CREDIT_STATUS);
+         CUX_TRACE_PVT.INSERT_TRACE_LOG(
+            P_PKG_NAME     => G_PKG_NAME,
+            P_PREDURE_NAME => 'PUSH_SCHEDULE',
+            P_LOG_ID       => G_LOG_ID,
+            P_ATTRIBUTE1   => '反冲发票门禁 ' || REC_SCHEDULE.BILL_NUMBER || ' ' ||
+                              REC_SCHEDULE.TRADE_CODE || ' 结果=' || L_CREDIT_CHECK ||
+                              ' 反冲票=' || NVL(L_CREDIT_INVOICE_NUM, '<无>') ||
+                              ' 状态=' || NVL(L_CREDIT_STATUS, '<无>'));
+         IF L_CREDIT_CHECK = 'N' THEN
+            X_RETURN_STATUS := 'E';
+            L_PUSH_FLAG     := '推送失败';
+            V_ERROR_MSG     := '付款计划:' || REC_SCHEDULE.BILL_NUMBER || ',发票编号:' ||
+                               REC_SCHEDULE.TRADE_CODE || ' 在费控接口表存在有效反冲发票(' ||
+                               NVL(L_CREDIT_INVOICE_NUM, '未知') || ',状态=' ||
+                               NVL(L_CREDIT_STATUS, '未知') || ')，不允许推送资金付款!';
             V_ERRCOUNT      := V_ERRCOUNT + 1;
             GOTO NEXT_LOOP;
          END IF;
