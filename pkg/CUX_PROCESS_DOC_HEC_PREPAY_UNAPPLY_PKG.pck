@@ -68,6 +68,11 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
    *    Author      :   liguanhua
    *    Date        :   2026-07-15
    *    Purpose     :   HEC 预付款取消核销业务流实现。
+   *    Update History
+   *    Version     Date          Name            Description
+   *    --------  ----------  ---------------  --------------------
+   *     V1.0     2026-07-15  liguanhua        阶段二：从处理入口包拆出取消核销流程。
+   *     V1.1     2026-12-30  echizen_hua      支持同标准发票+同预付款发票多行明细合并校验与整组原子取消核销。
    *===============================================================*/
 
    -- 1. 包名长度超过 30，G_PKG_NAME 使用 50 避免赋值溢出。
@@ -339,10 +344,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
    /*===============================================================
    *    Program Name:   PROCESS_ONE_PREPAY_UNAPPLY
    *    Author      :   vinsion
-   *    Date        :   2026-05-28
-   *    Purpose     :   单张标准发票的预付款取消核销处理，调用 EBS 标准 API
-   *                    AP_PREPAY_PKG.UNAPPLY_PREPAY 逐一取消核销分布行
-   *    Parameters :
+   *    Created     :   2026-05-28
+   *    Purpose     :   单张标准发票的预付款取消核销处理，按预付款发票聚合多行明细后调用 EBS 标准 API
+   *                    AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 逐一取消核销分布行并原子回写整组状态
+   *    Parameters  :
                  in     P_ORG_ID           业务实体ID
                  in     P_INVOICE_NUM      标准发票号码/APPLY_NUM
                  in     P_LOCK_REQUEST_ID  锁定请求ID
@@ -350,19 +355,24 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
                  out    ERRBUF             返回消息
    *    Return      :   无
    *    Description :   参考 PROCESS_ONE_PREPAY_APPLY 实现，
-   *                    校验发票和会计期后，查询 AP_INVOICE_DISTRIBUTIONS_ALL
-   *                    找到标准发票上来自指定预付款发票的核销分布行，
-   *                    逐一调用 AP_PREPAY_PKG.UNAPPLY_PREPAY 取消核销
+   *                    按 (APPLY_NUM, PREPAY_NUM) 聚合当前请求锁定/待处理的取消核销接口行，
+   *                    完成组内一致性校验、发票与会计期校验及合计金额与 AP 已核销金额全额等值校验后，
+   *                    逐一调用 AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE 取消全部核销分布行、
+   *                    统一回减发票已付金额与付款计划余额，最后批量回写整组接口行状态并一次提交。
    *    Update History
    *    Version    Date         Name            Description
    *    --------  ----------  ---------------  --------------------
    *     V1.0     2026-05-28   vinsion         Creation
+   *     V1.1     2026-12-30   echizen_hua     按 (APPLY_NUM, PREPAY_NUM) 分组聚合多行取消核销金额校验，
+   *                                           修复同一对发票拆多笔明细反冲必报 2009 的缺陷，并保证整组原子回写提交。
    ================================================================*/
    PROCEDURE PROCESS_ONE_PREPAY_UNAPPLY(RETCODE       OUT VARCHAR2,
                                          ERRBUF        OUT VARCHAR2,
                                          P_ORG_ID      IN NUMBER,
                                          P_INVOICE_NUM IN VARCHAR2,
                                          P_LOCK_REQUEST_ID IN NUMBER DEFAULT NULL) IS
+      TYPE T_INTERFACE_ID_TBL IS TABLE OF CUX_ERP_PREPAY_NUM_UPAPPLY.INTERFACE_ID%TYPE;
+
       V_ERROR_MSG             VARCHAR2(1000);
       V_ERROR_CODE            VARCHAR2(50);
       V_RETCODE               VARCHAR2(100);
@@ -372,29 +382,43 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
       V_RETURN_RESULT         BOOLEAN;
       L_VENDOR_ID             NUMBER;
       L_VENDOR_SITE_ID        NUMBER;
-      V_UNAPPLY_AMOUNT        NUMBER;
       V_TOTAL_UNAPPLIED       NUMBER;
       L_UNAPPLY_REMAIN_AMOUNT NUMBER;
       L_SCHEDULE_ADD_AMOUNT   NUMBER;
       V_PERIOD_NAME           VARCHAR2(30);
       V_PREPAY_INCLUDED       VARCHAR2(1);
       V_API_ERROR_MSG         VARCHAR2(2000);
+      L_GROUP_IFACE_IDS       T_INTERFACE_ID_TBL := T_INTERFACE_ID_TBL();
+      L_GROUP_CNT             NUMBER := 0;
       ERROR1_EXP EXCEPTION;
 
-      -- 1. 主游标：读取当前标准发票号下待取消核销的接口记录
-      CURSOR C_UNAPPLY IS
-         SELECT CUA.INTERFACE_ID,
-                CUA.PROXY_USER,
-                P_ORG_ID ORG_ID,
-                CUA.APPLY_DATE,
-                CUA.VENDOR_ID,
-                CUA.PREPAY_NUM,
-                CUA.AMOUNT,
-                CUA.CURRENCY_CODE,
-                CUA.APPLY_NUM,
-                CUA.INT_STATUS,
-                CUA.VENDOR_SITE_ID,
-                CUA.CHECK_REQUEST_NUMBER
+      -- 1. 分组主游标：按预付款发票号聚合当前标准发票下待取消核销的接口记录，
+      --    兼容单行与同一对 (标准发票, 预付款发票) 多行拆笔反冲场景
+      CURSOR C_UNAPPLY_GROUPS IS
+         SELECT CUA.PREPAY_NUM,
+                COUNT(1) AS GROUP_ROW_CNT,
+                SUM(NVL(CUA.AMOUNT, 0)) AS GROUP_AMOUNT,
+                SUM(CASE
+                       WHEN CUA.AMOUNT IS NULL OR CUA.AMOUNT <= 0 THEN
+                        1
+                       ELSE
+                        0
+                    END) AS INVALID_AMT_CNT,
+                MAX(CUA.APPLY_DATE) AS APPLY_DATE,
+                SUM(CASE
+                       WHEN CUA.APPLY_DATE IS NULL THEN
+                        1
+                       ELSE
+                        0
+                    END) AS NULL_APPLY_DATE_CNT,
+                COUNT(DISTINCT TRUNC(CUA.APPLY_DATE)) AS APPLY_DATE_CNT,
+                MIN(CUA.CURRENCY_CODE) AS CURRENCY_CODE,
+                COUNT(DISTINCT NVL(CUA.CURRENCY_CODE, '#NULL#')) AS CURRENCY_CNT,
+                MIN(CUA.VENDOR_ID) AS VENDOR_ID,
+                COUNT(DISTINCT CUA.VENDOR_ID) AS VENDOR_ID_CNT,
+                MIN(CUA.VENDOR_SITE_ID) AS VENDOR_SITE_ID,
+                MIN(CUA.PROXY_USER) AS PROXY_USER,
+                MIN(CUA.INTERFACE_ID) AS FIRST_INTERFACE_ID
            FROM CUX_ERP_PREPAY_NUM_UPAPPLY CUA
           WHERE ((CUA.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
                  EXISTS (SELECT 1
@@ -410,7 +434,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
                  CUA.REQUEST_ID = P_LOCK_REQUEST_ID)
               OR (P_LOCK_REQUEST_ID IS NULL AND
                  CUA.INT_STATUS IN (G_STATUS_NEW, G_STATUS_ERROR) AND
-                 NVL(CUA.OBJECT_VERSION_NUMBER, 1) <> 2));
+                 NVL(CUA.OBJECT_VERSION_NUMBER, 1) <> 2))
+          GROUP BY CUA.PREPAY_NUM
+          ORDER BY MIN(CUA.INTERFACE_ID),
+                   CUA.PREPAY_NUM;
+
+      -- 1.1 分组明细游标：与分组主游标保持一致的过滤口径，精确提取当前分组全部 INTERFACE_ID 供整组状态回写
+      CURSOR C_UNAPPLY_GROUP_ROWS(P_PREPAY_NUM IN VARCHAR2) IS
+         SELECT CUA.INTERFACE_ID
+           FROM CUX_ERP_PREPAY_NUM_UPAPPLY CUA
+          WHERE ((CUA.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
+                 EXISTS (SELECT 1
+                            FROM HR_OPERATING_UNITS HOU
+                           WHERE HOU.SHORT_CODE = CUA.ORG_ID
+                             AND HOU.ORGANIZATION_ID = P_ORG_ID))
+              OR (NVL(CUA.PROXY_USER, '#NULL#') NOT IN
+                 (G_FK_PROXY_CODE, G_DOC_SOURCE, G_PS_PROXY_CODE, G_RMA_PROXY_CODE) AND
+                 CUA.ORG_ID = P_ORG_ID))
+            AND CUA.APPLY_NUM = P_INVOICE_NUM
+            AND ((P_PREPAY_NUM IS NULL AND CUA.PREPAY_NUM IS NULL)
+              OR CUA.PREPAY_NUM = P_PREPAY_NUM)
+            AND ((P_LOCK_REQUEST_ID IS NOT NULL AND
+                 CUA.OBJECT_VERSION_NUMBER = 2 AND
+                 CUA.REQUEST_ID = P_LOCK_REQUEST_ID)
+              OR (P_LOCK_REQUEST_ID IS NULL AND
+                 CUA.INT_STATUS IN (G_STATUS_NEW, G_STATUS_ERROR) AND
+                 NVL(CUA.OBJECT_VERSION_NUMBER, 1) <> 2))
+          ORDER BY CUA.INTERFACE_ID;
 
       -- 2. 核销分布游标：查询标准发票上来自指定预付款发票的核销分布行，
       --    获取标准发票行号 STD_LINE_NUM 和预付款发票行号 PREPAY_LINE_NUM 供 UNAPPLY_PREPAY_LINE 使用
@@ -437,22 +487,81 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
       RETCODE := '0';
       ERRBUF  := NULL;
 
-      FOR R_UNAPPLY IN C_UNAPPLY LOOP
-         -- 逐条取消核销记录处理
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '开始单张标准发票预付款取消核销处理，ORG_ID=' || P_ORG_ID ||
+              '，INVOICE_NUM=' || P_INVOICE_NUM ||
+              '，LOCK_REQUEST_ID=' || NVL(TO_CHAR(P_LOCK_REQUEST_ID), 'NONE'), P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+
+      FOR R_GROUP IN C_UNAPPLY_GROUPS LOOP
+         L_GROUP_CNT := L_GROUP_CNT + 1;
+         L_GROUP_IFACE_IDS := T_INTERFACE_ID_TBL();
+
+         -- 2.1 按 (APPLY_NUM, PREPAY_NUM) 整组处理取消核销，确保单组原子提交/回滚
          BEGIN
-            L_VENDOR_ID      := R_UNAPPLY.VENDOR_ID;
-            L_VENDOR_SITE_ID := R_UNAPPLY.VENDOR_SITE_ID;
+            -- 2.1.1 预先采集本组全部 INTERFACE_ID，确保任意校验失败或成功都能完整回写整组状态
+            OPEN C_UNAPPLY_GROUP_ROWS(R_GROUP.PREPAY_NUM);
+            FETCH C_UNAPPLY_GROUP_ROWS BULK COLLECT
+               INTO L_GROUP_IFACE_IDS;
+            CLOSE C_UNAPPLY_GROUP_ROWS;
+
+            L_VENDOR_ID      := R_GROUP.VENDOR_ID;
+            L_VENDOR_SITE_ID := R_GROUP.VENDOR_SITE_ID;
             V_RETCODE        := G_STATUS_NEW;
-            V_ERROR_MSG      := '准备取消核销预付款发票:' || R_UNAPPLY.PREPAY_NUM;
+            V_ERROR_MSG      := '准备取消核销预付款发票:' || R_GROUP.PREPAY_NUM ||
+                                '，组内行数=' || R_GROUP.GROUP_ROW_CNT ||
+                                '，合计金额=' || R_GROUP.GROUP_AMOUNT;
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => V_ERROR_MSG || '，首条INTERFACE_ID=' || R_GROUP.FIRST_INTERFACE_ID, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+
+            -- 2.2 校验组内明细金额必须为正数且非空，防止空值或正负相抵绕过总额校验
+            IF R_GROUP.INVALID_AMT_CNT > 0 OR NVL(R_GROUP.GROUP_AMOUNT, 0) <= 0 THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '2009';
+               V_ERROR_MSG  := '取消核销明细存在空值或非正数金额，预付款发票=' || R_GROUP.PREPAY_NUM ||
+                               '，组内行数=' || R_GROUP.GROUP_ROW_CNT ||
+                               '，合计金额=' || NVL(TO_CHAR(R_GROUP.GROUP_AMOUNT), 'NULL') || '.';
+               RAISE ERROR1_EXP;
+            END IF;
+
+            -- 2.3 校验同组明细币种一致，防止跨币种错误合并
+            IF R_GROUP.CURRENCY_CNT > 1 THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '2014';
+               V_ERROR_MSG  := '标准发票' || P_INVOICE_NUM || '与预付款发票' || R_GROUP.PREPAY_NUM ||
+                               '的多行取消核销明细币种不一致，无法合并取消核销.';
+               RAISE ERROR1_EXP;
+            END IF;
+
+            -- 2.4 校验同组非空供应商一致，防止冲突供应商被静默覆盖
+            IF R_GROUP.VENDOR_ID_CNT > 1 THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '2015';
+               V_ERROR_MSG  := '标准发票' || P_INVOICE_NUM || '与预付款发票' || R_GROUP.PREPAY_NUM ||
+                               '的多行取消核销明细供应商不一致，无法合并取消核销.';
+               RAISE ERROR1_EXP;
+            END IF;
+
+            -- 2.5 校验同组取消核销日期非空；如存在多日期则采用最新日期并记录跟踪日志
+            IF R_GROUP.NULL_APPLY_DATE_CNT > 0 OR R_GROUP.APPLY_DATE IS NULL THEN
+               V_RETCODE    := G_STATUS_ERROR;
+               V_ERROR_CODE := '2006';
+               V_ERROR_MSG  := 'AP 会计期没有打开（存在取消核销日期为空的明细行）.';
+               RAISE ERROR1_EXP;
+            END IF;
+
+            IF R_GROUP.APPLY_DATE_CNT > 1 THEN
+               CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '同组取消核销明细存在多个取消日期，采用最新日期=' ||
+                       TO_CHAR(R_GROUP.APPLY_DATE, 'YYYY-MM-DD') ||
+                       '，预付款发票=' || R_GROUP.PREPAY_NUM ||
+                       '，组内行数=' || R_GROUP.GROUP_ROW_CNT, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+            END IF;
 
             -- 3. 员工报销来源如果取消核销中间表未带供应商，需反查原 HEC 发票员工编号并转换为 EBS 员工供应商
-            IF R_UNAPPLY.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE) AND L_VENDOR_ID IS NULL THEN
+            IF R_GROUP.PROXY_USER IN (G_FK_PROXY_CODE, G_DOC_SOURCE) AND L_VENDOR_ID IS NULL THEN
                BEGIN
                   SELECT RIH.VENDOR_NUM
                     INTO V_ERROR_MSG
                     FROM CUX_REIMB_INVOICE_H RIH
-                   WHERE RIH.INVOICE_NUM = R_UNAPPLY.APPLY_NUM
+                   WHERE RIH.INVOICE_NUM = P_INVOICE_NUM
                      AND RIH.SOURCE = G_DOC_SOURCE
                      AND ROWNUM = 1;
                   L_VENDOR_ID := TO_NUMBER(V_ERROR_MSG);
@@ -496,10 +605,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
                SELECT A.INVOICE_ID
                  INTO V_INVOICE_ID
                  FROM AP_INVOICES_ALL A
-                WHERE A.INVOICE_NUM = R_UNAPPLY.APPLY_NUM
+                WHERE A.INVOICE_NUM = P_INVOICE_NUM
                   AND A.VENDOR_ID = L_VENDOR_ID
-                  AND A.INVOICE_CURRENCY_CODE = R_UNAPPLY.CURRENCY_CODE
-                  AND A.ORG_ID = R_UNAPPLY.ORG_ID;
+                  AND A.INVOICE_CURRENCY_CODE = R_GROUP.CURRENCY_CODE
+                  AND A.ORG_ID = P_ORG_ID;
             EXCEPTION
                WHEN OTHERS THEN
                   V_RETCODE    := G_STATUS_ERROR;
@@ -514,10 +623,10 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
                  INTO V_PREPAY_INVOICE_ID
                  FROM AP_INVOICES_ALL AIA
                 WHERE AIA.VENDOR_ID = L_VENDOR_ID
-                  AND AIA.INVOICE_NUM = R_UNAPPLY.PREPAY_NUM
-                  AND AIA.ORG_ID = R_UNAPPLY.ORG_ID
+                  AND AIA.INVOICE_NUM = R_GROUP.PREPAY_NUM
+                  AND AIA.ORG_ID = P_ORG_ID
                   AND AIA.INVOICE_TYPE_LOOKUP_CODE = 'PREPAYMENT'
-                  AND AIA.INVOICE_CURRENCY_CODE = R_UNAPPLY.CURRENCY_CODE;
+                  AND AIA.INVOICE_CURRENCY_CODE = R_GROUP.CURRENCY_CODE;
             EXCEPTION
                WHEN OTHERS THEN
                   V_RETCODE    := G_STATUS_ERROR;
@@ -536,7 +645,7 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
                   AND GPS.APPLICATION_ID = FA.APPLICATION_ID
                   AND GPS.CLOSING_STATUS = 'O'
                   AND FA.APPLICATION_SHORT_NAME = 'SQLAP'
-                  AND TRUNC(R_UNAPPLY.APPLY_DATE) BETWEEN GPS.START_DATE AND GPS.END_DATE;
+                  AND TRUNC(R_GROUP.APPLY_DATE) BETWEEN GPS.START_DATE AND GPS.END_DATE;
             EXCEPTION
                WHEN OTHERS THEN
                   V_RETCODE    := G_STATUS_ERROR;
@@ -545,27 +654,33 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
                   RAISE ERROR1_EXP;
             END;
 
-            -- 8. 校验标准发票与预付款发票之间是否存在核销关系
+            -- 8. 校验标准发票与预付款发票之间是否存在核销关系并汇总 AP 已核销金额
             V_TOTAL_UNAPPLIED := 0;
-            FOR R_DIST IN C_PREPAY_DISTS(V_INVOICE_ID, R_UNAPPLY.PREPAY_NUM) LOOP
+            FOR R_DIST IN C_PREPAY_DISTS(V_INVOICE_ID, R_GROUP.PREPAY_NUM) LOOP
                V_TOTAL_UNAPPLIED := V_TOTAL_UNAPPLIED + R_DIST.APPLIED_AMOUNT;
             END LOOP;
 
             IF V_TOTAL_UNAPPLIED = 0 THEN
                V_RETCODE    := G_STATUS_ERROR;
                V_ERROR_CODE := '2008';
-               V_ERROR_MSG  := '标准发票' || R_UNAPPLY.APPLY_NUM || '与预付款发票' ||
-                               R_UNAPPLY.PREPAY_NUM || '之间不存在核销关系，无法取消核销.';
+               V_ERROR_MSG  := '标准发票' || P_INVOICE_NUM || '与预付款发票' ||
+                               R_GROUP.PREPAY_NUM || '之间不存在核销关系，无法取消核销.';
                RAISE ERROR1_EXP;
             END IF;
 
-            -- 9. 校验取消核销金额与已核销金额是否一致
-            IF R_UNAPPLY.AMOUNT <> V_TOTAL_UNAPPLIED THEN
+            -- 9. 校验本组取消核销合计金额与 AP 已核销金额是否一致（单行保持原报错文案，多行注明行数）
+            IF R_GROUP.GROUP_AMOUNT <> V_TOTAL_UNAPPLIED THEN
                V_RETCODE    := G_STATUS_ERROR;
                V_ERROR_CODE := '2009';
-               V_ERROR_MSG  := '取消核销金额(' || R_UNAPPLY.AMOUNT ||
-                               ')与已核销金额(' || V_TOTAL_UNAPPLIED ||
-                               ')不一致，请确认取消核销金额.';
+               IF R_GROUP.GROUP_ROW_CNT > 1 THEN
+                  V_ERROR_MSG := '取消核销合计金额(' || R_GROUP.GROUP_AMOUNT ||
+                                 '，共' || R_GROUP.GROUP_ROW_CNT || '行)与已核销金额(' ||
+                                 V_TOTAL_UNAPPLIED || ')不一致，请确认取消核销金额.';
+               ELSE
+                  V_ERROR_MSG := '取消核销金额(' || R_GROUP.GROUP_AMOUNT ||
+                                 ')与已核销金额(' || V_TOTAL_UNAPPLIED ||
+                                 ')不一致，请确认取消核销金额.';
+               END IF;
                RAISE ERROR1_EXP;
             END IF;
 
@@ -575,14 +690,15 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
             V_TOTAL_UNAPPLIED := 0;
             -- vinsion@2026-05-29 修复：UNAPPLY_PREPAY 不存在，改用 UNAPPLY_PREPAY_LINE
             V_PREPAY_INCLUDED := 'Y';
-            FOR R_DIST IN C_PREPAY_DISTS(V_INVOICE_ID, R_UNAPPLY.PREPAY_NUM) LOOP
+            FOR R_DIST IN C_PREPAY_DISTS(V_INVOICE_ID, R_GROUP.PREPAY_NUM) LOOP
+               V_API_ERROR_MSG := NULL;
                V_RETURN_RESULT := AP_PREPAY_PKG.UNAPPLY_PREPAY_LINE(
                                            P_PREPAY_INVOICE_ID => V_PREPAY_INVOICE_ID,
                                            P_PREPAY_LINE_NUM   => R_DIST.PREPAY_LINE_NUM,
                                            P_INVOICE_ID        => V_INVOICE_ID,
                                            P_LINE_NUM          => R_DIST.STD_LINE_NUM,
                                            P_UNAPPLY_AMOUNT    => R_DIST.APPLIED_AMOUNT,
-                                           P_GL_DATE           => R_UNAPPLY.APPLY_DATE,
+                                           P_GL_DATE           => R_GROUP.APPLY_DATE,
                                            P_PERIOD_NAME       => V_PERIOD_NAME,
                                            P_PREPAY_INCLUDED   => V_PREPAY_INCLUDED,
                                            P_USER_ID           => -1,
@@ -593,9 +709,17 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
                IF NOT V_RETURN_RESULT THEN
                   V_RETCODE    := G_STATUS_ERROR;
                   V_ERROR_CODE := '2012';
-                  V_ERROR_MSG  := '标准发票' || R_UNAPPLY.APPLY_NUM || '与预付款发票' ||
-                                  R_UNAPPLY.PREPAY_NUM || '取消核销分布行失败，分布ID=' ||
-                                  R_DIST.INVOICE_DISTRIBUTION_ID;
+                  V_ERROR_MSG  := SUBSTRB('标准发票' || P_INVOICE_NUM || '与预付款发票' ||
+                                          R_GROUP.PREPAY_NUM || '取消核销分布行失败，分布ID=' ||
+                                          R_DIST.INVOICE_DISTRIBUTION_ID ||
+                                          CASE
+                                             WHEN V_API_ERROR_MSG IS NOT NULL THEN
+                                              '，错误=' || V_API_ERROR_MSG
+                                             ELSE
+                                              NULL
+                                          END,
+                                          1,
+                                          1000);
                   RAISE ERROR1_EXP;
                END IF;
 
@@ -663,60 +787,96 @@ CREATE OR REPLACE PACKAGE BODY "APPS"."CUX_PROCESS_DOC_HEC_PREPAY_UNAPPLY_PKG" I
 
             CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '取消核销后更新标准发票已付金额和付款计划，INVOICE_ID=' || V_INVOICE_ID ||
                     '，减少金额=' || V_TOTAL_UNAPPLIED ||
-                    '，预付款发票=' || R_UNAPPLY.PREPAY_NUM, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
+                    '，预付款发票=' || R_GROUP.PREPAY_NUM ||
+                    '，组内行数=' || R_GROUP.GROUP_ROW_CNT, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
 
-            -- 11. 全部分布行取消核销成功，回写接口表完成状态
+            -- 11. 全部分布行取消核销成功，整组批量回写接口表完成状态并统一提交，保证 AP 与接口表严格原子一致
             V_RETCODE    := G_STATUS_COMPLETE;
             V_ERROR_CODE := '2038';
-            V_ERROR_MSG  := '标准发票' || R_UNAPPLY.APPLY_NUM || '与预付款发票' ||
-                            R_UNAPPLY.PREPAY_NUM || '取消核销成功，取消金额=' || V_TOTAL_UNAPPLIED;
+            IF R_GROUP.GROUP_ROW_CNT > 1 THEN
+               V_ERROR_MSG := '标准发票' || P_INVOICE_NUM || '与预付款发票' ||
+                              R_GROUP.PREPAY_NUM || '合并取消核销成功（共' ||
+                              R_GROUP.GROUP_ROW_CNT || '行），取消金额=' || V_TOTAL_UNAPPLIED;
+            ELSE
+               V_ERROR_MSG := '标准发票' || P_INVOICE_NUM || '与预付款发票' ||
+                              R_GROUP.PREPAY_NUM || '取消核销成功，取消金额=' || V_TOTAL_UNAPPLIED;
+            END IF;
 
-            UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => R_UNAPPLY.INTERFACE_ID,
-                                          P_RETURN_STA  => V_RETCODE,
-                                          P_RETURN_CODE => V_ERROR_CODE,
-                                          P_RETURN_MES  => V_ERROR_MSG,
-                                          P_PREPAY_NUM  => R_UNAPPLY.PREPAY_NUM,
-                                          P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
-                                          P_DO_COMMIT => 'Y');
+            IF L_GROUP_IFACE_IDS.COUNT > 0 THEN
+               FOR I IN L_GROUP_IFACE_IDS.FIRST .. L_GROUP_IFACE_IDS.LAST LOOP
+                  UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => L_GROUP_IFACE_IDS(I),
+                                                P_RETURN_STA  => V_RETCODE,
+                                                P_RETURN_CODE => V_ERROR_CODE,
+                                                P_RETURN_MES  => V_ERROR_MSG,
+                                                P_PREPAY_NUM  => R_GROUP.PREPAY_NUM,
+                                                P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
+                                                P_DO_COMMIT => 'N');
+               END LOOP;
+            END IF;
+
+            CUX_PROCESS_DOC_HEC_UTIL_PKG.COMMIT_STATUS(P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY',
+                          P_REASON => '预付款取消核销分组成功提交');
             ERRBUF := V_ERROR_MSG;
             CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
 
          EXCEPTION
-            -- 异常分支统一记录错误并回写状态，避免失败原因丢失
+            -- 12. 异常分支回滚本组 AP 变更，并将本组所有明细行统一回写为 ERROR 后提交，不影响其他已成功分组
             WHEN ERROR1_EXP THEN
+               IF C_UNAPPLY_GROUP_ROWS%ISOPEN THEN
+                  CLOSE C_UNAPPLY_GROUP_ROWS;
+               END IF;
                RETCODE := '2';
                ROLLBACK;
-               UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => R_UNAPPLY.INTERFACE_ID,
-                                             P_RETURN_STA  => G_STATUS_ERROR,
-                                             P_RETURN_CODE => V_ERROR_CODE,
-                                             P_RETURN_MES  => V_ERROR_MSG,
-                                             P_PREPAY_NUM  => R_UNAPPLY.PREPAY_NUM,
-                                             P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
-                                             P_DO_COMMIT => 'Y');
+               IF L_GROUP_IFACE_IDS.COUNT > 0 THEN
+                  FOR I IN L_GROUP_IFACE_IDS.FIRST .. L_GROUP_IFACE_IDS.LAST LOOP
+                     UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => L_GROUP_IFACE_IDS(I),
+                                                   P_RETURN_STA  => G_STATUS_ERROR,
+                                                   P_RETURN_CODE => V_ERROR_CODE,
+                                                   P_RETURN_MES  => V_ERROR_MSG,
+                                                   P_PREPAY_NUM  => R_GROUP.PREPAY_NUM,
+                                                   P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
+                                                   P_DO_COMMIT => 'N');
+                  END LOOP;
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.COMMIT_STATUS(P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY',
+                                P_REASON => '预付款取消核销分组校验失败回写提交');
+               END IF;
                ERRBUF := V_ERROR_MSG;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
             WHEN OTHERS THEN
+               IF C_UNAPPLY_GROUP_ROWS%ISOPEN THEN
+                  CLOSE C_UNAPPLY_GROUP_ROWS;
+               END IF;
                RETCODE      := '2';
                V_ERROR_CODE := '2011';
                V_ERROR_MSG  := SUBSTRB(CUX_PROCESS_DOC_HEC_UTIL_PKG.BUILD_ERROR_CONTEXT(P_MODULE     => 'PROCESS_ONE_PREPAY_UNAPPLY',
-                                                               P_BIZ_KEY    => 'APPLY_NUM=' || R_UNAPPLY.APPLY_NUM ||
-                                                                               ',INTERFACE_ID=' || R_UNAPPLY.INTERFACE_ID,
+                                                               P_BIZ_KEY    => 'APPLY_NUM=' || P_INVOICE_NUM ||
+                                                                               ',PREPAY_NUM=' || R_GROUP.PREPAY_NUM ||
+                                                                               ',FIRST_INTERFACE_ID=' || R_GROUP.FIRST_INTERFACE_ID,
                                                                P_REQUEST_ID => P_LOCK_REQUEST_ID,
                                                                P_EXTRA_MSG  => '取消核销接口程序处理出现异常'),
                                        1,
                                        1000);
                ROLLBACK;
-               UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => R_UNAPPLY.INTERFACE_ID,
-                                             P_RETURN_STA  => G_STATUS_ERROR,
-                                             P_RETURN_CODE => V_ERROR_CODE,
-                                             P_RETURN_MES  => V_ERROR_MSG,
-                                             P_PREPAY_NUM  => R_UNAPPLY.PREPAY_NUM,
-                                             P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
-                                             P_DO_COMMIT => 'Y');
+               IF L_GROUP_IFACE_IDS.COUNT > 0 THEN
+                  FOR I IN L_GROUP_IFACE_IDS.FIRST .. L_GROUP_IFACE_IDS.LAST LOOP
+                     UPDATE_PREPAY_UNAPPLY_STATUS(P_INTERFACE_ID => L_GROUP_IFACE_IDS(I),
+                                                   P_RETURN_STA  => G_STATUS_ERROR,
+                                                   P_RETURN_CODE => V_ERROR_CODE,
+                                                   P_RETURN_MES  => V_ERROR_MSG,
+                                                   P_PREPAY_NUM  => R_GROUP.PREPAY_NUM,
+                                                   P_LOCK_REQUEST_ID => P_LOCK_REQUEST_ID,
+                                                   P_DO_COMMIT => 'N');
+                  END LOOP;
+                  CUX_PROCESS_DOC_HEC_UTIL_PKG.COMMIT_STATUS(P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY',
+                                P_REASON => '预付款取消核销分组异常处理回写提交');
+               END IF;
                ERRBUF := V_ERROR_MSG;
                CUX_PROCESS_DOC_HEC_UTIL_PKG.OUT_MSG(P_MSG => V_ERROR_MSG, P_PACKAGE_NAME => G_PKG_NAME);
          END;
       END LOOP;
+
+      CUX_PROCESS_DOC_HEC_UTIL_PKG.LOG_MSG(P_MSG => '完成单张标准发票预付款取消核销处理，INVOICE_NUM=' || P_INVOICE_NUM ||
+              '，处理分组数=' || L_GROUP_CNT || '，RETCODE=' || RETCODE, P_MODULE => 'PROCESS_ONE_PREPAY_UNAPPLY', P_PACKAGE_NAME => G_PKG_NAME);
    END PROCESS_ONE_PREPAY_UNAPPLY;
 
    /*===============================================================
