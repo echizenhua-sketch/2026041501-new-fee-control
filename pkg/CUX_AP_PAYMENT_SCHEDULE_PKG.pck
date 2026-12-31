@@ -1322,6 +1322,34 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
          RETCODE := 2;
          ERRBUF  := SQLERRM;
    END;
+   /*===============================================================
+     Program Name:   CREATE_EMPLOYEE_SUPPLIER
+     Author      :   echizen_hua
+     Created     :   2016-10-13
+     Purpose     :   按员工编码获取或创建员工供应商、地点及对私银行账号
+     Parameters  :
+                  out    X_RETURN_STATUS    -- 返回状态（S成功/E失败）
+                  out    X_RETURN_MSG       -- 返回消息（失败时保证非空）
+                  out    X_ERR_COUNT        -- 错误计数
+                  out    X_VENDOR_ID        -- 供应商 ID
+                  out    X_VENDOR_SITE_ID   -- 供应商地点 ID
+                  in     P_ORG_ID           -- 业务实体 ID
+                  in     P_EMPLOYER_NO      -- 费控传入员工编码（匹配 PER_ALL_PEOPLE_F.ATTRIBUTE2）
+                  in     P_EMPLOYER_NAME    -- 员工姓名
+                  in     P_VENDOR_SITE_CODE -- 供应商地点编码
+                  in     P_BANK_ID          -- 银行 PARTY_ID
+                  in     P_BRANCH_ID        -- 分行 PARTY_ID
+                  in     P_BANK_ACCOUNT     -- 银行账号
+     Return      :   无
+     Description :   按员工编码匹配 EHR 同步人员并获取/补齐员工供应商、地点与银行账号。
+                     V1.1 补齐各失败及异常分支的 X_RETURN_MSG 与日志记录，消除回写
+                     CUX_REIMB_INVOICE_H.INT_CODE=1000 时 INT_MES 为空的盲区。
+     Update History
+     Version    Date         Name             Description
+     --------  ----------   ---------------   --------------------
+     V1.0      2016-10-13   sery              Creation
+     V1.1      2026-12-31   echizen_hua       补齐查无员工/科目组合/API/异常分支的 X_RETURN_MSG 及日志，并放宽 L_EMPLOYEE_NO 长度防误传超长编码抛 ORA-06502
+   ===============================================================*/
    PROCEDURE CREATE_EMPLOYEE_SUPPLIER(X_RETURN_STATUS    OUT VARCHAR2,
                                       X_RETURN_MSG       OUT VARCHAR2,
                                       X_ERR_COUNT        OUT NUMBER,
@@ -1335,7 +1363,7 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                                       P_BRANCH_ID        IN NUMBER,
                                       P_BANK_ACCOUNT     IN VARCHAR2) IS
       L_DUMMY       NUMBER;
-      L_EMPLOYEE_NO VARCHAR2(20);
+      L_EMPLOYEE_NO VARCHAR2(240);
       L_VENDOR_NO   VARCHAR2(20);
       L_ORG_ID      NUMBER;
       L_EMPLOYEE_ID NUMBER;
@@ -1366,13 +1394,16 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
       X_START_DATE           DATE;
       X_END_DATE             DATE;
    BEGIN
+      -- 1. 初始化返回参数并设置当前 OU 策略上下文。
       X_RETURN_STATUS := 'S';
+      X_RETURN_MSG    := NULL;
       X_ERR_COUNT     := 0;
       L_ORG_ID        := P_ORG_ID;
       L_EMPLOYEE_NO   := P_EMPLOYER_NO;
       LOG('----开始进行创建员工供应商----');
       MO_GLOBAL.SET_POLICY_CONTEXT('S', L_ORG_ID);
       IF L_EMPLOYEE_NO IS NOT NULL THEN
+         -- 1.1 按费控员工编码匹配当前有效的 EHR 员工主数据，失败时明确回填 X_RETURN_MSG。
          LOG('获取EMS员工编码为:' || L_EMPLOYEE_NO);
          BEGIN
             SELECT PPF.PERSON_ID,
@@ -1384,8 +1415,34 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                AND SYSDATE BETWEEN NVL(PPF.EFFECTIVE_START_DATE, SYSDATE - 1) AND
                    NVL(PPF.EFFECTIVE_END_DATE, SYSDATE + 1);
          EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               X_RETURN_MSG := SUBSTRB('未在EBS找到员工编码为[' || L_EMPLOYEE_NO ||
+                                       ']的有效员工，请检查费控传入员工编号或EHR推送',
+                                       1,
+                                       2000);
+               LOG(X_RETURN_MSG);
+               CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                               X_RETURN_MSG || '，ORG_ID=' || L_ORG_ID);
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE FND_API.G_EXC_ERROR;
+            WHEN TOO_MANY_ROWS THEN
+               X_RETURN_MSG := SUBSTRB('员工编码[' || L_EMPLOYEE_NO ||
+                                       ']匹配到多条有效EBS员工记录，请检查HR主数据',
+                                       1,
+                                       2000);
+               LOG(X_RETURN_MSG);
+               CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                               X_RETURN_MSG || '，ORG_ID=' || L_ORG_ID);
+               X_ERR_COUNT := X_ERR_COUNT + 1;
+               RAISE FND_API.G_EXC_ERROR;
             WHEN OTHERS THEN
-               LOG('未在找到ems编号为:' || L_EMPLOYEE_NO || '的员工,请检查是否有有EHR系统推送过来');
+               X_RETURN_MSG := SUBSTRB('查询员工编码[' || L_EMPLOYEE_NO || ']异常：' ||
+                                       SQLCODE || ':' || SQLERRM,
+                                       1,
+                                       2000);
+               LOG(X_RETURN_MSG);
+               CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                               X_RETURN_MSG || '，ORG_ID=' || L_ORG_ID);
                X_ERR_COUNT := X_ERR_COUNT + 1;
                RAISE FND_API.G_EXC_ERROR;
          END;
@@ -1449,15 +1506,26 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                                                X_VENDOR_ID,
                                                X_PARTY_ID);
                IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+                  -- 1.2 创建员工供应商头失败时确保返回非空错误消息。
                   IF X_MSG_COUNT > 0 THEN
                      FOR J IN 1 .. X_MSG_COUNT
                      LOOP
                         FND_MSG_PUB.GET(J, FND_API.G_FALSE, X_MSG_DATA, X_MSG_DUMMY);
-                        X_OUTPUT := X_OUTPUT || ('Msg' || TO_CHAR(J) || ': ' || X_MSG_DATA);
+                        X_OUTPUT := SUBSTRB(X_OUTPUT || ('Msg' || TO_CHAR(J) || ': ' || X_MSG_DATA),
+                                            1,
+                                            2000);
                      END LOOP;
                      X_RETURN_MSG := X_OUTPUT;
-                     LOG(X_RETURN_MSG);
+                  ELSE
+                     X_RETURN_MSG := SUBSTRB('创建员工供应商失败，员工编码=' || L_EMPLOYEE_NO ||
+                                             '，返回状态=' || X_RETURN_STATUS || '，消息=' ||
+                                             NVL(X_MSG_DATA, '无API详细消息'),
+                                             1,
+                                             2000);
                   END IF;
+                  LOG(X_RETURN_MSG);
+                  CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                                  X_RETURN_MSG);
                   RAISE FND_API.G_EXC_ERROR;
                END IF;
                LOG('----供应商创建成功');
@@ -1487,8 +1555,14 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                --获取validate_segs处理过的科目组合的ID
                L_ACCTS_PAY_CCID := FND_FLEX_KEYVAL.COMBINATION_ID();
             ELSE
-               X_ERR_COUNT := X_ERR_COUNT + 1;
-               LOG('生成负债帐户组合错误:' || FND_FLEX_KEYVAL.ERROR_MESSAGE());
+               -- 1.3 负债科目组合校验/生成失败时写入 X_RETURN_MSG 与跟踪日志。
+               X_ERR_COUNT  := X_ERR_COUNT + 1;
+               X_RETURN_MSG := SUBSTRB('生成负债帐户组合错误:' || FND_FLEX_KEYVAL.ERROR_MESSAGE(),
+                                       1,
+                                       2000);
+               LOG(X_RETURN_MSG);
+               CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                               X_RETURN_MSG);
                RAISE FND_API.G_EXC_ERROR;
             END IF;
 
@@ -1503,8 +1577,14 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                --获取validate_segs处理过的科目组合的ID
                L_PREPAY_PAY_CCID := FND_FLEX_KEYVAL.COMBINATION_ID();
             ELSE
-               X_ERR_COUNT := X_ERR_COUNT + 1;
-               LOG('生成预付款帐户组合错误:' || FND_FLEX_KEYVAL.ERROR_MESSAGE());
+               -- 1.4 预付款科目组合校验/生成失败时写入 X_RETURN_MSG 与跟踪日志。
+               X_ERR_COUNT  := X_ERR_COUNT + 1;
+               X_RETURN_MSG := SUBSTRB('生成预付款帐户组合错误:' || FND_FLEX_KEYVAL.ERROR_MESSAGE(),
+                                       1,
+                                       2000);
+               LOG(X_RETURN_MSG);
+               CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                               X_RETURN_MSG);
                RAISE FND_API.G_EXC_ERROR;
             END IF;
             --add by sery 20161201 end
@@ -1551,6 +1631,7 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                                                  X_LOCATION_ID);
 
             IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+               -- 1.5 创建员工供应商地点失败时确保返回非空错误消息。
                IF X_MSG_COUNT > 0 THEN
                   FOR J IN 1 .. X_MSG_COUNT
                   LOOP
@@ -1560,8 +1641,16 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                                          2000);
                   END LOOP;
                   X_RETURN_MSG := X_OUTPUT;
-                  LOG(X_RETURN_MSG);
+               ELSE
+                  X_RETURN_MSG := SUBSTRB('创建员工供应商地点失败，员工编码=' || L_EMPLOYEE_NO ||
+                                          '，ORG_ID=' || L_ORG_ID || '，返回状态=' || X_RETURN_STATUS ||
+                                          '，消息=' || NVL(X_MSG_DATA, '无API详细消息'),
+                                          1,
+                                          2000);
                END IF;
+               LOG(X_RETURN_MSG);
+               CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                               X_RETURN_MSG);
                RAISE FND_API.G_EXC_ERROR;
             END IF;
             /* log('创建银行开始');
@@ -1710,6 +1799,7 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                                                          X_MSG_DATA          => X_MSG_DATA,
                                                          X_RESPONSE          => X_RESPONSE);
                IF X_RETURN_STATUS <> FND_API.G_RET_STS_SUCCESS THEN
+                  -- 2.1 创建员工外部银行账号失败时确保返回非空错误消息。
                   IF X_MSG_COUNT > 0 THEN
                      FOR J IN 1 .. X_MSG_COUNT
                      LOOP
@@ -1719,8 +1809,16 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
                                             2000);
                      END LOOP;
                      X_RETURN_MSG := X_OUTPUT;
-                     LOG(X_RETURN_MSG);
+                  ELSE
+                     X_RETURN_MSG := SUBSTRB('创建员工供应商银行账号失败，员工编码=' || L_EMPLOYEE_NO ||
+                                             '，返回状态=' || X_RETURN_STATUS || '，消息=' ||
+                                             NVL(X_MSG_DATA, '无API详细消息'),
+                                             1,
+                                             2000);
                   END IF;
+                  LOG(X_RETURN_MSG);
+                  CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                                  X_RETURN_MSG);
                   RAISE FND_API.G_EXC_ERROR;
                ELSE
                   LOG('银行账户创建成功!');
@@ -1736,9 +1834,30 @@ END CUX_AP_PAYMENT_SCHEDULE_PKG;
 
    EXCEPTION
       WHEN FND_API.G_EXC_ERROR THEN
+         -- 3.1 业务异常统一回滚并确保返回非空错误消息，避免调用方写空 INT_MES。
          ROLLBACK;
-         LOG(SQLCODE || SQLERRM);
          X_RETURN_STATUS := 'E';
+         IF X_RETURN_MSG IS NULL THEN
+            X_RETURN_MSG := SUBSTRB('创建或获取员工供应商失败，员工编码=' ||
+                                    NVL(L_EMPLOYEE_NO, 'NULL') || '，ORG_ID=' ||
+                                    NVL(TO_CHAR(L_ORG_ID), 'NULL'),
+                                    1,
+                                    2000);
+         END IF;
+         LOG(X_RETURN_MSG || ' (' || SQLCODE || SQLERRM || ')');
+      WHEN OTHERS THEN
+         -- 3.2 未预期异常兜底回滚、记跟踪日志并返回完整错误上下文。
+         ROLLBACK;
+         X_RETURN_STATUS := 'E';
+         X_ERR_COUNT     := NVL(X_ERR_COUNT, 0) + 1;
+         X_RETURN_MSG    := SUBSTRB('创建或获取员工供应商异常，员工编码=' ||
+                                    NVL(L_EMPLOYEE_NO, 'NULL') || '，错误=' ||
+                                    SQLCODE || ':' || SQLERRM,
+                                    1,
+                                    2000);
+         LOG(X_RETURN_MSG);
+         CUX_COMMON_UTL.LOG_MSG(P_MSG => 'CUX_AP_PAYMENT_SCHEDULE_PKG.CREATE_EMPLOYEE_SUPPLIER: ' ||
+                                         X_RETURN_MSG);
    END CREATE_EMPLOYEE_SUPPLIER;
 END CUX_AP_PAYMENT_SCHEDULE_PKG;
 /
